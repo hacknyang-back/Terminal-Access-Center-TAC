@@ -1044,3 +1044,74 @@ async fn e2e_18_link_lost_during_login_keeps_the_password() {
     assert!(codes.contains(&"AUTH_FAILED"), "the cut never hit the login: {codes:?}");
     assert!(!codes.contains(&"NEED_PASSWORD"), "the password was forgotten: {codes:?}");
 }
+
+/// Overwriting a remote file keeps its mode, also through a symlink (which stays a symlink), and the content is
+/// never readable for others while it is on its way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_20_overwrite_keeps_mode_and_link() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let (r, term) = open(&st, "t", req_pw(Some(&pass())), 200, 24).await;
+    r.unwrap();
+    let o = open_sftp(&st, "a", req_pw(None)).await.unwrap();
+    let dir = remote_dir(&st, "a", &o.home).await;
+    send(&st, "t", &format!("cd {dir}; mkdir real; for f in key run.sh real/conf; do echo old > $f; done; chmod 600 key; chmod 755 run.sh; chmod 640 real/conf; ln -s real/conf conf; chgrp $(id -G | tr ' ' '\\n' | tail -1) real/conf; stat -c G1_%g real/conf; echo MADE_$((1+1))\r")).await;
+    assert!(term.wait_for("MADE_2", 5).await);
+    let l = local_dir();
+    for f in ["key", "run.sh", "conf", "fresh"] {
+        std::fs::write(l.join(f), "new").unwrap();
+        xfer(&st, "a", f, "upload", &l.join(f).to_string_lossy(), &dir, true).await.0.unwrap();
+    }
+    let perm = |v: &[sftp::Entry], n: &str| v.iter().find(|e| e.name == n).unwrap().perm.clone().unwrap();
+    let top = sftp::list(&st, "a", &dir).await.unwrap();
+    let real = sftp::list(&st, "a", &format!("{dir}/real")).await.unwrap();
+    println!("[info] key {} run.sh {} real/conf {} link {}", perm(&top, "key"), perm(&top, "run.sh"), perm(&real, "conf"), perm(&top, "conf"));
+    assert_eq!(perm(&top, "key"), "-rw-------");
+    assert_eq!(perm(&top, "run.sh"), "-rwxr-xr-x");
+    assert!(top.iter().any(|e| e.name == "conf" && e.is_link), "the link was replaced");
+    assert_eq!(perm(&real, "conf"), "-rw-r-----");
+    assert_eq!(real[0].size, 3);
+    send(&st, "t", "stat -c G2_%g real/conf; echo STAT_$((1+1))\r").await;
+    assert!(term.wait_for("STAT_2", 5).await);
+    let gid = |tag: &str| term.text().rsplit(tag).next().unwrap().chars().take_while(|c| c.is_ascii_digit()).collect::<String>();
+    println!("[info] group {} -> {}", gid("G1_"), gid("G2_"));
+    assert_eq!(gid("G1_"), gid("G2_"), "group changed");
+
+    // links of links, a dangling link, and something that is no file at all
+    send(&st, "t", "mkdir far; ln -s ../key far/hop; ln -s far/hop key2; ln -s real/later later; mkfifo pipe; ln -s pipe p; echo LINKS_$((1+1))\r").await;
+    assert!(term.wait_for("LINKS_2", 5).await);
+    for (f, ok) in [("key2", true), ("later", true), ("p", false)] {
+        std::fs::write(l.join(f), "newer").unwrap();
+        let r = xfer(&st, "a", f, "upload", &l.join(f).to_string_lossy(), &dir, true).await.0;
+        assert_eq!(r.is_ok(), ok, "{f}: {r:?}");
+    }
+    let top = sftp::list(&st, "a", &dir).await.unwrap();
+    for f in ["key2", "later", "p"] {
+        assert!(top.iter().any(|e| e.name == f && e.is_link), "{f} is no link any more");
+    }
+    assert_eq!(top.iter().find(|e| e.name == "key").map(|e| (e.size, e.perm.clone().unwrap())), Some((5, "-rw-------".into())));
+    assert!(names(&st, "a", &format!("{dir}/real")).await.contains(&"later".to_string()));
+    assert!(!top.iter().any(|e| e.name.ends_with(".tacpart")));
+
+    // a file or link that somebody put at the temporary name is refused, not written to
+    send(&st, "t", "echo safe > victim; ln -s victim trap; echo TRAP_$((1+1))\r").await;
+    assert!(term.wait_for("TRAP_2", 5).await);
+    assert!(sftp::create_through(&st, "a", &format!("{dir}/trap")).await.is_err());
+    let v = sftp::list(&st, "a", &dir).await.unwrap().into_iter().find(|e| e.name == "victim").unwrap();
+    assert_eq!(v.size, 5);
+
+    // while a private file is being overwritten, the temporary copy is private as well
+    std::fs::write(l.join("key"), vec![1u8; 3_000_000]).unwrap();
+    let (p, _) = slow_link(Duration::ZERO, 1_000_000, 1_000_000).await;
+    open_sftp(&st, "s", on_port(req_pw(Some(&pass())), p)).await.unwrap();
+    let (st2, dir2, k) = (st.clone(), dir.clone(), l.join("key").to_string_lossy().to_string());
+    let up = tokio::spawn(async move { xfer(&st2, "s", "big", "upload", &k, &dir2, true).await.0 });
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let part = sftp::list(&st, "a", &dir).await.unwrap().into_iter().find(|e| e.name.ends_with(".tacpart")).expect("upload is running");
+    assert_eq!(part.perm.as_deref(), Some("-rw-------"));
+    up.await.unwrap().unwrap();
+    sftp::remove(&st, "a", vec![dir]).await.unwrap();
+    std::fs::remove_dir_all(&l).ok();
+}

@@ -7,7 +7,9 @@ use crate::ssh::{self, CmdError, CmdResult, ConnectRequest, PaneEvent};
 use crate::AppState;
 use parking_lot::Mutex as PMutex;
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::OpenFlags;
+use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::client::fs::File as RemoteFile;
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -820,16 +822,113 @@ async fn download_job(sftp: &SftpSession, j: &Job, overwrite: bool, stop: &Stop<
     Ok(())
 }
 
+/// The file an upload to `path` really replaces, and what it is now. Symlinks are followed here and not with REALPATH,
+/// which some servers answer without looking at the disk.
+async fn real_dest(sftp: &SftpSession, path: &str) -> CmdResult<(String, Option<FileAttributes>)> {
+    let mut path = path.to_string();
+    for _ in 0..40 {
+        let op = format!("업로드 {path}");
+        let md = match sftp.symlink_metadata(path.clone()).await {
+            Ok(md) => md,
+            Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => return Ok((path, None)),
+            Err(e) => return Err(map_err(&op, e)),
+        };
+        if md.permissions.is_some() && md.file_type().is_symlink() {
+            let to = sftp.read_link(path.clone()).await.map_err(|e| map_err(&op, e))?.to_string();
+            path = if to.starts_with('/') { to } else { format!("{}{to}", &path[..path.rfind('/').map_or(0, |i| i + 1)]) };
+            continue;
+        }
+        if md.permissions.is_some() && !md.file_type().is_file() {
+            return Err(CmdError::new("EXISTS", format!("{path}: 일반 파일이 아니라서 덮어쓰지 않습니다")));
+        }
+        return Ok((path, Some(md)));
+    }
+    Err(CmdError::new("SFTP_ERROR", format!("{path}: 심볼릭 링크가 너무 많이 이어집니다")))
+}
+
+/// Creates the temporary file. It must not exist yet: an existing file or link of that name is never written to.
+async fn create_remote(sftp: &SftpSession, path: &str, mode: Option<u32>) -> Result<RemoteFile, SftpError> {
+    let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+    sftp.open_with_flags_and_attributes(path, flags, FileAttributes { permissions: mode, ..FileAttributes::empty() }).await
+}
+
+fn only_mode(mode: u32) -> FileAttributes {
+    FileAttributes { permissions: Some(mode), ..FileAttributes::empty() }
+}
+
+/// Creates the file that will replace `old`: private until it is complete, then `keep_mode_and_owner` (if this returns
+/// true). A server that does not allow changing the mode afterwards gets the old one right away.
+async fn create_replacement(sftp: &SftpSession, path: &str, old: &FileAttributes) -> Result<(RemoteFile, bool), SftpError> {
+    let f = create_remote(sftp, path, Some(0o600)).await?;
+    match sftp.set_metadata(path, only_mode(0o600)).await {
+        Ok(()) => Ok((f, true)),
+        Err(SftpError::Status(_)) => {
+            drop(f);
+            sftp.remove_file(path).await?;
+            Ok((create_remote(sftp, path, old.permissions.map(|m| m & 0o777)).await?, false))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Same owner and group as `old` as far as the server lets us, and the same mode as far as that is safe.
+async fn keep_mode_and_owner(sftp: &SftpSession, tmp: &str, old: &FileAttributes) -> Result<(), SftpError> {
+    let mut now = sftp.metadata(tmp).await?;
+    if let (Some(uid), Some(gid), Some(me)) = (old.uid, old.gid, now.uid) {
+        if (now.uid, now.gid) != (old.uid, old.gid) {
+            let own = |uid| FileAttributes { uid: Some(uid), gid: Some(gid), ..FileAttributes::empty() };
+            // only root may give files away, but a member may pass a file to the group
+            if sftp.set_metadata(tmp, own(uid)).await.is_err() {
+                let _ = sftp.set_metadata(tmp, own(me)).await;
+            }
+            now = sftp.metadata(tmp).await?;
+        }
+    }
+    let Some(mode) = old.permissions else { return Ok(()) };
+    // last, because a change of owner clears set-uid bits
+    sftp.set_metadata(tmp, only_mode(safe_mode(mode, now.uid == old.uid, now.gid == old.gid))).await
+}
+
+/// `old` may only be copied whole if owner and group are the same: set-uid/set-gid would run as somebody else, and
+/// what the old group was allowed would go to another group.
+fn safe_mode(old: u32, same_owner: bool, same_group: bool) -> u32 {
+    let mut mode = old & 0o7777;
+    if !(same_owner && same_group) {
+        mode &= 0o1777;
+    }
+    if !same_group {
+        let others = mode & 0o007;
+        mode &= !0o070 | others << 3;
+    }
+    mode
+}
+
+#[cfg(test)]
+pub async fn create_through(state: &AppState, sftp_id: &str, path: &str) -> CmdResult<()> {
+    let c = state.sftp.get(sftp_id)?;
+    let made = create_remote(&c.sftp, path, None).await;
+    made.map(|_| ()).map_err(|e| map_err("만들기", e))
+}
+
 async fn upload_file(sftp: &SftpSession, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'_>) -> CmdResult<()> {
     let op = format!("업로드 {}", j.dest);
     let mut src = tokio::fs::File::open(&j.src).await.map_err(|e| map_err(&j.src, e))?;
-    let tmp = new_part_name(&j.dest, '/');
-    let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
-    let opened = stop.or(async { sftp.open_with_flags(tmp.clone(), flags).await.map_err(|e| map_err(&op, e)) }).await;
+    // overwriting through a symlink replaces the file it points to, not the link
+    let (dest, old) = stop.or(real_dest(sftp, &j.dest)).await?;
+    let op = if dest == j.dest { op } else { format!("{op} (링크 대상 {dest})") };
+    let tmp = new_part_name(&dest, '/');
+    let step = async {
+        let made = match &old {
+            Some(old) => create_replacement(sftp, &tmp, old).await,
+            None => create_remote(sftp, &tmp, None).await.map(|f| (f, false)),
+        };
+        made.map_err(|e| map_err(&op, e))
+    };
+    let opened = stop.or(step).await;
     if !matches!(&opened, Err(e) if !is_final(e)) {
         *pr.leftover = Some(tmp.clone()); // `transfer` deletes it unless we get to the end
     }
-    let mut dst = opened?;
+    let (mut dst, chmod) = opened?;
     let mut buf = vec![0u8; CHUNK];
     let mut fb = 0u64;
     stop.or(async {
@@ -851,11 +950,14 @@ async fn upload_file(sftp: &SftpSession, j: &Job, stop: &Stop<'_>, pr: &mut Prog
         Ok(())
     })
     .await?;
-    let there = stop.or(async { Ok(sftp.try_exists(j.dest.clone()).await.unwrap_or(false)) }).await?;
+    if let Some(old) = old.as_ref().filter(|_| chmod) {
+        stop.or(async { keep_mode_and_owner(sftp, &tmp, old).await.map_err(|e| map_err(&op, e)) }).await?;
+    }
+    let there = stop.or(async { Ok(sftp.try_exists(dest.clone()).await.unwrap_or(false)) }).await?;
     if there {
         let op = format!("덮어쓰기 {}", j.dest);
         let step = async {
-            match sftp.posix_rename(tmp.clone(), j.dest.clone()).await {
+            match sftp.posix_rename(tmp.clone(), dest.clone()).await {
                 Ok(done) => Ok(done),
                 Err(russh_sftp::client::error::Error::Status(_)) => Ok(false),
                 Err(e) => Err(map_err(&op, e)), // no answer: it may have been renamed, so do not touch the file
@@ -863,15 +965,15 @@ async fn upload_file(sftp: &SftpSession, j: &Job, stop: &Stop<'_>, pr: &mut Prog
         };
         if !stop.or(step).await? {
             // server without posix-rename: the old file has to go first. Not cancellable: it would be lost.
-            sftp.remove_file(j.dest.clone()).await.map_err(|e| map_err(&format!("덮어쓰기 {}", j.dest), e))?;
+            sftp.remove_file(dest.clone()).await.map_err(|e| map_err(&format!("덮어쓰기 {}", j.dest), e))?;
             // from here on the temporary file is the only copy: keep it if the rename fails
             *pr.leftover = None;
-            sftp.rename(tmp.clone(), j.dest.clone())
+            sftp.rename(tmp.clone(), dest.clone())
                 .await
                 .map_err(|e| map_err(&format!("이름 바꾸기 (내용은 {tmp}에 있음)"), e))?;
         }
     } else {
-        stop.or(async { sftp.rename(tmp, j.dest.clone()).await.map_err(|e| map_err("이름 바꾸기", e)) }).await?;
+        stop.or(async { sftp.rename(tmp, dest.clone()).await.map_err(|e| map_err("이름 바꾸기", e)) }).await?;
     }
     *pr.leftover = None;
     pr.tick(&j.dest, fb, j.size, true);
@@ -883,7 +985,7 @@ async fn download_file(sftp: &SftpSession, j: &Job, stop: &Stop<'_>, pr: &mut Pr
     let mut src = stop.or(async { sftp.open(j.src.clone()).await.map_err(|e| map_err(&op, e)) }).await?;
     let sep = std::path::MAIN_SEPARATOR;
     let tmp = new_part_name(&j.dest, sep);
-    let mut dst = tokio::fs::File::create(&tmp).await.map_err(|e| map_err(&j.dest, e))?;
+    let mut dst = tokio::fs::File::create_new(&tmp).await.map_err(|e| map_err(&j.dest, e))?;
     let mut buf = vec![0u8; CHUNK];
     let mut fb = 0u64;
     let mut res: CmdResult<()> = stop
@@ -922,6 +1024,15 @@ async fn download_file(sftp: &SftpSession, j: &Job, stop: &Stop<'_>, pr: &mut Pr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mode_of_a_replaced_file() {
+        assert_eq!(safe_mode(0o100640, true, true), 0o640);
+        assert_eq!(safe_mode(0o104755, true, true), 0o4755);
+        assert_eq!(safe_mode(0o104755, false, true), 0o755, "set-uid must not move to another owner");
+        assert_eq!(safe_mode(0o100660, true, false), 0o600, "another group must not get what the old one had");
+        assert_eq!(safe_mode(0o100754, true, false), 0o744);
+        assert_eq!(safe_mode(0o100644, false, false), 0o644);
+    }
     #[test]
     fn a_full_disk_ends_the_transfer() {
         assert!(is_final(&write_err("a", std::io::Error::from(std::io::ErrorKind::StorageFull))));

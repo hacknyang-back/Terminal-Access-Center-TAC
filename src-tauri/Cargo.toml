@@ -1,6 +1,6 @@
 [package]
 name = "tac"
-version = "1.2.0"
+version = "1.2.1"
 description = "HackNyang TAC - Terminal Access Center"
 edition = "2021"
 rust-version = "1.92"

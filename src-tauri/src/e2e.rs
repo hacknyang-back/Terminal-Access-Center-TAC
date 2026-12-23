@@ -11,6 +11,7 @@ use crate::ssh::{self, ConnectRequest, PaneEvent};
 use crate::store::Store;
 use crate::AppState;
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -37,12 +38,13 @@ fn keys() -> String {
     env("TAC_E2E_KEYS", "/tmp/tackeys")
 }
 
-fn state() -> Arc<AppState> {
+pub fn state() -> Arc<AppState> {
     let dir = std::env::temp_dir().join(format!("tac-e2e-{}", uuid::Uuid::new_v4()));
     Arc::new(AppState {
         store: Arc::new(Store::open(&dir).unwrap()),
         prompts: Arc::new(ssh::HostKeyPrompts::default()),
         creds: ssh::CredCache::default(),
+        attempts: ssh::Attempts::default(),
         panes: Arc::new(ssh::Panes::default()),
         sftp: sftp::SftpConns::default(),
         portable: false,
@@ -528,4 +530,517 @@ async fn e2e_07_sftp_full() {
     send(&st, "t", "rm -rf ~/tac_e2e; echo CLEANED_$((1+1))\r").await;
     assert!(term.wait_for("CLEANED_2", 10).await);
     std::fs::remove_dir_all(&local).ok();
+}
+
+// ---------------------------------------------------------------- regressions found after 1.2.0
+
+/// TCP proxy in front of sshd: `delay` before the first byte is forwarded, then at most `up`/`down` bytes per second.
+/// Returns its port and the number of connections that TAC still holds open. Stands in for a VPN / Wi-Fi link.
+async fn slow_link(delay: Duration, up: usize, down: usize) -> (u16, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn pump(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp::OwnedWriteHalf, rate: usize) {
+        const TICK_MS: usize = 20;
+        let mut buf = vec![0u8; (rate / 1000 * TICK_MS).clamp(512, 64 * 1024)];
+        let mut next = tokio::time::Instant::now();
+        while let Ok(n) = from.read(&mut buf).await {
+            if n == 0 || to.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+            next = next.max(tokio::time::Instant::now()) + Duration::from_secs_f64(n as f64 / rate as f64);
+            tokio::time::sleep_until(next).await;
+        }
+        let _ = to.shutdown().await;
+    }
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_out = l.local_addr().unwrap().port();
+    let live = Arc::new(AtomicUsize::new(0));
+    let count = live.clone();
+    tokio::spawn(async move {
+        while let Ok((c, _)) = l.accept().await {
+            let count = count.clone();
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let s = tokio::net::TcpStream::connect((host(), port())).await.unwrap();
+                let (cr, cw) = c.into_split();
+                let (sr, sw) = s.into_split();
+                tokio::join!(
+                    async {
+                        pump(cr, sw, up).await;
+                        count.fetch_sub(1, Ordering::SeqCst);
+                    },
+                    pump(sr, cw, down)
+                );
+            });
+        }
+    });
+    (port_out, live)
+}
+
+fn on_port(mut r: ConnectRequest, p: u16) -> ConnectRequest {
+    r.port = Some(p);
+    r
+}
+
+fn local_dir() -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("tac-e2e-local-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+async fn open_sftp(st: &Arc<AppState>, id: &str, req: ConnectRequest) -> Result<sftp::SftpOpenResult, ssh::CmdError> {
+    sftp::open(st, id.into(), req, None, Sink::default().event_channel::<PaneEvent>(st, true)).await
+}
+
+/// Fresh remote folder for one test.
+async fn remote_dir(st: &Arc<AppState>, id: &str, home: &str) -> String {
+    let d = format!("{home}/tac_e2e_{}", uuid::Uuid::new_v4());
+    sftp::mkdir(st, id, &d).await.unwrap();
+    d
+}
+
+async fn names(st: &Arc<AppState>, id: &str, dir: &str) -> Vec<String> {
+    let mut n: Vec<String> = sftp::list(st, id, dir).await.unwrap().into_iter().map(|e| e.name).collect();
+    n.sort();
+    n
+}
+
+/// A saved session without a user name (imported from Xshell / OpenSSH) must accept the name typed at connect time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_08_saved_session_without_username() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let id = save(&st, "");
+    let mut rq = req_pw(Some(&pass()));
+    rq.session_id = Some(id);
+    rq.username = String::new();
+    let (r, _) = open(&st, "p", rq.clone(), 80, 24).await;
+    assert_eq!(r.err().unwrap().code, "NEED_USERNAME");
+    rq.username = user();
+    let (r, _) = open(&st, "p", rq, 80, 24).await;
+    assert_eq!(r.expect("typed user name is used").username, user());
+}
+
+fn save(st: &Arc<AppState>, username: &str) -> String {
+    let s = crate::store::SessionInput {
+        id: None,
+        name: "saved".into(),
+        host: host(),
+        port: port(),
+        username: username.into(),
+        auth: "password".into(),
+        key_path: None,
+        group: String::new(),
+        description: String::new(),
+        password: None,
+        passphrase: None,
+    };
+    st.store.save_session(&s, None, None).unwrap()
+}
+
+/// Deleting a saved session must not break reconnect / duplicate / SFTP in tabs that are still open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_09_tab_outlives_its_deleted_session() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let id = save(&st, &user());
+    let mut rq = req_pw(Some(&pass()));
+    rq.session_id = Some(id.clone());
+    let (r, _) = open(&st, "p", rq.clone(), 80, 24).await;
+    r.unwrap();
+    st.store.delete_session(&id).unwrap();
+    rq.password = None;
+    let (r, _) = open(&st, "p", rq, 80, 24).await;
+    r.expect("reconnect after the saved session was deleted");
+}
+
+/// Closing a tab while it is still connecting must not leave a live connection behind, and a slow first attempt
+/// must never replace the connection of a newer one in the same pane.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_10_close_while_connecting() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let (slow, live) = slow_link(Duration::from_millis(800), 50_000_000, 50_000_000).await;
+
+    let st2 = st.clone();
+    let first = tokio::spawn(async move { open(&st2, "p", on_port(req_pw(Some(&pass())), slow), 80, 24).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    ssh::close_pane(&st, "p").await;
+    let t = Instant::now();
+    let (r, _) = first.await.unwrap();
+    assert_eq!(r.err().expect("closed pane must not come alive").code, "CANCELLED");
+    assert!(t.elapsed() < Duration::from_millis(400), "close must not wait for the server");
+    assert_eq!(ssh::write_pane(&st, "p", b"x").await.err().unwrap().code, "NOT_CONNECTED");
+
+    // reconnect (Ctrl+Shift+R) during a slow attempt
+    let st2 = st.clone();
+    let first = tokio::spawn(async move { open(&st2, "q", on_port(req_pw(Some(&pass())), slow), 80, 24).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    ssh::close_pane(&st, "q").await;
+    let (r, sink) = open(&st, "q", req_pw(Some(&pass())), 80, 24).await;
+    r.unwrap();
+    assert_eq!(first.await.unwrap().0.err().expect("old attempt is dropped").code, "CANCELLED");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    send(&st, "q", "echo MINE_$((1+1))\r").await;
+    assert!(sink.wait_for("MINE_2", 5).await, "keystrokes went to the wrong connection");
+
+    // same for SFTP
+    let st2 = st.clone();
+    let first = tokio::spawn(async move { open_sftp(&st2, "f", on_port(req_pw(Some(&pass())), slow)).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    sftp::close(&st, "f").await;
+    assert_eq!(first.await.unwrap().err().expect("closed SFTP tab must not come alive").code, "CANCELLED");
+    assert_eq!(sftp::list(&st, "f", "/").await.err().unwrap().code, "NOT_CONNECTED");
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(live.load(Ordering::SeqCst), 0, "a cancelled attempt still holds its connection");
+}
+
+/// A dropped server must be reported as NOT_CONNECTED so the SFTP tab offers "reconnect".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_11_sftp_connection_lost() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let link = droppable_link().await;
+    let o = open_sftp(&st, "f", on_port(req_pw(Some(&pass())), link.0)).await.unwrap();
+    sftp::list(&st, "f", &o.home).await.unwrap();
+    let _ = link.1.send(true);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let e = sftp::list(&st, "f", &o.home).await.err().unwrap();
+    assert_eq!(e.code, "NOT_CONNECTED", "{}", e.message);
+    let e = sftp::mkdir(&st, "f", "/tmp/x").await.err().unwrap();
+    assert_eq!(e.code, "NOT_CONNECTED", "{}", e.message);
+}
+
+/// Link to sshd that is cut when `true` is sent.
+async fn droppable_link() -> (u16, tokio::sync::watch::Sender<bool>) {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = l.accept().await {
+            let mut rx = rx.clone();
+            tokio::spawn(async move {
+                let mut s = tokio::net::TcpStream::connect((host(), port())).await.unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut c, &mut s) => {}
+                    _ = rx.wait_for(|cut| *cut) => {}
+                }
+            });
+        }
+    });
+    (p, tx)
+}
+
+/// Transfers over a slow link (8 Mbps down, 1.2 Mbps up) must finish, not time out after 10 seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_12_transfers_over_slow_link() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let o = open_sftp(&st, "fast", req_pw(Some(&pass()))).await.unwrap();
+    let dir = remote_dir(&st, "fast", &o.home).await;
+    let l = local_dir();
+    let big = l.join("big.bin");
+    std::fs::write(&big, vec![7u8; 18_000_000]).unwrap();
+    xfer(&st, "fast", "u", "upload", &big.to_string_lossy(), &dir, false).await.0.unwrap();
+    let small = l.join("up.bin");
+    std::fs::write(&small, vec![9u8; 3_500_000]).unwrap();
+    let back = l.join("back");
+    std::fs::create_dir_all(&back).unwrap();
+
+    let down = async {
+        let (p, _) = slow_link(Duration::ZERO, 1_000_000, 1_000_000).await;
+        open_sftp(&st, "d", on_port(req_pw(Some(&pass())), p)).await.unwrap();
+        xfer(&st, "d", "d", "download", &format!("{dir}/big.bin"), &back.to_string_lossy(), false).await.0
+    };
+    let up = async {
+        let (p, _) = slow_link(Duration::ZERO, 150_000, 1_000_000).await;
+        open_sftp(&st, "s", on_port(req_pw(Some(&pass())), p)).await.unwrap();
+        xfer(&st, "s", "s", "upload", &small.to_string_lossy(), &dir, false).await.0
+    };
+    let (d, u) = tokio::join!(down, up);
+    println!("[info] slow download: {:?}  slow upload: {:?}", d.as_ref().map_err(|e| e.message.clone()), u.as_ref().map_err(|e| e.message.clone()));
+    d.expect("download over a slow link");
+    u.expect("upload over a slow link");
+    assert_eq!(std::fs::metadata(back.join("big.bin")).unwrap().len(), 18_000_000);
+    sftp::remove(&st, "fast", vec![dir]).await.unwrap();
+    std::fs::remove_dir_all(&l).ok();
+}
+
+/// No `.tacpart` file may stay behind: neither when the SFTP tab is closed during an upload,
+/// nor when the destination turns out to be a folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_13_no_partial_files_left() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let o = open_sftp(&st, "a", req_pw(Some(&pass()))).await.unwrap();
+    let dir = remote_dir(&st, "a", &o.home).await;
+    let l = local_dir();
+    let big = l.join("big.bin");
+    std::fs::write(&big, vec![1u8; 60_000_000]).unwrap();
+
+    let (p, _) = slow_link(Duration::ZERO, 5_000_000, 5_000_000).await;
+    open_sftp(&st, "b", on_port(req_pw(Some(&pass())), p)).await.unwrap();
+    let (st2, dir2, big2) = (st.clone(), dir.clone(), big.to_string_lossy().to_string());
+    let up = tokio::spawn(async move { xfer(&st2, "b", "t", "upload", &big2, &dir2, false).await });
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(names(&st, "a", &dir).await.len(), 1, "upload is running");
+    sftp::close(&st, "b").await;
+    up.await.unwrap().0.unwrap_err();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let left = names(&st, "a", &dir).await;
+
+    // the app quits during an upload
+    let (p, _) = slow_link(Duration::ZERO, 5_000_000, 5_000_000).await;
+    open_sftp(&st, "c", on_port(req_pw(Some(&pass())), p)).await.unwrap();
+    let (st2, dir2, big2) = (st.clone(), dir.clone(), big.to_string_lossy().to_string());
+    let up = tokio::spawn(async move { xfer(&st2, "c", "t2", "upload", &big2, &dir2, false).await });
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(sftp::running_transfers(&st), 1);
+    sftp::close_all(&st).await;
+    up.await.unwrap().0.unwrap_err();
+    assert_eq!(sftp::running_transfers(&st), 0);
+    open_sftp(&st, "a", req_pw(Some(&pass()))).await.unwrap();
+    assert!(names(&st, "a", &dir).await.is_empty(), "quitting left a partial file");
+
+    // a file onto a folder of the same name, both directions
+    std::fs::write(l.join("same"), "file").unwrap();
+    sftp::mkdir(&st, "a", &format!("{dir}/same")).await.unwrap();
+    let e1 = xfer(&st, "a", "x1", "upload", &l.join("same").to_string_lossy(), &dir, true).await.0.unwrap_err();
+    let after_up = names(&st, "a", &dir).await;
+    std::fs::write(l.join("other"), "file").unwrap();
+    xfer(&st, "a", "x2", "upload", &l.join("other").to_string_lossy(), &dir, true).await.0.unwrap();
+    std::fs::create_dir_all(l.join("dl/other")).unwrap();
+    let e2 = xfer(&st, "a", "x3", "download", &format!("{dir}/other"), &l.join("dl").to_string_lossy(), true).await.0.unwrap_err();
+    let after_down: Vec<_> = std::fs::read_dir(l.join("dl")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+    println!("[info] after close: {left:?}; file->folder: {} {after_up:?} / {} {after_down:?}", e1.message, e2.message);
+    assert!(left.is_empty(), "closing the tab left {left:?}");
+    assert_eq!(after_up, vec!["same"]);
+    assert_eq!(after_down, vec!["other"]);
+    sftp::remove(&st, "a", vec![dir]).await.unwrap();
+    std::fs::remove_dir_all(&l).ok();
+}
+
+/// A host that accepts TCP but never speaks SSH (hung sshd, wrong port, half-dead VM) must fail, not hang forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_server_times_out() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut rq = req_pw(Some("x"));
+    rq.host = "127.0.0.1".into();
+    rq.port = Some(l.local_addr().unwrap().port());
+    let st = state();
+    let r = tokio::time::timeout(Duration::from_secs(30), open(&st, "p", rq, 80, 24)).await;
+    let (r, _) = r.expect("still \"connecting\" after 30 seconds");
+    assert_eq!(r.err().unwrap().code, "CONNECT_FAILED");
+}
+
+/// A password typed because the stored one stopped working must be used by SFTP / duplicate / reconnect afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_14_remembers_only_what_works() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let (r, _) = open(&st, "p", req_pw(Some(&pass())), 80, 24).await;
+    r.unwrap();
+    open_sftp(&st, "f", req_pw(None)).await.expect("SFTP with the password that just worked");
+    // another password was stored for this account (session dialog): the remembered one no longer counts
+    st.creds.forget(&user(), &host(), port());
+    assert_eq!(open_sftp(&st, "g", req_pw(None)).await.err().unwrap().code, "NEED_PASSWORD");
+    // a refused password is not offered again
+    open(&st, "p", req_pw(Some(&pass())), 80, 24).await.0.unwrap();
+    let (r, _) = open(&st, "p", req_pw(Some("wrong")), 80, 24).await;
+    assert_eq!(r.err().unwrap().code, "AUTH_FAILED");
+    assert_eq!(open(&st, "p", req_pw(None), 80, 24).await.0.err().unwrap().code, "NEED_PASSWORD");
+    // a password that was sent along but not needed is not known to work
+    let mut rq = req_key("id_plain", None);
+    rq.password = Some("never-checked".into());
+    open(&st, "k", rq, 80, 24).await.0.unwrap();
+    assert_eq!(open(&st, "p", req_pw(None), 80, 24).await.0.err().unwrap().code, "NEED_PASSWORD");
+    // a refused key says nothing about the password of the same account
+    open(&st, "p", req_pw(Some(&pass())), 80, 24).await.0.unwrap();
+    let tmp = std::env::temp_dir().join(format!("tac-unknown-{}", uuid::Uuid::new_v4()));
+    let ok = std::process::Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&tmp).status().unwrap().success();
+    assert!(ok);
+    let mut rq = req_key("x", None);
+    rq.key_path = Some(tmp.to_string_lossy().into());
+    assert_eq!(open(&st, "k", rq, 80, 24).await.0.err().unwrap().code, "AUTH_FAILED");
+    open_sftp(&st, "h", req_pw(None)).await.expect("the password still works");
+}
+
+/// One unreadable file or folder must not stop the rest of a folder transfer.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_15_one_bad_file_does_not_stop_the_folder() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let (r, term) = open(&st, "t", req_pw(Some(&pass())), 200, 24).await;
+    r.unwrap();
+    let o = open_sftp(&st, "a", req_pw(None)).await.unwrap();
+    let dir = remote_dir(&st, "a", &o.home).await;
+    send(&st, "t", &format!("cd {dir}; mkdir p p/closed; for f in a b c closed/x; do echo $f > p/$f; done; chmod 0 p/b p/closed; echo MADE_$((1+1))\r")).await;
+    assert!(term.wait_for("MADE_2", 5).await);
+    let l = local_dir();
+    // the same goes for a name that Windows cannot store, picked next to others
+    send(&st, "t", "echo 1 > 'we\\\\ird'; echo 2 > fine; echo ODD_$((1+1))\r").await;
+    assert!(term.wait_for("ODD_2", 5).await);
+    let items = ["we\\ird", "fine"].map(|n| TransferItem { src: format!("{dir}/{n}"), dest_dir: l.to_string_lossy().into() });
+    let r = sftp::transfer(&st, "a".into(), "y".into(), "download".into(), items.into(), false, Sink::default().event_channel(&st, true)).await;
+    assert_eq!(r.unwrap_err().code, "UNSAFE_NAME");
+    assert_eq!(std::fs::read_to_string(l.join("fine")).unwrap(), "2\n");
+
+    let (r, ev) = xfer(&st, "a", "x", "download", &format!("{dir}/p"), &l.to_string_lossy(), false).await;
+    let e = r.unwrap_err();
+    assert_eq!(e.code, "PERMISSION_DENIED");
+    assert!(e.message.starts_with("2개 실패"), "{}", e.message);
+    assert_eq!(ev.iter().filter(|e| e["type"] == "failed").count(), 2);
+    assert_eq!(std::fs::read_to_string(l.join("p/a")).unwrap(), "a\n");
+    assert_eq!(std::fs::read_to_string(l.join("p/c")).unwrap(), "c\n", "files after the bad one are transferred too");
+    let mut got: Vec<_> = std::fs::read_dir(l.join("p")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+    got.sort();
+    assert_eq!(got, ["a", "c"]);
+    send(&st, "t", "chmod -R u+rwx p; echo FIXED_$((1+1))\r").await;
+    assert!(term.wait_for("FIXED_2", 5).await);
+    sftp::remove(&st, "a", vec![dir]).await.unwrap();
+    std::fs::remove_dir_all(&l).ok();
+}
+
+/// "Cancel" must answer at once although megabytes are still queued on a slow link, and the half-written file must
+/// still go away, also when the tab or the app is closed right after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_16_cancel_and_quit_on_a_slow_link() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let o = open_sftp(&st, "a", req_pw(Some(&pass()))).await.unwrap();
+    let dir = remote_dir(&st, "a", &o.home).await;
+    let l = local_dir();
+    let big = l.join("big.bin");
+    std::fs::write(&big, vec![1u8; 20_000_000]).unwrap();
+    let mut running = Vec::new();
+    for id in ["cancelled", "closed", "open1", "open2"] {
+        let (p, _) = slow_link(Duration::ZERO, 150_000, 1_000_000).await;
+        open_sftp(&st, id, on_port(req_pw(Some(&pass())), p)).await.unwrap();
+        let sub = format!("{dir}/{id}");
+        sftp::mkdir(&st, "a", &sub).await.unwrap();
+        let (st2, big2) = (st.clone(), big.to_string_lossy().to_string());
+        running.push(tokio::spawn(async move { xfer(&st2, id, id, "upload", &big2, &sub, false).await.0 }));
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(sftp::running_transfers(&st), 4);
+
+    let t = Instant::now();
+    sftp::cancel(&st, "cancelled");
+    assert_eq!(running.remove(0).await.unwrap().unwrap_err().code, "CANCELLED");
+    let took = t.elapsed();
+    let st2 = st.clone();
+    tokio::spawn(async move { sftp::close(&st2, "closed").await });
+    running.remove(0).await.unwrap().unwrap_err();
+    assert_eq!(sftp::running_transfers(&st), 2);
+    assert!(sftp::cleaning_up(&st));
+
+    let t = Instant::now();
+    sftp::close_all(&st).await;
+    println!("[measure] cancel answered after {took:?}, quitting took {:?}", t.elapsed());
+    assert!(took < Duration::from_secs(3), "cancel took {took:?}");
+    assert!(t.elapsed() < Duration::from_secs(28), "tabs were closed one after the other");
+    assert!(!sftp::cleaning_up(&st));
+    open_sftp(&st, "a", req_pw(Some(&pass()))).await.unwrap();
+    for id in ["cancelled", "closed", "open1", "open2"] {
+        assert!(names(&st, "a", &format!("{dir}/{id}")).await.is_empty(), "{id}: partial file left");
+    }
+    sftp::remove(&st, "a", vec![dir]).await.unwrap();
+    std::fs::remove_dir_all(&l).ok();
+}
+
+/// Data of a cancelled upload that is still queued on a slow link must not end up in the same file uploaded again
+/// from another tab.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_17_upload_again_from_another_tab_after_cancel() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let o = open_sftp(&st, "a", req_pw(Some(&pass()))).await.unwrap();
+    let dir = remote_dir(&st, "a", &o.home).await;
+    let l = local_dir();
+    let f = l.join("data.bin");
+    std::fs::write(&f, vec![1u8; 20_000_000]).unwrap();
+    let (p, _) = slow_link(Duration::ZERO, 150_000, 1_000_000).await;
+    open_sftp(&st, "slow", on_port(req_pw(Some(&pass())), p)).await.unwrap();
+    let (st2, dir2, f2) = (st.clone(), dir.clone(), f.to_string_lossy().to_string());
+    let first = tokio::spawn(async move { xfer(&st2, "slow", "1", "upload", &f2, &dir2, true).await.0 });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    sftp::cancel(&st, "1");
+    first.await.unwrap().unwrap_err();
+
+    std::fs::write(&f, vec![2u8; 1000]).unwrap();
+    xfer(&st, "a", "2", "upload", &f.to_string_lossy(), &dir, true).await.0.unwrap();
+    let end = Instant::now() + Duration::from_secs(40);
+    while sftp::cleaning_up(&st) && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let left = sftp::list(&st, "a", &dir).await.unwrap();
+    assert_eq!(left.iter().map(|e| (e.name.as_str(), e.size)).collect::<Vec<_>>(), [("data.bin", 1000)]);
+    sftp::remove(&st, "a", vec![dir]).await.unwrap();
+    std::fs::remove_dir_all(&l).ok();
+}
+
+/// The link drops in the middle of the login: the remembered password was not refused, so it stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_18_link_lost_during_login_keeps_the_password() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if !enabled() {
+        return;
+    }
+    // cuts the connection once `limit` bytes were sent to the server
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p = l.local_addr().unwrap().port();
+    let limit = Arc::new(AtomicUsize::new(usize::MAX));
+    let lim = limit.clone();
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = l.accept().await {
+            let limit = lim.load(Ordering::SeqCst);
+            tokio::spawn(async move {
+                let s = tokio::net::TcpStream::connect((host(), port())).await.unwrap();
+                let (mut sr, mut sw) = s.into_split();
+                let (mut cr, mut cw) = c.split();
+                let up = async {
+                    let (mut sent, mut b) = (0, [0u8; 4096]);
+                    while let Ok(n @ 1..) = cr.read(&mut b).await {
+                        sent += n;
+                        if sent > limit || sw.write_all(&b[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! { _ = up => {}, _ = tokio::io::copy(&mut sr, &mut cw) => {} }
+            });
+        }
+    });
+    let st = state();
+    open(&st, "p", on_port(req_pw(Some(&pass())), p), 80, 24).await.0.unwrap();
+    let mut codes = Vec::new();
+    for n in (900..1800).step_by(28) {
+        limit.store(n, Ordering::SeqCst);
+        codes.push(open(&st, "p", on_port(req_pw(None), p), 80, 24).await.0.map(|_| "ok").unwrap_or_else(|e| e.code));
+    }
+    println!("[info] {codes:?}");
+    assert!(codes.contains(&"AUTH_FAILED"), "the cut never hit the login: {codes:?}");
+    assert!(!codes.contains(&"NEED_PASSWORD"), "the password was forgotten: {codes:?}");
 }

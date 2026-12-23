@@ -145,6 +145,7 @@ impl Store {
         pp_blob: Option<Option<Vec<u8>>>,
     ) -> anyhow::Result<String> {
         let id = s.id.clone().filter(|x| !x.is_empty()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let group = clean_group(&s.group);
         let c = self.conn.lock();
         c.execute(
             "INSERT INTO sessions (id,name,host,port,username,auth,key_path,grp,description)
@@ -159,7 +160,7 @@ impl Store {
                 s.username.trim(),
                 s.auth,
                 s.key_path.as_deref().map(str::trim).filter(|x| !x.is_empty()),
-                s.group.trim(),
+                group,
                 s.description
             ],
         )?;
@@ -169,8 +170,8 @@ impl Store {
         if let Some(b) = pp_blob {
             c.execute("UPDATE sessions SET passphrase_blob=?2 WHERE id=?1", params![id, b])?;
         }
-        if !s.group.trim().is_empty() {
-            c.execute("INSERT OR IGNORE INTO groups(name) VALUES (?1)", [s.group.trim()])?;
+        if !group.is_empty() {
+            c.execute("INSERT OR IGNORE INTO groups(name) VALUES (?1)", [group])?;
         }
         Ok(id)
     }
@@ -194,10 +195,11 @@ impl Store {
     }
 
     pub fn move_session(&self, id: &str, group: &str) -> anyhow::Result<()> {
+        let group = clean_group(group);
         let c = self.conn.lock();
-        c.execute("UPDATE sessions SET grp=?2 WHERE id=?1", params![id, group.trim()])?;
-        if !group.trim().is_empty() {
-            c.execute("INSERT OR IGNORE INTO groups(name) VALUES (?1)", [group.trim()])?;
+        c.execute("UPDATE sessions SET grp=?2 WHERE id=?1", params![id, group])?;
+        if !group.is_empty() {
+            c.execute("INSERT OR IGNORE INTO groups(name) VALUES (?1)", [group])?;
         }
         Ok(())
     }
@@ -212,32 +214,56 @@ impl Store {
     }
 
     pub fn create_group(&self, name: &str) -> anyhow::Result<()> {
-        if name.trim().is_empty() {
+        let name = clean_group(name);
+        if name.is_empty() {
             anyhow::bail!("그룹 이름이 비어 있습니다");
         }
-        self.conn.lock().execute("INSERT OR IGNORE INTO groups(name) VALUES (?1)", [name.trim()])?;
+        self.conn.lock().execute("INSERT OR IGNORE INTO groups(name) VALUES (?1)", [name])?;
         Ok(())
     }
 
+    /// Renames a group together with its sub-groups, all or nothing.
     pub fn rename_group(&self, old: &str, new: &str) -> anyhow::Result<()> {
-        let new = new.trim();
+        let new = clean_group(new);
         if new.is_empty() {
             anyhow::bail!("그룹 이름이 비어 있습니다");
         }
-        let mut c = self.conn.lock();
-        let tx = c.transaction()?;
-        tx.execute("INSERT OR IGNORE INTO groups(name) VALUES (?1)", [new])?;
-        tx.execute("UPDATE sessions SET grp=?2 WHERE grp=?1", params![old, new])?;
-        tx.execute("DELETE FROM groups WHERE name=?1", [old])?;
-        tx.commit()?;
-        Ok(())
+        self.regroup(old, |rest| Some(format!("{new}{rest}")))
     }
 
-    /// Deleting a group never deletes sessions; they move to the root.
+    /// Deletes a group and its sub-groups. Never deletes sessions; they move to the root.
     pub fn delete_group(&self, name: &str) -> anyhow::Result<()> {
-        let c = self.conn.lock();
-        c.execute("UPDATE sessions SET grp='' WHERE grp=?1", [name])?;
-        c.execute("DELETE FROM groups WHERE name=?1", [name])?;
+        self.regroup(name, |_| None)
+    }
+
+    /// Applies `to` to the group `name` and everything below it. It gets the part after `name` ("" or "/sub") and
+    /// returns the new path, or None for "no group". Every row is looked at once, so nothing is moved twice.
+    fn regroup(&self, name: &str, to: impl Fn(&str) -> Option<String>) -> anyhow::Result<()> {
+        let name = clean_group(name);
+        let target = |g: &str| {
+            let g = clean_group(g);
+            g.strip_prefix(&name).filter(|rest| rest.is_empty() || rest.starts_with('/')).map(&to)
+        };
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        let texts = |sql: &str| -> rusqlite::Result<Vec<String>> { tx.prepare(sql)?.query_map([], |r| r.get(0))?.collect() };
+        let groups = texts("SELECT name FROM groups")?;
+        let used = texts("SELECT DISTINCT grp FROM sessions WHERE grp<>''")?;
+        let sessions: Vec<(String, String)> =
+            tx.prepare("SELECT id, grp FROM sessions WHERE grp<>''")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        for (id, grp) in &sessions {
+            if let Some(new) = target(grp) {
+                tx.execute("UPDATE sessions SET grp=?2 WHERE id=?1", params![id, new.unwrap_or_default()])?;
+            }
+        }
+        let moved: Vec<(&String, Option<String>)> = groups.iter().chain(&used).filter_map(|g| Some((g, target(g)?))).collect();
+        for (g, _) in &moved {
+            tx.execute("DELETE FROM groups WHERE name=?1", [g])?;
+        }
+        for new in moved.iter().filter_map(|(_, new)| new.as_ref()) {
+            tx.execute("INSERT OR IGNORE INTO groups(name) VALUES (?1)", [new])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -289,6 +315,11 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+/// "/Lab//VM/ " and "Lab/VM" are the same place in the tree, so they are stored the same way.
+fn clean_group(path: &str) -> String {
+    path.split('/').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/")
 }
 
 fn row_to_info(r: &rusqlite::Row) -> rusqlite::Result<SessionInfo> {
@@ -343,6 +374,66 @@ mod tests {
         assert_eq!(s.list_sessions().unwrap().len(), 1);
         s.trust_host("Host.Example", 22, "ssh-ed25519", "SHA256:abc").unwrap();
         assert_eq!(s.known_host("host.example", 22).unwrap().unwrap().fingerprint, "SHA256:abc");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn temp_store() -> (Store, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tac-test-{}", uuid::Uuid::new_v4()));
+        (Store::open(&dir).unwrap(), dir)
+    }
+
+    fn add(s: &Store, name: &str, group: &str) {
+        let input = SessionInput {
+            id: None,
+            name: name.into(),
+            host: "h".into(),
+            port: 22,
+            username: "u".into(),
+            auth: "password".into(),
+            key_path: None,
+            group: group.into(),
+            description: String::new(),
+            password: None,
+            passphrase: None,
+        };
+        s.save_session(&input, None, None).unwrap();
+    }
+
+    fn group_of(s: &Store, name: &str) -> String {
+        s.list_sessions().unwrap().into_iter().find(|x| x.name == name).unwrap().group
+    }
+
+    #[test]
+    fn renaming_a_group_into_its_own_subgroup_moves_each_session_once() {
+        let (s, dir) = temp_store();
+        add(&s, "top", "A");
+        add(&s, "sub", "A/B");
+        s.rename_group("A", "A/B").unwrap();
+        assert_eq!(group_of(&s, "top"), "A/B");
+        assert_eq!(group_of(&s, "sub"), "A/B/B");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn renaming_a_group_to_the_same_name_keeps_it() {
+        let (s, dir) = temp_store();
+        s.create_group("Empty").unwrap();
+        s.rename_group("Empty", "Empty ").unwrap();
+        assert_eq!(s.list_groups().unwrap(), vec!["Empty"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn oddly_written_group_paths_can_still_be_deleted() {
+        let (s, dir) = temp_store();
+        s.create_group("/Lab//VM/").unwrap();
+        assert_eq!(s.list_groups().unwrap(), vec!["Lab/VM"]);
+        // written by 1.2.0, which stored the path as typed
+        s.conn.lock().execute("INSERT INTO groups(name) VALUES ('/Old')", []).unwrap();
+        add(&s, "x", "Labs");
+        s.delete_group("Old").unwrap();
+        s.delete_group("Lab").unwrap();
+        assert_eq!(s.list_groups().unwrap(), vec!["Labs"], "a group whose name only starts the same stays");
         std::fs::remove_dir_all(dir).ok();
     }
 }

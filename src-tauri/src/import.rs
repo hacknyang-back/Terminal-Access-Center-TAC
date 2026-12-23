@@ -43,7 +43,7 @@ pub fn default_xshell_dirs() -> Vec<PathBuf> {
     out
 }
 
-fn decode_text(bytes: &[u8]) -> String {
+pub fn decode_text(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
         let u: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         return String::from_utf16_lossy(&u);
@@ -176,7 +176,45 @@ const UNSUPPORTED: &[&str] = &[
     "forwardagent",
 ];
 
+/// Splits a config line into keyword and arguments: `Key value`, `Key=value`, "quoted value", trailing # comment.
+fn config_words(line: &str) -> Vec<String> {
+    let mut words = vec![];
+    let mut cur: Option<String> = None;
+    let mut quoted = false;
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                cur.get_or_insert_with(String::new);
+            }
+            '#' if !quoted && cur.is_none() => break,
+            // "=" separates only the keyword from its first argument
+            c if !quoted && (c.is_whitespace() || (c == '=' && words.is_empty())) => words.extend(cur.take()),
+            '=' if !quoted && words.len() == 1 && cur.is_none() => {}
+            c => cur.get_or_insert_with(String::new).push(c),
+        }
+    }
+    words.extend(cur);
+    words
+}
+
+/// OpenSSH host pattern: `*` any text, `?` any one character.
+fn wildcard(pat: &[char], text: &[char]) -> bool {
+    match pat.split_first() {
+        None => text.is_empty(),
+        Some(('*', rest)) => (0..=text.len()).any(|i| wildcard(rest, &text[i..])),
+        Some((p, rest)) => text.split_first().is_some_and(|(t, more)| (*p == '?' || p == t) && wildcard(rest, more)),
+    }
+}
+
+fn host_matches(patterns: &[String], alias: &str) -> bool {
+    let chars = |s: &str| s.to_lowercase().chars().collect::<Vec<_>>();
+    let hit = |p: &str| wildcard(&chars(p), &chars(alias));
+    patterns.iter().any(|p| !p.starts_with('!') && hit(p)) && !patterns.iter().any(|p| p.strip_prefix('!').is_some_and(hit))
+}
+
 pub fn parse_ssh_config(text: &str, source: &str) -> ImportPreview {
+    #[derive(Default)]
     struct Block {
         patterns: Vec<String>,
         hostname: Option<String>,
@@ -185,29 +223,19 @@ pub fn parse_ssh_config(text: &str, source: &str) -> ImportPreview {
         identity: Option<String>,
         notes: Vec<String>,
     }
-    let mut blocks: Vec<Block> = vec![];
+    // options before the first Host line apply to every host
+    let mut blocks: Vec<Block> = vec![Block { patterns: vec!["*".into()], ..Default::default() }];
     let mut warnings = vec![];
     let mut in_match = false;
     for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (k, v) = match line.split_once(|c: char| c.is_whitespace() || c == '=') {
-            Some((k, v)) => (k.trim().to_lowercase(), v.trim().trim_start_matches('=').trim().trim_matches('"').to_string()),
-            None => (line.to_lowercase(), String::new()),
-        };
+        let mut words = config_words(raw).into_iter();
+        let Some(k) = words.next().map(|k| k.to_lowercase()) else { continue };
+        let args: Vec<String> = words.collect();
+        let v = args.join(" ");
         match k.as_str() {
             "host" => {
                 in_match = false;
-                blocks.push(Block {
-                    patterns: v.split_whitespace().map(String::from).collect(),
-                    hostname: None,
-                    user: None,
-                    port: None,
-                    identity: None,
-                    notes: vec![],
-                });
+                blocks.push(Block { patterns: args, ..Default::default() });
             }
             "match" => {
                 in_match = true;
@@ -216,47 +244,49 @@ pub fn parse_ssh_config(text: &str, source: &str) -> ImportPreview {
             "include" => warnings.push(format!("Include는 지원하지 않아 무시했습니다: {v}")),
             _ if in_match => {}
             _ => {
-                let Some(b) = blocks.last_mut() else {
-                    continue; // global options before the first Host: ignored
-                };
+                let b = blocks.last_mut().expect("there is always the global block");
+                let first = args.into_iter().next().filter(|a| !a.is_empty());
+                // as in OpenSSH, the first value given for an option wins
                 match k.as_str() {
-                    "hostname" => b.hostname = Some(v),
-                    "user" => b.user = Some(v),
-                    "port" => b.port = v.parse().ok(),
-                    "identityfile" => {
-                        if b.identity.is_none() {
-                            b.identity = Some(v)
-                        }
-                    }
+                    "hostname" => b.hostname = b.hostname.take().or(first),
+                    "user" => b.user = b.user.take().or(first),
+                    "port" => b.port = b.port.or(first.and_then(|p| p.parse().ok())),
+                    "identityfile" => b.identity = b.identity.take().or(first.filter(|f| !f.eq_ignore_ascii_case("none"))),
                     other if UNSUPPORTED.contains(&other) => b.notes.push(format!("{k} 미지원 (무시됨)")),
                     _ => {}
                 }
             }
         }
     }
-    let mut items = vec![];
-    for b in blocks {
+    let mut items: Vec<ImportItem> = vec![];
+    for b in &blocks {
         for pat in &b.patterns {
             if pat.contains('*') || pat.contains('?') || pat.starts_with('!') {
                 continue; // wildcard defaults, not a concrete host
             }
-            let host = b.hostname.clone().unwrap_or_else(|| pat.clone());
+            if items.iter().any(|i| i.name == *pat) {
+                continue; // the same alias in a second Host block: its options are already merged below
+            }
+            // every block that matches this alias contributes, in file order ("Host *" usually holds the defaults)
+            let hits: Vec<&Block> = blocks.iter().filter(|b| host_matches(&b.patterns, pat)).collect();
+            let host = hits.iter().find_map(|b| b.hostname.clone()).unwrap_or_else(|| pat.clone());
             if host.contains('%') {
                 warnings.push(format!("{pat}: HostName의 % 토큰은 지원하지 않아 건너뛰었습니다"));
                 continue;
             }
-            let mut notes = b.notes.clone();
-            let username = b.user.clone().unwrap_or_default();
+            let mut notes: Vec<String> = hits.iter().flat_map(|b| b.notes.clone()).collect();
+            let username = hits.iter().find_map(|b| b.user.clone()).unwrap_or_default();
             if username.is_empty() {
                 notes.push("User가 없어 접속 시 입력이 필요합니다".into());
             }
+            let identity = hits.iter().find_map(|b| b.identity.clone());
             items.push(ImportItem {
                 name: pat.clone(),
                 host,
-                port: b.port.unwrap_or(22),
+                port: hits.iter().find_map(|b| b.port).unwrap_or(22),
                 username,
-                auth: if b.identity.is_some() { "key".into() } else { "password".into() },
-                key_path: b.identity.clone(),
+                auth: if identity.is_some() { "key".into() } else { "password".into() },
+                key_path: identity,
                 group: "OpenSSH".into(),
                 source: source.into(),
                 notes,
@@ -303,5 +333,25 @@ mod tests {
         assert!(p.warnings.iter().any(|w| w.contains("Include")));
         assert!(p.warnings.iter().any(|w| w.contains("Match")));
         assert_eq!(p.items[2].host, "bastion.example.com");
+    }
+
+    #[test]
+    fn ssh_config_comments_quotes_and_equals() {
+        let cfg = "Host web # production\n  HostName = 10.0.0.2 # web\n  User=\"deploy\"\n  IdentityFile \"~/my keys/id\"\n";
+        let p = parse_ssh_config(cfg, "cfg");
+        assert_eq!(p.items.len(), 1);
+        let w = &p.items[0];
+        assert_eq!((w.name.as_str(), w.host.as_str(), w.username.as_str()), ("web", "10.0.0.2", "deploy"));
+        assert_eq!(w.key_path.as_deref(), Some("~/my keys/id"));
+    }
+
+    #[test]
+    fn ssh_config_defaults_apply_like_openssh() {
+        let cfg = "Host web\n  HostName 10.0.0.5\n  Port 2200\n  Port 1\nHost db !web\n  HostName 10.0.0.6\n  User postgres\nHost *\n  User ubuntu\n  Port 2222\n  IdentityFile ~/.ssh/lab\n";
+        let p = parse_ssh_config(cfg, "cfg");
+        let get = |n: &str| p.items.iter().find(|i| i.name == n).unwrap();
+        assert_eq!((get("web").username.as_str(), get("web").port, get("web").auth.as_str()), ("ubuntu", 2200, "key"));
+        assert_eq!((get("db").username.as_str(), get("db").port), ("postgres", 2222));
+        assert_eq!(p.items.len(), 2);
     }
 }

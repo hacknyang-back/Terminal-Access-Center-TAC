@@ -10,6 +10,8 @@ use russh::keys::{HashAlg, PrivateKeyWithHashAlg};
 use russh::{client, ChannelMsg, Disconnect};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -85,7 +87,7 @@ pub struct Resolved {
 
 impl Resolved {
     pub fn cache_key(&self) -> String {
-        format!("{}@{}:{}", self.username, self.host.to_lowercase(), self.port)
+        cache_key(&self.username, &self.host, self.port)
     }
 }
 
@@ -122,12 +124,72 @@ impl HostKeyPrompts {
     }
 }
 
-/// Passwords/passphrases typed during this app run, kept in memory only so that
+/// Passwords/passphrases that worked during this app run, kept in memory only so that
 /// tab duplicate / reconnect / SFTP do not ask again. Never persisted unless the user
 /// chose "save" (then DPAPI).
 #[derive(Default)]
 pub struct CredCache {
-    map: PMutex<HashMap<String, (Option<String>, Option<String>)>>,
+    passwords: PMutex<HashMap<String, String>>,
+    /// by account and key file: two sessions on one account may use different keys
+    passphrases: PMutex<HashMap<(String, Option<String>), String>>,
+}
+
+impl CredCache {
+    /// The user stored another password/passphrase for this account: what was typed earlier no longer counts.
+    /// Without a user name (typed at connect time) that means every account on this server.
+    pub fn forget(&self, username: &str, host: &str, port: u16) {
+        let key = cache_key(username, host, port);
+        let hit = |k: &str| if username.is_empty() { k.ends_with(&key) } else { k == key };
+        self.passwords.lock().retain(|k, _| !hit(k));
+        self.passphrases.lock().retain(|(k, _), _| !hit(k));
+    }
+}
+
+fn cache_key(username: &str, host: &str, port: u16) -> String {
+    format!("{username}@{}:{port}", host.to_lowercase())
+}
+
+/// Id of one attempt's host-key question (a pane can have a new attempt while an old one is being torn down).
+pub fn new_request_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// Connection attempts that are still running, by pane / SFTP tab id. Starting a new attempt with the same id or
+/// closing the tab cancels the old one, so a slow server can never bring a closed tab back to life.
+#[derive(Default)]
+pub struct Attempts {
+    seq: AtomicU64,
+    map: PMutex<HashMap<String, (u64, oneshot::Sender<()>)>>,
+}
+
+impl Attempts {
+    fn begin(&self, id: &str) -> (u64, oneshot::Receiver<()>) {
+        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.map.lock().insert(id.to_string(), (n, tx)); // dropping an older sender cancels that attempt
+        (n, rx)
+    }
+
+    pub fn cancel(&self, id: &str) {
+        self.map.lock().remove(id);
+    }
+
+    /// Runs `work`; its result only counts if the attempt was not cancelled in the meantime. `keep` stores the new
+    /// connection and runs under the same lock as `cancel`, so a tab closed right now cannot slip through.
+    pub async fn run<T, R>(&self, id: &str, work: impl Future<Output = CmdResult<T>>, keep: impl FnOnce(T) -> R) -> CmdResult<R> {
+        let cancelled = || CmdError::new("CANCELLED", "연결을 취소했습니다");
+        let (n, stop) = self.begin(id);
+        let res = tokio::select! {
+            r = work => r,
+            _ = stop => return Err(cancelled()),
+        };
+        let mut map = self.map.lock();
+        if map.get(id).map(|a| a.0) != Some(n) {
+            return Err(cancelled());
+        }
+        map.remove(id);
+        res.map(keep)
+    }
 }
 
 // ---------------------------------------------------------------- handler
@@ -140,6 +202,8 @@ pub struct Client {
     host: String,
     port: u16,
     pub reject_reason: Arc<PMutex<Option<String>>>,
+    /// true while the host-key question is on screen: that time does not count as a slow server
+    waiting_for_user: Arc<AtomicBool>,
 }
 
 impl client::Handler for Client {
@@ -173,7 +237,9 @@ impl client::Handler for Client {
             fingerprint: fp.clone(),
             old_fingerprint: old,
         });
+        self.waiting_for_user.store(true, Ordering::SeqCst);
         let accepted = matches!(tokio::time::timeout(Duration::from_secs(300), rx).await, Ok(Ok(true)));
+        self.waiting_for_user.store(false, Ordering::SeqCst);
         self.prompts.pending.lock().remove(&self.request_id);
         if accepted {
             let _ = self.store.trust_host(&self.host, self.port, &alg, &fp);
@@ -201,16 +267,22 @@ pub type SshHandle = client::Handle<Client>;
 // ---------------------------------------------------------------- resolve + connect
 
 pub fn resolve(state: &AppState, req: &ConnectRequest) -> CmdResult<Resolved> {
-    let mut r = if let Some(id) = req.session_id.as_deref().filter(|s| !s.is_empty()) {
-        let s = state
-            .store
-            .get_session(id)?
-            .ok_or_else(|| CmdError::new("NOT_FOUND", "세션을 찾을 수 없습니다"))?;
+    let saved = match req.session_id.as_deref().filter(|s| !s.is_empty()) {
+        Some(id) => match state.store.get_session(id)? {
+            Some(s) => Some(s),
+            // deleted while its tab was open: the tab still knows where it was connected
+            None if !req.host.trim().is_empty() => None,
+            None => return Err(CmdError::new("NOT_FOUND", "세션을 찾을 수 없습니다")),
+        },
+        None => None,
+    };
+    let mut r = if let Some(s) = saved {
         Resolved {
             session_id: Some(s.id),
             host: s.host,
             port: s.port,
-            username: s.username,
+            // sessions may be saved without a user name (imports): then the one typed at connect time is used
+            username: if s.username.is_empty() { req.username.trim().to_string() } else { s.username },
             auth: s.auth,
             key_path: s.key_path,
             password: None,
@@ -235,9 +307,12 @@ pub fn resolve(state: &AppState, req: &ConnectRequest) -> CmdResult<Resolved> {
         return Err(CmdError::new("NEED_USERNAME", "사용자 이름이 필요합니다"));
     }
 
-    // 1) freshly typed  2) saved (DPAPI)  3) in-memory cache for this run
-    r.password = req.password.clone().filter(|p| !p.is_empty());
-    r.passphrase = req.passphrase.clone().filter(|p| !p.is_empty());
+    // 1) freshly typed  2) worked earlier in this run  3) saved (DPAPI)
+    // The cache comes before the saved value: when a server password changed, the one the user typed is the good one.
+    let cached_pw = state.creds.passwords.lock().get(&r.cache_key()).cloned();
+    let cached_pp = state.creds.passphrases.lock().get(&(r.cache_key(), r.key_path.clone())).cloned();
+    r.password = req.password.clone().filter(|p| !p.is_empty()).or(cached_pw);
+    r.passphrase = req.passphrase.clone().filter(|p| !p.is_empty()).or(cached_pp);
     if let Some(id) = &r.session_id {
         if r.password.is_none() || r.passphrase.is_none() {
             let (pw, pp) = state.store.get_secret_blobs(id)?;
@@ -258,16 +333,6 @@ pub fn resolve(state: &AppState, req: &ConnectRequest) -> CmdResult<Resolved> {
                         r.passphrase = Some(p);
                     }
                 }
-            }
-        }
-    }
-    if r.password.is_none() || r.passphrase.is_none() {
-        if let Some((pw, pp)) = state.creds.map.lock().get(&r.cache_key()).cloned() {
-            if r.password.is_none() {
-                r.password = pw;
-            }
-            if r.passphrase.is_none() {
-                r.passphrase = pp;
             }
         }
     }
@@ -293,6 +358,33 @@ pub struct Connected {
     pub resolved: Resolved,
 }
 
+/// How long a server may take for the SSH handshake after TCP is up (a hung sshd never answers).
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Resolves when the handshake took too long. Time the user spends on the host-key question is not counted.
+async fn handshake_overdue(waiting_for_user: Arc<AtomicBool>) {
+    const STEP: Duration = Duration::from_millis(250);
+    let mut spent = Duration::ZERO;
+    while spent < HANDSHAKE_TIMEOUT {
+        tokio::time::sleep(STEP).await;
+        if !waiting_for_user.load(Ordering::SeqCst) {
+            spent += STEP;
+        }
+    }
+}
+
+/// Shuts the socket down when a connection attempt is dropped half-way. russh runs the handshake in its own task,
+/// which would otherwise keep the socket open.
+struct ShutdownOnDrop(Option<std::net::TcpStream>);
+
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.take() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 pub async fn connect(
     state: &AppState,
     mut r: Resolved,
@@ -309,6 +401,7 @@ pub async fn connect(
         ..Default::default()
     });
     let reject_reason = Arc::new(PMutex::new(None));
+    let waiting_for_user = Arc::new(AtomicBool::new(false));
     let handler = Client {
         store: state.store.clone(),
         prompts: state.prompts.clone(),
@@ -317,6 +410,7 @@ pub async fn connect(
         host: r.host.clone(),
         port: r.port,
         reject_reason: reject_reason.clone(),
+        waiting_for_user: waiting_for_user.clone(),
     };
 
     let addr = (r.host.clone(), r.port);
@@ -325,8 +419,21 @@ pub async fn connect(
         .map_err(|_| CmdError::new("CONNECT_FAILED", format!("{}:{} 연결 시간 초과 (10초)", r.host, r.port)))?
         .map_err(|e| CmdError::new("CONNECT_FAILED", format!("{}:{} 에 연결할 수 없습니다: {e}", r.host, r.port)))?;
     let _ = tcp.set_nodelay(true);
+    let io_err = |e: std::io::Error| CmdError::new("CONNECT_FAILED", format!("{}:{} 연결 오류: {e}", r.host, r.port));
+    let std_tcp = tcp.into_std().map_err(io_err)?;
+    let mut guard = ShutdownOnDrop(Some(std_tcp.try_clone().map_err(io_err)?));
+    let tcp = tokio::net::TcpStream::from_std(std_tcp).map_err(io_err)?;
 
-    let mut handle = match client::connect_stream(config, tcp, handler).await {
+    let handshake = tokio::select! {
+        r = client::connect_stream(config, tcp, handler) => r,
+        _ = handshake_overdue(waiting_for_user) => {
+            return Err(CmdError::new(
+                "CONNECT_FAILED",
+                format!("{}:{} 서버가 SSH 응답을 하지 않습니다 ({}초)", r.host, r.port, HANDSHAKE_TIMEOUT.as_secs()),
+            ));
+        }
+    };
+    let mut handle = match handshake {
         Ok(h) => h,
         Err(e) => {
             if let Some(reason) = reject_reason.lock().clone() {
@@ -336,16 +443,44 @@ pub async fn connect(
         }
     };
 
-    authenticate(&mut handle, &mut r).await?;
-
-    // Remember typed secrets for this run only (duplicate / reconnect / SFTP).
-    if r.password.is_some() || r.passphrase.is_some() {
-        state.creds.map.lock().insert(r.cache_key(), (r.password.clone(), r.passphrase.clone()));
+    let account = r.cache_key();
+    match authenticate(&mut handle, &mut r).await {
+        // remember what worked for this run only (duplicate / reconnect / SFTP)
+        Ok(Proof::Password) => {
+            if let Some(pw) = &r.password {
+                state.creds.passwords.lock().insert(account, pw.clone());
+            }
+        }
+        Ok(Proof::Key) => {
+            if let Some(pp) = &r.passphrase {
+                state.creds.passphrases.lock().insert((account, r.key_path.clone()), pp.clone());
+            }
+        }
+        Err(e) => {
+            // never offer again what was refused
+            if e.code == "NEED_PASSPHRASE" {
+                state.creds.passphrases.lock().remove(&(account, r.key_path.clone()));
+            } else if e.code == "AUTH_FAILED" && r.auth != "key" {
+                // russh reports a connection lost during login as a refusal: then the password may still be right
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if !handle.is_closed() {
+                    state.creds.passwords.lock().remove(&account);
+                }
+            }
+            return Err(e);
+        }
     }
+    guard.0 = None; // connected: from here on the handle owns the socket
     Ok(Connected { handle, resolved: r })
 }
 
-async fn authenticate(handle: &mut SshHandle, r: &mut Resolved) -> CmdResult<()> {
+/// What the server accepted.
+enum Proof {
+    Key,
+    Password,
+}
+
+async fn authenticate(handle: &mut SshHandle, r: &mut Resolved) -> CmdResult<Proof> {
     let user = r.username.clone();
 
     // --- public key
@@ -389,7 +524,7 @@ async fn authenticate(handle: &mut SshHandle, r: &mut Resolved) -> CmdResult<()>
         };
         let hash = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
         match handle.authenticate_publickey(user.clone(), PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await {
-            Ok(res) if res.success() => return Ok(()),
+            Ok(res) if res.success() => return Ok(Proof::Key),
             Ok(_) => key_err = Some(CmdError::new("AUTH_FAILED", "서버가 공개 키를 거부했습니다")),
             Err(e) => return Err(CmdError::new("CONNECT_FAILED", format!("인증 중 연결 끊김: {e}"))),
         }
@@ -403,12 +538,12 @@ async fn authenticate(handle: &mut SshHandle, r: &mut Resolved) -> CmdResult<()>
         return Err(CmdError::new("NEED_PASSWORD", "비밀번호가 필요합니다"));
     };
     match handle.authenticate_password(user.clone(), pw.clone()).await {
-        Ok(res) if res.success() => return Ok(()),
+        Ok(res) if res.success() => return Ok(Proof::Password),
         Ok(_) => {}
         Err(e) => return Err(CmdError::new("CONNECT_FAILED", format!("인증 중 연결 끊김: {e}"))),
     }
     if kbd_interactive_password(handle, &user, &pw).await {
-        return Ok(());
+        return Ok(Proof::Password);
     }
     r.password = None;
     Err(CmdError::new("AUTH_FAILED", "사용자 이름 또는 비밀번호가 올바르지 않습니다"))
@@ -497,9 +632,35 @@ pub async fn open_pane(
             let _ = old.handle.disconnect(Disconnect::ByApplication, "", "en").await;
         });
     }
-    let resolved = resolve(state, &req)?;
-    let Connected { handle, resolved } = connect(state, resolved, Some(on_event.clone()), pane_id.clone()).await?;
-    let warning = maybe_save_password(state, &resolved, &req);
+    let request_id = new_request_id();
+    let work = open_shell(state, &request_id, &req, cols, rows, on_event.clone());
+    let keep = |(channel, handle, result): (russh::Channel<client::Msg>, SshHandle, OpenResult)| {
+        let (read, write) = channel.split();
+        let handle = Arc::new(handle);
+        state.panes.map.lock().insert(pane_id.clone(), Arc::new(Pane { write, handle: handle.clone() }));
+        (read, handle, result)
+    };
+    let opened = state.attempts.run(&pane_id, work, keep).await;
+    if opened.is_err() {
+        state.prompts.answer(&request_id, false); // a host-key question of a cancelled attempt is void
+    }
+    let (read, handle, result) = opened?;
+    pump_output(state.panes_arc(), pane_id, read, handle, on_data, on_event);
+    Ok(result)
+}
+
+/// Connect, authenticate and start a shell on a PTY.
+async fn open_shell(
+    state: &AppState,
+    request_id: &str,
+    req: &ConnectRequest,
+    cols: u32,
+    rows: u32,
+    on_event: Channel<PaneEvent>,
+) -> CmdResult<(russh::Channel<client::Msg>, SshHandle, OpenResult)> {
+    let resolved = resolve(state, req)?;
+    let Connected { handle, resolved } = connect(state, resolved, Some(on_event), request_id.to_string()).await?;
+    let warning = maybe_save_password(state, &resolved, req);
 
     let channel = handle
         .channel_open_session()
@@ -516,13 +677,18 @@ pub async fn open_pane(
         .await
         .map_err(|e| CmdError::new("CHANNEL_FAILED", format!("셸 실행 실패: {e}")))?;
 
-    let (mut read, write) = channel.split();
-    let handle = Arc::new(handle);
-    let pane = Arc::new(Pane { write, handle: handle.clone() });
-    state.panes.map.lock().insert(pane_id.clone(), pane.clone());
+    Ok((channel, handle, OpenResult { host: resolved.host, port: resolved.port, username: resolved.username, warning }))
+}
 
-    let panes = state.panes_arc();
-    let pid = pane_id.clone();
+/// Forwards everything the shell prints to the UI until the connection ends.
+fn pump_output(
+    panes: Arc<Panes>,
+    pid: String,
+    mut read: russh::ChannelReadHalf,
+    handle: Arc<SshHandle>,
+    on_data: Channel<InvokeResponseBody>,
+    on_event: Channel<PaneEvent>,
+) {
     tokio::spawn(async move {
         let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
         let mut exit_status = None;
@@ -583,8 +749,6 @@ pub async fn open_pane(
         let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
         let _ = on_event.send(PaneEvent::Closed { reason: reason.into(), exit_status });
     });
-
-    Ok(OpenResult { host: resolved.host, port: resolved.port, username: resolved.username, warning })
 }
 
 pub async fn write_pane(state: &AppState, pane_id: &str, data: &[u8]) -> CmdResult<()> {
@@ -604,9 +768,83 @@ pub async fn resize_pane(state: &AppState, pane_id: &str, cols: u32, rows: u32) 
 }
 
 pub async fn close_pane(state: &AppState, pane_id: &str) {
+    state.attempts.cancel(pane_id); // still connecting: give up now
     let pane = state.panes.map.lock().remove(pane_id);
     if let Some(p) = pane {
         let _ = p.write.close().await;
         let _ = p.handle.disconnect(Disconnect::ByApplication, "", "en").await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The server password changed, the user typed the new one without saving it: SFTP, duplicate and reconnect must
+    /// use the typed one, not the outdated stored one. Storing another password makes the typed one void.
+    #[test]
+    fn password_that_worked_wins_over_the_stored_one() {
+        let st = crate::e2e::state();
+        let input = crate::store::SessionInput {
+            id: None,
+            name: "s".into(),
+            host: "Host.example".into(),
+            port: 22,
+            username: "u".into(),
+            auth: "password".into(),
+            key_path: None,
+            group: String::new(),
+            description: String::new(),
+            password: None,
+            passphrase: None,
+        };
+        // a real DPAPI blob on Windows; elsewhere storing is refused, so any bytes will do
+        let blob = secret::protect_str("stored-old").unwrap_or_else(|_| vec![1, 2, 3]);
+        let id = st.store.save_session(&input, Some(Some(blob)), None).unwrap();
+        st.creds.passwords.lock().insert(cache_key("u", "host.example", 22), "typed-new".into());
+        let req = ConnectRequest {
+            session_id: Some(id.clone()),
+            host: String::new(),
+            port: None,
+            username: String::new(),
+            auth: None,
+            key_path: None,
+            password: None,
+            passphrase: None,
+            save_password: false,
+        };
+        assert_eq!(resolve(&st, &req).unwrap().password.as_deref(), Some("typed-new"));
+        assert!(st.store.get_session(&id).unwrap().unwrap().has_password, "the stored one is left alone");
+
+        st.creds.forget("u", "HOST.example", 22);
+        let expected = if secret::is_supported() { Some("stored-old") } else { None };
+        assert_eq!(resolve(&st, &req).unwrap().password.as_deref(), expected);
+
+        // a session saved without a user name: the name was typed, so storing a password there names no account
+        st.creds.passwords.lock().insert(cache_key("u", "host.example", 22), "typed-new".into());
+        st.creds.passwords.lock().insert(cache_key("u", "other-host.example", 22), "other".into());
+        st.creds.forget("", "host.example", 22);
+        assert_eq!(resolve(&st, &req).unwrap().password.as_deref(), expected);
+        assert_eq!(st.creds.passwords.lock().len(), 1, "other servers are not affected");
+    }
+
+    /// Two sessions on one account with different encrypted keys must not get each other's key passphrase.
+    #[test]
+    fn a_passphrase_belongs_to_its_key() {
+        let st = crate::e2e::state();
+        let req = |key: &str| ConnectRequest {
+            session_id: None,
+            host: "h".into(),
+            port: None,
+            username: "u".into(),
+            auth: Some("key".into()),
+            key_path: Some(key.into()),
+            password: None,
+            passphrase: None,
+            save_password: false,
+        };
+        st.creds.passphrases.lock().insert((cache_key("u", "h", 22), Some("a".into())), "for-a".into());
+        assert_eq!(resolve(&st, &req("a")).unwrap().passphrase.as_deref(), Some("for-a"));
+        assert_eq!(resolve(&st, &req("b")).unwrap().passphrase, None);
     }
 }

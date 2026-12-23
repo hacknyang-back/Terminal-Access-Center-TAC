@@ -13,20 +13,44 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::future::Future;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tauri::ipc::Channel;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::RwLock;
 
 pub struct SftpConn {
     sftp: SftpSession,
-    _handle: ssh::SshHandle,
-    pub home: String,
+    handle: ssh::SshHandle,
+    /// held (shared) by every running transfer, so `close` can wait until they cleaned up
+    busy: Arc<RwLock<()>>,
+    /// set when the tab is closed: running transfers stop
+    closing: AtomicBool,
 }
+
+impl SftpConn {
+    /// Tells "the server is gone" (reconnect helps) apart from an ordinary error (it does not).
+    fn check<T>(&self, r: CmdResult<T>) -> CmdResult<T> {
+        r.map_err(|e| {
+            let gone = e.message.ends_with("session closed") || e.message.ends_with("sender dropped");
+            if matches!(e.code, "SFTP_ERROR" | "WRITE_FAILED") && (gone || self.handle.is_closed()) {
+                return CmdError::new("NOT_CONNECTED", "서버와의 연결이 끊어졌습니다. 다시 연결하세요.");
+            }
+            e
+        })
+    }
+}
+
+/// Server replies later than this count as an error. A dead connection is noticed earlier by the SSH keepalive (about
+/// one minute); this has to leave room for slow links, where a reply waits behind everything queued before it.
+const REPLY_TIMEOUT_SECS: u64 = 120;
 
 #[derive(Default)]
 pub struct SftpConns {
     map: PMutex<HashMap<String, Arc<SftpConn>>>,
     cancels: PMutex<HashMap<String, Arc<AtomicBool>>>,
+    /// held (shared) by every transfer in every tab until its half-written file is gone
+    working: Arc<RwLock<()>>,
 }
 
 impl SftpConns {
@@ -62,6 +86,11 @@ fn map_err(op: &str, e: impl std::fmt::Display) -> CmdError {
     } else {
         CmdError::new("SFTP_ERROR", format!("{op}: {s}"))
     }
+}
+
+/// A file that was opened but cannot be written: the disk or quota is full, so the next files would fail as well.
+fn write_err(op: &str, e: impl std::fmt::Display) -> CmdError {
+    CmdError::new("WRITE_FAILED", format!("{op}: 쓸 수 없습니다. 디스크 공간을 확인하세요 ({e})"))
 }
 
 fn perm_string(mode: u32, is_dir: bool, is_link: bool) -> String {
@@ -129,9 +158,29 @@ pub async fn open(
     start_path: Option<String>,
     on_event: Channel<PaneEvent>,
 ) -> CmdResult<SftpOpenResult> {
-    let r = ssh::resolve(state, &req)?;
-    let ssh::Connected { handle, resolved } = ssh::connect(state, r, Some(on_event), sftp_id.clone()).await?;
-    let _ = ssh::maybe_save_password(state, &resolved, &req);
+    let request_id = ssh::new_request_id();
+    let work = open_session(state, &request_id, &req, start_path, on_event);
+    let keep = |(conn, result): (SftpConn, SftpOpenResult)| {
+        state.sftp.map.lock().insert(sftp_id.clone(), Arc::new(conn));
+        result
+    };
+    let opened = state.attempts.run(&sftp_id, work, keep).await;
+    if opened.is_err() {
+        state.prompts.answer(&request_id, false); // a host-key question of a cancelled attempt is void
+    }
+    opened
+}
+
+async fn open_session(
+    state: &AppState,
+    request_id: &str,
+    req: &ConnectRequest,
+    start_path: Option<String>,
+    on_event: Channel<PaneEvent>,
+) -> CmdResult<(SftpConn, SftpOpenResult)> {
+    let r = ssh::resolve(state, req)?;
+    let ssh::Connected { handle, resolved } = ssh::connect(state, r, Some(on_event), request_id.to_string()).await?;
+    let _ = ssh::maybe_save_password(state, &resolved, req);
     let ch = handle
         .channel_open_session()
         .await
@@ -140,8 +189,10 @@ pub async fn open(
         .await
         .map_err(|e| CmdError::new("CHANNEL_FAILED", format!("SFTP 서브시스템 요청 실패: {e}")))?;
     let cfg = russh_sftp::client::Config {
-        max_concurrent_reads: 64,
+        // reads are 256 KB each: 16 keep 4 MB in flight, enough for a fast LAN without burying a slow link
+        max_concurrent_reads: 16,
         max_concurrent_writes: 64,
+        request_timeout_secs: REPLY_TIMEOUT_SECS,
         ..Default::default()
     };
     let sftp = SftpSession::new_with_config(ch.into_stream(), cfg)
@@ -164,15 +215,47 @@ pub async fn open(
             }
         }
     }
-    let conn = Arc::new(SftpConn { sftp, _handle: handle, home: home.clone() });
-    state.sftp.map.lock().insert(sftp_id, conn);
-    Ok(SftpOpenResult { home, start, host: resolved.host, username: resolved.username })
+    let conn = SftpConn { sftp, handle, busy: Default::default(), closing: AtomicBool::new(false) };
+    Ok((conn, SftpOpenResult { home, start, host: resolved.host, username: resolved.username }))
 }
 
 pub async fn close(state: &AppState, sftp_id: &str) {
+    state.attempts.cancel(sftp_id); // still connecting: give up now
     let c = state.sftp.map.lock().remove(sftp_id);
     if let Some(c) = c {
-        let _ = c.sftp.close().await;
+        shut(&c).await;
+    }
+}
+
+/// How long closing a tab or the app waits for half-written files to be deleted. The delete request waits behind up to
+/// 2 MB that is already on its way: 30 s are enough down to about 0.6 Mbps.
+const CLEANUP_LIMIT: Duration = Duration::from_secs(30);
+
+/// Lets running transfers stop and delete their half-written files while the connection is still up, then closes it.
+async fn shut(c: &SftpConn) {
+    c.closing.store(true, Ordering::SeqCst);
+    let _ = tokio::time::timeout(CLEANUP_LIMIT, c.busy.write()).await;
+    let _ = c.sftp.close().await;
+}
+
+/// Transfers that are under way right now, in all tabs.
+pub fn running_transfers(state: &AppState) -> usize {
+    state.sftp.cancels.lock().len()
+}
+
+/// A cancelled transfer (perhaps of a closed tab) is still deleting its half-written file.
+pub fn cleaning_up(state: &AppState) -> bool {
+    state.sftp.working.try_write().is_err()
+}
+
+/// Before the app quits: stop every transfer and let it delete its half-written file.
+pub async fn close_all(state: &AppState) {
+    let conns: Vec<_> = state.sftp.map.lock().drain().map(|(_, c)| c).collect();
+    let shutting: Vec<_> = conns.into_iter().map(|c| tokio::spawn(async move { shut(&c).await })).collect();
+    // tabs that were closed a moment ago are no longer in the map, but their transfers are still counted here
+    let _ = tokio::time::timeout(CLEANUP_LIMIT, state.sftp.working.write()).await;
+    for s in shutting {
+        let _ = s.await;
     }
 }
 
@@ -180,7 +263,7 @@ pub async fn close(state: &AppState, sftp_id: &str) {
 
 pub async fn list(state: &AppState, sftp_id: &str, path: &str) -> CmdResult<Vec<Entry>> {
     let c = state.sftp.get(sftp_id)?;
-    let rd = c.sftp.read_dir(path.to_string()).await.map_err(|e| map_err("목록 읽기", e))?;
+    let rd = c.check(c.sftp.read_dir(path.to_string()).await.map_err(|e| map_err("목록 읽기", e)))?;
     let mut out = Vec::new();
     for e in rd {
         let name = e.file_name();
@@ -213,7 +296,7 @@ pub async fn list(state: &AppState, sftp_id: &str, path: &str) -> CmdResult<Vec<
 
 pub async fn mkdir(state: &AppState, sftp_id: &str, path: &str) -> CmdResult<()> {
     let c = state.sftp.get(sftp_id)?;
-    c.sftp.create_dir(path.to_string()).await.map_err(|e| map_err("폴더 만들기", e))
+    c.check(c.sftp.create_dir(path.to_string()).await.map_err(|e| map_err("폴더 만들기", e)))
 }
 
 pub async fn rename(state: &AppState, sftp_id: &str, from: &str, to: &str) -> CmdResult<()> {
@@ -221,13 +304,13 @@ pub async fn rename(state: &AppState, sftp_id: &str, from: &str, to: &str) -> Cm
     if c.sftp.try_exists(to.to_string()).await.unwrap_or(false) {
         return Err(CmdError::new("EXISTS", "같은 이름이 이미 있습니다"));
     }
-    c.sftp.rename(from.to_string(), to.to_string()).await.map_err(|e| map_err("이름 바꾸기", e))
+    c.check(c.sftp.rename(from.to_string(), to.to_string()).await.map_err(|e| map_err("이름 바꾸기", e)))
 }
 
 pub async fn remove(state: &AppState, sftp_id: &str, paths: Vec<String>) -> CmdResult<()> {
     let c = state.sftp.get(sftp_id)?;
     for p in paths {
-        remove_remote_recursive(&c.sftp, &p).await?;
+        c.check(remove_remote_recursive(&c.sftp, &p).await)?;
     }
     Ok(())
 }
@@ -340,6 +423,9 @@ pub enum TransferEvent {
     FileDone { file: String },
     #[serde(rename_all = "camelCase")]
     Skipped { file: String, reason: String },
+    /// this file or folder could not be transferred; the rest goes on
+    #[serde(rename_all = "camelCase")]
+    Failed { file: String, error: String },
     #[serde(rename_all = "camelCase")]
     Finished { ok: bool, cancelled: bool, error: Option<String>, bytes: u64, seconds: f64 },
 }
@@ -351,12 +437,25 @@ struct Job {
     is_dir: bool,
 }
 
+/// Something that could not be transferred. One unreadable file must not stop a whole folder.
+struct Failure {
+    file: String,
+    error: CmdError,
+}
+
+/// Errors that end the transfer: the user stopped it, the server is gone or the disk is full.
+fn is_final(e: &CmdError) -> bool {
+    matches!(e.code, "CANCELLED" | "NOT_CONNECTED" | "WRITE_FAILED")
+}
+
 struct Progress<'a> {
     ch: &'a Channel<TransferEvent>,
     total: u64,
     done: u64,
     start: Instant,
     last_emit: Instant,
+    /// half-written remote file of an upload that did not finish
+    leftover: &'a mut Option<String>,
 }
 
 impl Progress<'_> {
@@ -384,6 +483,36 @@ pub fn cancel(state: &AppState, transfer_id: &str) {
 
 const CHUNK: usize = 256 * 1024;
 
+fn cancelled() -> CmdError {
+    CmdError::new("CANCELLED", "취소됨")
+}
+
+/// The user pressed "cancel" or closed the tab.
+struct Stop<'a> {
+    cancel: &'a AtomicBool,
+    closing: &'a AtomicBool,
+}
+
+impl Stop<'_> {
+    fn requested(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst) || self.closing.load(Ordering::SeqCst)
+    }
+
+    /// Runs one step of a transfer, but gives up on it when the transfer is stopped (the server may be stuck).
+    async fn or<T>(&self, step: impl Future<Output = CmdResult<T>>) -> CmdResult<T> {
+        let requested = async {
+            while !self.requested() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            r = step => r,
+            _ = requested => Err(cancelled()),
+        }
+    }
+}
+
 /// direction: "upload" | "download". overwrite: replace existing files, else skip them.
 pub async fn transfer(
     state: &AppState,
@@ -395,60 +524,81 @@ pub async fn transfer(
     on_event: Channel<TransferEvent>,
 ) -> CmdResult<()> {
     let c = state.sftp.get(&sftp_id)?;
+    let busy = (state.sftp.working.clone().read_owned().await, c.busy.clone().read_owned().await);
     let flag = Arc::new(AtomicBool::new(false));
     state.sftp.cancels.lock().insert(transfer_id.clone(), flag.clone());
+    let stop = Stop { cancel: &flag, closing: &c.closing };
     let upload = direction == "upload";
     let start = Instant::now();
+    let mut leftover: Option<String> = None;
 
     let result: CmdResult<u64> = async {
         // 1) plan: expand directories (symlinked dirs are not followed)
         let mut jobs = Vec::new();
+        let mut failures: Vec<Failure> = Vec::new();
         for it in &items {
             if upload {
-                plan_local(&it.src, &it.dest_dir, &mut jobs, &on_event)?;
+                plan_local(&it.src, &it.dest_dir, &mut jobs, &mut failures, &on_event);
             } else {
-                plan_remote(&c.sftp, &it.src, &it.dest_dir, &mut jobs, &on_event).await?;
+                c.check(plan_remote(&c, &it.src, &it.dest_dir, &mut jobs, &mut failures, &on_event, &stop).await)?;
             }
+        }
+        for f in &failures {
+            let _ = on_event.send(TransferEvent::Failed { file: f.file.clone(), error: f.error.message.clone() });
         }
         let total = jobs.iter().map(|j| j.size).sum();
-        let mut pr = Progress { ch: &on_event, total, done: 0, start, last_emit: Instant::now() };
+        let mut pr = Progress { ch: &on_event, total, done: 0, start, last_emit: Instant::now(), leftover: &mut leftover };
 
         // 2) run
+        let mut dead: Vec<String> = Vec::new(); // folders that could not be made: do not report every file in them
         for j in &jobs {
-            if flag.load(Ordering::SeqCst) {
-                return Err(CmdError::new("CANCELLED", "취소됨"));
+            if stop.requested() {
+                return Err(cancelled());
             }
-            if j.is_dir {
-                if upload {
-                    if !c.sftp.try_exists(j.dest.clone()).await.unwrap_or(false) {
-                        c.sftp.create_dir(j.dest.clone()).await.map_err(|e| map_err(&format!("폴더 만들기 {}", j.dest), e))?;
-                    }
-                } else {
-                    std::fs::create_dir_all(&j.dest).map_err(|e| map_err(&format!("폴더 만들기 {}", j.dest), e))?;
-                }
-                continue;
-            }
-            let exists = if upload {
-                c.sftp.try_exists(j.dest.clone()).await.unwrap_or(false)
-            } else {
-                Path::new(&j.dest).exists()
-            };
-            if exists && !overwrite {
+            if dead.iter().any(|d| Path::new(&j.dest).starts_with(d)) {
                 pr.done += j.size;
-                let _ = on_event.send(TransferEvent::Skipped { file: j.dest.clone(), reason: "이미 있음".into() });
                 continue;
             }
-            if upload {
-                upload_file(&c.sftp, j, &flag, &mut pr).await?;
+            let before = pr.done;
+            let r = c.check(if upload {
+                upload_job(&c.sftp, j, overwrite, &stop, &mut pr).await
             } else {
-                download_file(&c.sftp, j, &flag, &mut pr).await?;
+                download_job(&c.sftp, j, overwrite, &stop, &mut pr).await
+            });
+            match r {
+                Ok(()) => {}
+                Err(e) if is_final(&e) => return Err(e),
+                Err(error) => {
+                    if let Some(tmp) = pr.leftover.clone() {
+                        stop.or(async { Ok(c.sftp.remove_file(tmp).await) }).await?.ok(); // cancelled: deleted below
+                        *pr.leftover = None;
+                    }
+                    pr.done = before + j.size; // keep the bar moving for the files that follow
+                    let _ = on_event.send(TransferEvent::Failed { file: j.src.clone(), error: error.message.clone() });
+                    failures.push(Failure { file: j.src.clone(), error });
+                    if j.is_dir {
+                        dead.push(j.dest.clone());
+                    }
+                }
             }
-            let _ = on_event.send(TransferEvent::FileDone { file: j.dest.clone() });
         }
-        Ok(pr.done)
+        match failures.len() {
+            0 => Ok(pr.done),
+            1 => Err(failures.remove(0).error),
+            n => Err(CmdError::new(failures[0].error.code, format!("{n}개 실패. {}", failures[0].error.message))),
+        }
     }
     .await;
 
+    // Never leave half files behind. On a slow link the request waits behind the data that is already on its way, so
+    // the user does not have to: "cancelled" shows after a second, while closing the tab or the app waits for `busy`.
+    let cleanup = tokio::spawn(async move {
+        if let Some(tmp) = leftover {
+            let _ = c.sftp.remove_file(tmp).await;
+        }
+        drop(busy);
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(1), cleanup).await;
     state.sftp.cancels.lock().remove(&transfer_id);
     let secs = start.elapsed().as_secs_f64();
     match result {
@@ -470,49 +620,79 @@ pub async fn transfer(
     }
 }
 
-fn plan_local(src: &str, dest_dir: &str, jobs: &mut Vec<Job>, ev: &Channel<TransferEvent>) -> CmdResult<()> {
+fn plan_local(src: &str, dest_dir: &str, jobs: &mut Vec<Job>, failures: &mut Vec<Failure>, ev: &Channel<TransferEvent>) {
     let root = PathBuf::from(src);
     let name = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let mut stack = vec![(root, rjoin(dest_dir, &name))];
     while let Some((p, dest)) = stack.pop() {
-        let md = p.symlink_metadata().map_err(|e| map_err(&p.to_string_lossy(), e))?;
+        let file = p.to_string_lossy().to_string();
+        let md = match p.symlink_metadata() {
+            Ok(md) => md,
+            Err(e) => {
+                failures.push(Failure { error: map_err(&file, e), file });
+                continue;
+            }
+        };
         if md.file_type().is_symlink() {
             match p.metadata() {
-                Ok(t) if t.is_file() => jobs.push(Job { src: p.to_string_lossy().into(), dest, size: t.len(), is_dir: false }),
+                Ok(t) if t.is_file() => jobs.push(Job { src: file, dest, size: t.len(), is_dir: false }),
                 _ => {
-                    let _ = ev.send(TransferEvent::Skipped { file: p.to_string_lossy().into(), reason: "심볼릭 링크 폴더는 따라가지 않음".into() });
+                    let _ = ev.send(TransferEvent::Skipped { file, reason: "심볼릭 링크 폴더는 따라가지 않음".into() });
                 }
             }
         } else if md.is_dir() {
-            jobs.push(Job { src: p.to_string_lossy().into(), dest: dest.clone(), size: 0, is_dir: true });
-            let mut children: Vec<_> = std::fs::read_dir(&p).map_err(|e| map_err("로컬 목록 읽기", e))?.flatten().collect();
+            let mut children: Vec<_> = match std::fs::read_dir(&p) {
+                Ok(rd) => rd.flatten().collect(),
+                Err(e) => {
+                    failures.push(Failure { error: map_err(&format!("폴더 읽기 {file}"), e), file });
+                    continue;
+                }
+            };
+            jobs.push(Job { src: file, dest: dest.clone(), size: 0, is_dir: true });
             children.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
             for e in children {
                 let n = e.file_name().to_string_lossy().to_string();
                 stack.push((e.path(), rjoin(&dest, &n)));
             }
         } else {
-            jobs.push(Job { src: p.to_string_lossy().into(), dest, size: md.len(), is_dir: false });
+            jobs.push(Job { src: file, dest, size: md.len(), is_dir: false });
         }
     }
-    Ok(())
 }
 
 async fn plan_remote(
-    sftp: &SftpSession,
+    c: &SftpConn,
     src: &str,
     dest_dir: &str,
     jobs: &mut Vec<Job>,
+    failures: &mut Vec<Failure>,
     ev: &Channel<TransferEvent>,
+    stop: &Stop<'_>,
 ) -> CmdResult<()> {
+    let sftp = &c.sftp;
     let name = src.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
-    let local_name = safe_local_name(&name).map_err(|m| CmdError::new("UNSAFE_NAME", m))?;
+    let local_name = match safe_local_name(&name) {
+        Ok(n) => n,
+        Err(m) => {
+            failures.push(Failure { file: src.to_string(), error: CmdError::new("UNSAFE_NAME", m) });
+            return Ok(());
+        }
+    };
     let mut stack = vec![(src.to_string(), PathBuf::from(dest_dir).join(local_name))];
     while let Some((p, dest)) = stack.pop() {
-        let lmd = sftp.symlink_metadata(p.clone()).await.map_err(|e| map_err(&p, e))?;
+        let step = async { sftp.symlink_metadata(p.clone()).await.map_err(|e| map_err(&p, e)) };
+        let lmd = match c.check(stop.or(step).await) {
+            Ok(md) => md,
+            Err(e) if is_final(&e) => return Err(e),
+            Err(error) => {
+                failures.push(Failure { file: p, error });
+                continue;
+            }
+        };
         let ft = lmd.file_type();
         if ft.is_symlink() {
-            match sftp.metadata(p.clone()).await {
+            match stop.or(async { sftp.metadata(p.clone()).await.map_err(|e| map_err(&p, e)) }).await {
+                Err(e) if is_final(&e) => return Err(e),
                 Ok(t) if t.file_type().is_file() => {
                     jobs.push(Job { src: p, dest: dest.to_string_lossy().into(), size: t.size.unwrap_or(0), is_dir: false })
                 }
@@ -521,9 +701,18 @@ async fn plan_remote(
                 }
             }
         } else if ft.is_dir() {
+            let step = async { sftp.read_dir(p.clone()).await.map_err(|e| map_err(&format!("폴더 읽기 {p}"), e)) };
+            let rd = match c.check(stop.or(step).await) {
+                Ok(rd) => rd,
+                Err(e) if is_final(&e) => return Err(e),
+                Err(error) => {
+                    failures.push(Failure { file: p, error });
+                    continue;
+                }
+            };
             jobs.push(Job { src: p.clone(), dest: dest.to_string_lossy().into(), size: 0, is_dir: true });
             let mut kids = Vec::new();
-            for e in sftp.read_dir(p.clone()).await.map_err(|e| map_err("목록 읽기", e))? {
+            for e in rd {
                 let n = e.file_name();
                 if n == "." || n == ".." {
                     continue;
@@ -553,87 +742,179 @@ fn part_name(dest: &str, sep: char) -> String {
     }
 }
 
-async fn upload_file(sftp: &SftpSession, j: &Job, flag: &AtomicBool, pr: &mut Progress<'_>) -> CmdResult<()> {
+/// Every transfer writes to a temporary file of its own. With a shared name, data of a cancelled upload that is still
+/// on its way would end up in the file that a second upload just finished.
+fn new_part_name(dest: &str, sep: char) -> String {
+    let (dir, name) = dest.split_at(dest.rfind(sep).map_or(0, |i| i + 1));
+    let mut cut = name.len().min(200); // file names are limited to 255 bytes
+    while !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    part_name(&format!("{dir}{}.{}", &name[..cut], &uuid::Uuid::new_v4().simple().to_string()[..8]), sep)
+}
+
+/// What is at the destination now: nothing, or a folder / a file.
+enum Existing {
+    None,
+    Dir,
+    File,
+}
+
+/// A folder where a file should go (or the other way round) is refused before anything is written.
+fn conflict(j: &Job, there: &Existing) -> Option<CmdError> {
+    match (j.is_dir, there) {
+        (false, Existing::Dir) => Some(CmdError::new("EXISTS", format!("{}: 같은 이름의 폴더가 이미 있습니다", j.dest))),
+        (true, Existing::File) => Some(CmdError::new("EXISTS", format!("{}: 같은 이름의 파일이 이미 있습니다", j.dest))),
+        _ => None,
+    }
+}
+
+fn skip_existing(j: &Job, pr: &mut Progress<'_>) {
+    pr.done += j.size;
+    let _ = pr.ch.send(TransferEvent::Skipped { file: j.dest.clone(), reason: "이미 있음".into() });
+}
+
+async fn upload_job(sftp: &SftpSession, j: &Job, overwrite: bool, stop: &Stop<'_>, pr: &mut Progress<'_>) -> CmdResult<()> {
+    let there = match stop.or(async { Ok(sftp.metadata(j.dest.clone()).await) }).await? {
+        Ok(m) if m.file_type().is_dir() => Existing::Dir,
+        Ok(_) => Existing::File,
+        Err(_) => Existing::None,
+    };
+    if let Some(e) = conflict(j, &there) {
+        return Err(e);
+    }
+    if j.is_dir {
+        if matches!(there, Existing::None) {
+            let op = format!("폴더 만들기 {}", j.dest);
+            stop.or(async { sftp.create_dir(j.dest.clone()).await.map_err(|e| map_err(&op, e)) }).await?;
+        }
+        return Ok(());
+    }
+    if matches!(there, Existing::File) && !overwrite {
+        skip_existing(j, pr);
+        return Ok(());
+    }
+    upload_file(sftp, j, stop, pr).await?;
+    let _ = pr.ch.send(TransferEvent::FileDone { file: j.dest.clone() });
+    Ok(())
+}
+
+async fn download_job(sftp: &SftpSession, j: &Job, overwrite: bool, stop: &Stop<'_>, pr: &mut Progress<'_>) -> CmdResult<()> {
+    let there = match Path::new(&j.dest) {
+        p if p.is_dir() => Existing::Dir,
+        p if p.exists() => Existing::File,
+        _ => Existing::None,
+    };
+    if let Some(e) = conflict(j, &there) {
+        return Err(e);
+    }
+    if j.is_dir {
+        return std::fs::create_dir_all(&j.dest).map_err(|e| map_err(&format!("폴더 만들기 {}", j.dest), e));
+    }
+    if matches!(there, Existing::File) && !overwrite {
+        skip_existing(j, pr);
+        return Ok(());
+    }
+    download_file(sftp, j, stop, pr).await?;
+    let _ = pr.ch.send(TransferEvent::FileDone { file: j.dest.clone() });
+    Ok(())
+}
+
+async fn upload_file(sftp: &SftpSession, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'_>) -> CmdResult<()> {
+    let op = format!("업로드 {}", j.dest);
     let mut src = tokio::fs::File::open(&j.src).await.map_err(|e| map_err(&j.src, e))?;
-    let tmp = part_name(&j.dest, '/');
-    let mut dst = sftp
-        .open_with_flags(tmp.clone(), OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE)
-        .await
-        .map_err(|e| map_err(&format!("업로드 {}", j.dest), e))?;
+    let tmp = new_part_name(&j.dest, '/');
+    let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
+    let opened = stop.or(async { sftp.open_with_flags(tmp.clone(), flags).await.map_err(|e| map_err(&op, e)) }).await;
+    if !matches!(&opened, Err(e) if !is_final(e)) {
+        *pr.leftover = Some(tmp.clone()); // `transfer` deletes it unless we get to the end
+    }
+    let mut dst = opened?;
     let mut buf = vec![0u8; CHUNK];
     let mut fb = 0u64;
-    let res: CmdResult<()> = async {
+    stop.or(async {
         loop {
-            if flag.load(Ordering::SeqCst) {
-                return Err(CmdError::new("CANCELLED", "취소됨"));
+            if stop.requested() {
+                return Err(cancelled());
             }
             let n = src.read(&mut buf).await.map_err(|e| map_err(&j.src, e))?;
             if n == 0 {
                 break;
             }
-            dst.write_all(&buf[..n]).await.map_err(|e| map_err(&format!("업로드 {}", j.dest), e))?;
+            dst.write_all(&buf[..n]).await.map_err(|e| write_err(&op, e))?;
             fb += n as u64;
             pr.done += n as u64;
             pr.tick(&j.dest, fb, j.size, false);
         }
-        dst.flush().await.map_err(|e| map_err("업로드", e))?;
-        dst.shutdown().await.map_err(|e| map_err("업로드", e))?;
+        dst.flush().await.map_err(|e| write_err(&op, e))?;
+        dst.shutdown().await.map_err(|e| write_err(&op, e))?;
         Ok(())
-    }
-    .await;
-    if let Err(e) = res {
-        drop(dst);
-        let _ = sftp.remove_file(tmp).await; // never leave half files behind
-        return Err(e);
-    }
-    if sftp.try_exists(j.dest.clone()).await.unwrap_or(false) {
-        let ok = sftp.posix_rename(tmp.clone(), j.dest.clone()).await.unwrap_or(false);
-        if !ok {
+    })
+    .await?;
+    let there = stop.or(async { Ok(sftp.try_exists(j.dest.clone()).await.unwrap_or(false)) }).await?;
+    if there {
+        let op = format!("덮어쓰기 {}", j.dest);
+        let step = async {
+            match sftp.posix_rename(tmp.clone(), j.dest.clone()).await {
+                Ok(done) => Ok(done),
+                Err(russh_sftp::client::error::Error::Status(_)) => Ok(false),
+                Err(e) => Err(map_err(&op, e)), // no answer: it may have been renamed, so do not touch the file
+            }
+        };
+        if !stop.or(step).await? {
+            // server without posix-rename: the old file has to go first. Not cancellable: it would be lost.
             sftp.remove_file(j.dest.clone()).await.map_err(|e| map_err(&format!("덮어쓰기 {}", j.dest), e))?;
-            sftp.rename(tmp, j.dest.clone()).await.map_err(|e| map_err("이름 바꾸기", e))?;
+            // from here on the temporary file is the only copy: keep it if the rename fails
+            *pr.leftover = None;
+            sftp.rename(tmp.clone(), j.dest.clone())
+                .await
+                .map_err(|e| map_err(&format!("이름 바꾸기 (내용은 {tmp}에 있음)"), e))?;
         }
     } else {
-        sftp.rename(tmp, j.dest.clone()).await.map_err(|e| map_err("이름 바꾸기", e))?;
+        stop.or(async { sftp.rename(tmp, j.dest.clone()).await.map_err(|e| map_err("이름 바꾸기", e)) }).await?;
     }
+    *pr.leftover = None;
     pr.tick(&j.dest, fb, j.size, true);
     Ok(())
 }
 
-async fn download_file(sftp: &SftpSession, j: &Job, flag: &AtomicBool, pr: &mut Progress<'_>) -> CmdResult<()> {
-    let mut src = sftp.open(j.src.clone()).await.map_err(|e| map_err(&format!("다운로드 {}", j.src), e))?;
+async fn download_file(sftp: &SftpSession, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'_>) -> CmdResult<()> {
+    let op = format!("다운로드 {}", j.src);
+    let mut src = stop.or(async { sftp.open(j.src.clone()).await.map_err(|e| map_err(&op, e)) }).await?;
     let sep = std::path::MAIN_SEPARATOR;
-    let tmp = part_name(&j.dest, sep);
+    let tmp = new_part_name(&j.dest, sep);
     let mut dst = tokio::fs::File::create(&tmp).await.map_err(|e| map_err(&j.dest, e))?;
     let mut buf = vec![0u8; CHUNK];
     let mut fb = 0u64;
-    let res: CmdResult<()> = async {
-        loop {
-            if flag.load(Ordering::SeqCst) {
-                return Err(CmdError::new("CANCELLED", "취소됨"));
+    let mut res: CmdResult<()> = stop
+        .or(async {
+            loop {
+                if stop.requested() {
+                    return Err(cancelled());
+                }
+                let n = src.read(&mut buf).await.map_err(|e| map_err(&op, e))?;
+                if n == 0 {
+                    break;
+                }
+                dst.write_all(&buf[..n]).await.map_err(|e| write_err(&j.dest, e))?;
+                fb += n as u64;
+                pr.done += n as u64;
+                pr.tick(&j.dest, fb, j.size, false);
             }
-            let n = src.read(&mut buf).await.map_err(|e| map_err(&format!("다운로드 {}", j.src), e))?;
-            if n == 0 {
-                break;
-            }
-            dst.write_all(&buf[..n]).await.map_err(|e| map_err(&j.dest, e))?;
-            fb += n as u64;
-            pr.done += n as u64;
-            pr.tick(&j.dest, fb, j.size, false);
-        }
-        dst.flush().await.map_err(|e| map_err(&j.dest, e))?;
-        Ok(())
-    }
-    .await;
+            dst.flush().await.map_err(|e| write_err(&j.dest, e))?;
+            Ok(())
+        })
+        .await;
     drop(dst);
-    let _ = src.shutdown().await;
+    drop(src); // closes the remote handle without waiting for the reply
+    if res.is_ok() {
+        // replaces an existing file in one step: if it fails, the old file is still there
+        res = tokio::fs::rename(&tmp, &j.dest).await.map_err(|e| map_err(&format!("저장 {}", j.dest), e));
+    }
     if let Err(e) = res {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(e);
     }
-    if Path::new(&j.dest).exists() {
-        tokio::fs::remove_file(&j.dest).await.map_err(|e| map_err(&format!("덮어쓰기 {}", j.dest), e))?;
-    }
-    tokio::fs::rename(&tmp, &j.dest).await.map_err(|e| map_err(&j.dest, e))?;
     pr.tick(&j.dest, fb, j.size, true);
     Ok(())
 }
@@ -641,6 +922,19 @@ async fn download_file(sftp: &SftpSession, j: &Job, flag: &AtomicBool, pr: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_full_disk_ends_the_transfer() {
+        assert!(is_final(&write_err("a", std::io::Error::from(std::io::ErrorKind::StorageFull))));
+        assert!(!is_final(&map_err("a", "Permission denied"))); // one unreadable file does not
+    }
+    #[test]
+    fn temporary_names_are_unique_and_short_enough() {
+        let (a, b) = (new_part_name("/home/u/a.iso", '/'), new_part_name("/home/u/a.iso", '/'));
+        assert_ne!(a, b);
+        assert!(a.starts_with("/home/u/.a.iso.") && a.ends_with(".tacpart"), "{a}");
+        let long = new_part_name(&format!("/d/{}", "가".repeat(85)), '/');
+        assert!(long.len() - "/d/".len() <= 255, "{long}");
+    }
     #[test]
     fn names() {
         assert!(safe_local_name("..").is_err());

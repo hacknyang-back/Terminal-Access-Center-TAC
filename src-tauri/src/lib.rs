@@ -12,12 +12,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use store::{SessionInfo, SessionInput, Store};
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::State;
+use tauri::{Manager, State};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 pub struct AppState {
     pub store: Arc<Store>,
     pub prompts: Arc<ssh::HostKeyPrompts>,
     pub creds: ssh::CredCache,
+    pub attempts: ssh::Attempts,
     pub panes: Arc<ssh::Panes>,
     pub sftp: sftp::SftpConns,
     pub portable: bool,
@@ -147,6 +149,9 @@ fn session_save(state: State<'_, AppState>, input: SessionInput) -> CmdResult<Sa
     };
     let pw = blob(&input.password);
     let pp = blob(&input.passphrase);
+    if pw.is_some() || pp.is_some() {
+        state.creds.forget(input.username.trim(), input.host.trim(), input.port);
+    }
     let id = state.store.save_session(&input, pw, pp)?;
     Ok(SaveResult { id, warning })
 }
@@ -352,9 +357,9 @@ async fn import_scan(kind: String, path: String) -> CmdResult<import::ImportPrev
             Ok(import::scan_xshell(&p))
         }
         "openssh" => {
-            let text = std::fs::read_to_string(&p)
+            let bytes = std::fs::read(&p)
                 .map_err(|e| CmdError::new("NOT_FOUND", format!("config 파일을 읽을 수 없습니다: {e}")))?;
-            Ok(import::parse_ssh_config(&text, &path))
+            Ok(import::parse_ssh_config(&import::decode_text(&bytes), &path))
         }
         _ => Err(CmdError::new("BAD_REQUEST", "알 수 없는 형식")),
     }
@@ -377,19 +382,25 @@ struct ImportApplyItem {
 struct ImportResult {
     added: usize,
     skipped: usize,
+    /// "name: reason" for entries that could not be imported
+    failed: Vec<String>,
 }
 
 #[tauri::command]
 fn import_apply(state: State<'_, AppState>, items: Vec<ImportApplyItem>, skip_duplicates: bool) -> CmdResult<ImportResult> {
-    let existing = state.store.list_sessions()?;
-    let mut added = 0;
-    let mut skipped = 0;
+    apply_import(&state.store, items, skip_duplicates)
+}
+
+/// Adds every valid entry. One bad entry is reported by name and does not stop the others.
+fn apply_import(store: &Store, items: Vec<ImportApplyItem>, skip_duplicates: bool) -> CmdResult<ImportResult> {
+    let existing = store.list_sessions()?;
+    let mut res = ImportResult { added: 0, skipped: 0, failed: vec![] };
     for it in items {
         let dup = existing.iter().any(|s| {
             s.host.eq_ignore_ascii_case(&it.host) && s.port == it.port && s.username == it.username
         });
         if dup && skip_duplicates {
-            skipped += 1;
+            res.skipped += 1;
             continue;
         }
         let input = SessionInput {
@@ -405,14 +416,41 @@ fn import_apply(state: State<'_, AppState>, items: Vec<ImportApplyItem>, skip_du
             password: None,
             passphrase: None,
         };
-        validate_session(&input)?;
-        state.store.save_session(&input, None, None)?;
-        added += 1;
+        match validate_session(&input).and_then(|()| Ok(store.save_session(&input, None, None)?)) {
+            Ok(_) => res.added += 1,
+            Err(e) => res.failed.push(format!("{}: {}", input.name, e.message)),
+        }
     }
-    Ok(ImportResult { added, skipped })
+    Ok(res)
 }
 
 // ---------------------------------------------------------------- entry
+
+/// Quitting now would cut transfers off half-way and leave `.tacpart` files on the server.
+fn ask_before_quitting(window: tauri::WebviewWindow, running: usize) {
+    let w = window.clone();
+    window
+        .dialog()
+        .message(format!("전송 {running}개가 진행 중입니다. 종료하면 취소됩니다."))
+        .title("HackNyang TAC 종료")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom("취소하고 종료".into(), "계속 전송".into()))
+        .parent(&window)
+        .show(move |quit| {
+            if quit {
+                quit_after_cleanup(w);
+            }
+        });
+}
+
+/// The window goes away at once; deleting the half-written files can take a while on a slow link.
+fn quit_after_cleanup(window: tauri::WebviewWindow) {
+    let _ = window.hide();
+    tauri::async_runtime::spawn(async move {
+        sftp::close_all(&window.state::<AppState>()).await;
+        let _ = window.destroy();
+    });
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -422,6 +460,7 @@ pub fn run() {
         store,
         prompts: Arc::new(ssh::HostKeyPrompts::default()),
         creds: ssh::CredCache::default(),
+        attempts: ssh::Attempts::default(),
         panes: Arc::new(ssh::Panes::default()),
         sftp: sftp::SftpConns::default(),
         portable,
@@ -443,7 +482,20 @@ pub fn run() {
                 // keep WebView2 profile next to the exe as well
                 b = b.data_directory(dir.join("webview"));
             }
-            b.build()?;
+            let window = b.build()?;
+            let w = window.clone();
+            window.on_window_event(move |e| {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = e {
+                    let running = sftp::running_transfers(&w.state::<AppState>());
+                    if running > 0 {
+                        api.prevent_close();
+                        ask_before_quitting(w.clone(), running);
+                    } else if sftp::cleaning_up(&w.state::<AppState>()) {
+                        api.prevent_close();
+                        quit_after_cleanup(w.clone());
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -486,4 +538,45 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running HackNyang TAC");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_bad_entry_does_not_stop_the_import() {
+        let dir = std::env::temp_dir().join(format!("tac-test-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(&dir).unwrap();
+        let item = |name: &str, host: &str| ImportApplyItem {
+            name: name.into(),
+            host: host.into(),
+            port: 22,
+            username: "u".into(),
+            auth: "password".into(),
+            key_path: None,
+            group: String::new(),
+        };
+        let r = apply_import(&store, vec![item("bad", "10.0.0.2 x"), item("good", "10.0.0.3")], true).unwrap();
+        assert_eq!((r.added, r.skipped), (1, 0));
+        assert_eq!(r.failed.len(), 1);
+        assert!(r.failed[0].starts_with("bad: "), "{:?}", r.failed);
+        assert_eq!(store.list_sessions().unwrap()[0].name, "good");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Windows Notepad and PowerShell write UTF-8 with a BOM or UTF-16: the first Host must not get lost.
+    #[test]
+    fn ssh_config_file_with_bom_keeps_the_first_host() {
+        let path = std::env::temp_dir().join(format!("tac-test-{}", uuid::Uuid::new_v4()));
+        let cfg = "Host first\n  HostName 10.0.0.1\nHost second\n  HostName 10.0.0.2\n";
+        let utf8: Vec<u8> = [0xEF, 0xBB, 0xBF].into_iter().chain(cfg.bytes()).collect();
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain(cfg.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        for bytes in [utf8, utf16] {
+            std::fs::write(&path, bytes).unwrap();
+            let p = tauri::async_runtime::block_on(import_scan("openssh".into(), path.to_string_lossy().into())).unwrap();
+            assert_eq!(p.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+        }
+        std::fs::remove_file(path).ok();
+    }
 }

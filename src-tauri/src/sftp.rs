@@ -799,8 +799,8 @@ async fn upload_job(
         return Err(e);
     }
     if j.is_dir {
-        if let Some(l) = link.ok().filter(is_link) {
-            trust_link(&l, me, &j.dest)?;
+        if matches!(&link, Ok(l) if is_link(l)) {
+            stop.or(real_dest(sftp, me, &j.dest, None, link, true)).await?; // only to check every link on the way
         }
         if matches!(there, Existing::None) {
             let op = format!("폴더 만들기 {}", j.dest);
@@ -812,7 +812,7 @@ async fn upload_job(
         skip_existing(j, pr);
         return Ok(());
     }
-    let (dest, old) = stop.or(real_dest(sftp, me, &j.dest, stat.ok(), link)).await?;
+    let (dest, old) = stop.or(real_dest(sftp, me, &j.dest, stat.ok(), link, false)).await?;
     upload_file(sftp, j, &dest, old, stop, pr).await?;
     let _ = pr.ch.send(TransferEvent::FileDone { file: j.dest.clone() });
     Ok(())
@@ -847,41 +847,58 @@ fn is_link(md: &FileAttributes) -> bool {
 
 /// Links are only followed if root or the user made them. Otherwise anybody who can write to a folder could choose
 /// where an upload by somebody else (perhaps root) ends up. The kernel has the same rule for shared folders.
-fn trust_link(link: &FileAttributes, me: Option<u32>, path: &str) -> CmdResult<()> {
-    if link.uid.is_some_and(|o| o == 0 || Some(o) == me) {
-        return Ok(());
+async fn trust_link(sftp: &SftpSession, link: &FileAttributes, me: Option<u32>, path: &str) -> CmdResult<()> {
+    if let Some(owner) = link.uid {
+        if owner == 0 || Some(owner) == me {
+            return Ok(());
+        }
+        // SFTP-only accounts often live in a home folder that belongs to root: see whose files we make
+        if me.unwrap_or(0) == 0 {
+            let probe = new_part_name(&rjoin(parent(path), "tac"), '/');
+            if let Ok(f) = create_remote(sftp, &probe, Some(0o600)).await {
+                let mine = fstat(sftp, &f, &probe).await.ok().and_then(|m| m.uid);
+                drop(f);
+                let _ = sftp.remove_file(probe).await;
+                if mine == Some(owner) {
+                    return Ok(());
+                }
+            }
+        }
     }
     Err(CmdError::new("UNSAFE_LINK", format!("{path}: 다른 사용자가 만든 링크라서 따라가지 않습니다")))
 }
 
 /// The file an upload to `path` really replaces, and what it is now. `stat` and `link` are the server's answers to STAT
 /// and LSTAT for `path`. Symlinks are followed here and not with REALPATH, which some servers answer without looking at
-/// the disk.
+/// the disk. `folder`: a folder is expected at the end, not a file.
 async fn real_dest(
     sftp: &SftpSession,
     me: Option<u32>,
     path: &str,
     mut stat: Option<FileAttributes>,
     mut link: Result<FileAttributes, SftpError>,
+    folder: bool,
 ) -> CmdResult<(String, Option<FileAttributes>)> {
     let mut path = path.to_string();
     for _ in 0..40 {
         let old = match link {
             Ok(md) if is_link(&md) => {
-                trust_link(&md, me, &path)?;
+                trust_link(sftp, &md, me, &path).await?;
                 let to = sftp.read_link(path.clone()).await.map_err(|e| map_err(&format!("업로드 {path}"), e))?.to_string();
                 path = if to.starts_with('/') { to } else { rjoin(parent(&path), &to) };
                 stat = None; // was about the first path; the link may lead somewhere else by now
                 link = sftp.symlink_metadata(path.clone()).await;
                 continue;
             }
+            // without a file type it may be a link: STAT knows the mode of what is behind it
+            Ok(md) if md.permissions.is_some_and(|p| p & TYPE_BITS == 0) => stat.or(Some(md)),
             Ok(md) => Some(md),
             // nothing there, or a server that does not know LSTAT: then STAT is all we have
             Err(SftpError::Status(_)) => stat,
             Err(e) => return Err(map_err(&format!("업로드 {path}"), e)),
         };
         if let Some(kind) = old.as_ref().and_then(|o| o.permissions).map(|p| p & TYPE_BITS) {
-            if kind != 0 && kind != 0o100000 {
+            if kind != 0 && kind != if folder { 0o040000 } else { 0o100000 } {
                 return Err(CmdError::new("EXISTS", format!("{path}: 일반 파일이 아니라서 덮어쓰지 않습니다")));
             }
         }
@@ -909,11 +926,15 @@ async fn create_remote(sftp: &SftpSession, path: &str, mode: Option<u32>) -> Res
 }
 
 /// Empty if the server does not tell.
-async fn fstat(f: &RemoteFile) -> Result<FileAttributes, SftpError> {
-    match f.metadata().await {
-        Err(SftpError::Status(_)) => Ok(FileAttributes::empty()),
-        r => r,
+async fn fstat(sftp: &SftpSession, f: &RemoteFile, path: &str) -> Result<FileAttributes, SftpError> {
+    let told = |r: Result<FileAttributes, SftpError>| match r {
+        Err(SftpError::Status(_)) => Ok(None),
+        r => r.map(Some),
+    };
+    if let Some(md) = told(f.metadata().await)? {
+        return Ok(md);
     }
+    Ok(told(sftp.symlink_metadata(path).await)?.unwrap_or_default())
 }
 
 /// Creates the file that will replace `old`, with the same mode, and the same owner and group as far as the server lets
@@ -926,13 +947,13 @@ async fn create_replacement(sftp: &SftpSession, path: &str, old: &FileAttributes
         return create_remote(sftp, path, None).await.map_err(err); // the server does not tell modes
     };
     let f = create_remote(sftp, path, Some(0o600)).await.map_err(err)?;
-    let mut now = fstat(&f).await.map_err(err)?;
+    let mut now = fstat(sftp, &f, path).await.map_err(err)?;
     if let (Some(uid), Some(gid), Some(me)) = (old.uid, old.gid, now.uid) {
         if (now.uid, now.gid) != (old.uid, old.gid) {
             let own = |uid| FileAttributes { uid: Some(uid), gid: Some(gid), ..FileAttributes::empty() };
             // only root may give files away, but a member may pass a file to the group
             if f.set_metadata(own(uid)).await.is_ok() || f.set_metadata(own(me)).await.is_ok() {
-                now = fstat(&f).await.map_err(err)?;
+                now = fstat(sftp, &f, path).await.map_err(err)?;
             }
         }
     }
@@ -950,7 +971,7 @@ async fn create_replacement(sftp: &SftpSession, path: &str, old: &FileAttributes
     } else {
         f
     };
-    let got = fstat(&f).await.map_err(err)?.permissions.unwrap_or(mode);
+    let got = fstat(sftp, &f, path).await.map_err(err)?.permissions.unwrap_or(0o777); // unknown: expect the worst
     if got & 0o077 & !mode != 0 {
         return Err(CmdError::new("MODE_NOT_KEPT", format!("{op}: 서버가 원래 권한({mode:o})을 유지해 주지 않아 덮어쓰지 않았습니다")));
     }
@@ -1142,6 +1163,7 @@ mod other_servers {
         refuses_remove: bool,
         /// new files always get this mode
         fixed_mode: Option<u32>,
+        home_of_root: bool,
         /// somebody deletes the temporary file at the end
         loses_part: bool,
         /// the target of a link disappears as soon as the link was read
@@ -1309,7 +1331,8 @@ mod other_servers {
         let ch = Channel::new(|_| Ok(()));
         let mut leftover = None;
         let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover };
-        let r = upload_job(&sftp, Some(ME), &j, true, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await;
+        let me = if h.home_of_root { 0 } else { ME };
+        let r = upload_job(&sftp, Some(me), &j, true, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await;
         std::fs::remove_file(src).unwrap();
         let files = files.lock().clone();
         if r.is_ok() {
@@ -1360,6 +1383,14 @@ mod other_servers {
         assert_eq!(r.unwrap_err().code, "MODE_NOT_KEPT");
         assert_eq!(f, Some(("old".into(), 0o600)));
         assert!(upload(h, Some(0o644)).await.0.is_ok());
+        let (r, f) = upload(Habits { no_fstat: true, ..h }, Some(0o600)).await;
+        assert_eq!(r.unwrap_err().code, "MODE_NOT_KEPT");
+        assert_eq!(f, Some(("old".into(), 0o600)));
+        // a link that the server does not call a link has mode 777: that says nothing about the file behind it
+        let start = [("/f", node(LINK | 0o777, ME, "/real")), ("/real", node(FILE | 0o600, ME, "old"))];
+        let (r, files) = run(Habits { no_type_bits: true, ..Default::default() }, &start, "/f", false).await;
+        r.unwrap();
+        assert_eq!(files["/f"].mode & 0o777, 0o600);
     }
 
     #[tokio::test]
@@ -1377,13 +1408,13 @@ mod other_servers {
     async fn only_links_of_root_and_the_user_are_followed() {
         let d = Habits::default;
         let start = |owner| [("/f", node(LINK | 0o777, owner, "/real")), ("/real", node(FILE | 0o644, ME, "old"))];
-        for owner in [ME, 0] {
-            let (r, files) = run(d(), &start(owner), "/f", false).await;
+        for (h, owner) in [(d(), ME), (d(), 0), (Habits { home_of_root: true, ..d() }, ME)] {
+            let (r, files) = run(h, &start(owner), "/f", false).await;
             r.unwrap();
             assert_eq!((&files["/real"].data[..], files["/f"].mode), (&b"new"[..], LINK | 0o777));
         }
         // made by somebody else, or by an unknown user; to a file, to nothing, to a folder
-        for (h, s) in [(d(), start(OTHER)), (Habits { no_uids: true, ..d() }, start(ME))] {
+        for (h, s) in [(d(), start(OTHER)), (Habits { home_of_root: true, ..d() }, start(OTHER)), (Habits { no_uids: true, ..d() }, start(ME))] {
             for keep in [2, 1] {
                 let (r, files) = run(h, &s[..keep], "/f", false).await;
                 assert_eq!(r.unwrap_err().code, "UNSAFE_LINK");
@@ -1393,6 +1424,9 @@ mod other_servers {
         let folder = |owner| [("/f", node(LINK | 0o777, owner, "/real")), ("/real", node(DIR | 0o755, ME, ""))];
         assert_eq!(run(d(), &folder(OTHER), "/f", true).await.0.unwrap_err().code, "UNSAFE_LINK");
         run(d(), &folder(ME), "/f", true).await.0.unwrap();
+        // our own link to a link of somebody else
+        let chain = [("/mine", node(LINK | 0o777, ME, "/f")), folder(OTHER)[0].clone(), folder(OTHER)[1].clone()];
+        assert_eq!(run(d(), &chain, "/mine", true).await.0.unwrap_err().code, "UNSAFE_LINK");
         run(d(), &[], "/f", true).await.0.unwrap();
     }
 

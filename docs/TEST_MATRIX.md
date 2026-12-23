@@ -23,7 +23,54 @@
 | 테마 전환 블랙 ↔ Dracula | 자동 | PASS | NOT TESTED | 설정에서 전환, ANSI 색 확인 |
 | 0.1.0에서 하던 "4개 중 1개만 동작" 현상 | 강사님 | 재현 안 됨 | NOT TESTED | Linux에서는 0.1.0 코드로도 재현되지 않았다. Windows에서 다시 봐 주셔야 함 |
 
-자동 테스트 실행: `cd src-tauri && TAC_E2E=1 cargo test e2e -- --nocapture --test-threads=1` (환경 변수는 `src/e2e.rs` 상단 참고)
+## 1.2.0 이후 개선 확인 (2026-12-23, 브랜치 `improvement/reliability`)
+환경: Ubuntu 24.04, 실제 OpenSSH 9.6 (loopback), rustc 1.97.0, Node.js 22.24.0. "앱 화면"은 Linux 빌드를 Xvfb에서 실제 마우스·키보드 입력으로 조작한 것이다.
+"1.2.0" 열은 같은 시험이나 조작을 v1.2.0에 했을 때의 결과다.
+
+| 항목 | 1.2.0 | 지금 (Linux) | Windows | 근거 |
+|---|---|---|---|---|
+| 빠르게 친 글자의 순서 유지 (CPU 부하 중 36자 × 120줄) | FAIL (31줄 뒤바뀜) | PASS | NOT TESTED | 앱 화면, `tests/terminal.test.mjs` |
+| 느린 망에서 전송 (내려받기 8Mbps 18MB, 올리기 1.2Mbps 3.5MB) | FAIL (10초 뒤 Timeout) | PASS | NOT TESTED | e2e_12 |
+| 세션 목록에서 세션 우클릭 메뉴 | FAIL (빈 곳 메뉴가 뜸) | PASS | NOT TESTED | 앱 화면, `tests/ui.test.mjs` |
+| 사용자 이름 없이 저장된 세션 접속·SFTP | FAIL (이름을 계속 다시 물음) | PASS | NOT TESTED | 앱 화면, e2e_08, 화면 시험 |
+| SFTP 연결이 끊긴 뒤 다시 연결 (보던 폴더로) | FAIL (버튼 없음) | PASS | NOT TESTED | 앱 화면, e2e_11, 화면 시험 |
+| 입력 중 다른 접속이 비밀번호를 물어도 입력 유지 | FAIL (지워짐) | PASS | NOT TESTED | 앱 화면(1.2.0), 화면 시험 |
+| 연결 중 탭 닫기·다시 연결 | FAIL (닫은 탭의 연결이 살아남음) | PASS | NOT TESTED | e2e_10 |
+| SSH 응답이 없는 서버 | FAIL (30초 넘게 연결 중) | PASS (20초 뒤 실패 표시) | NOT TESTED | silent_server_times_out |
+| 전송 중 탭·앱 닫기: 확인하고 `.tacpart`를 남기지 않음 | FAIL | PASS | NOT TESTED | 앱 화면, e2e_13 |
+| 같은 이름의 폴더 위에 파일 덮어쓰기: 거부하고 `.tacpart`를 남기지 않음 | FAIL | PASS | NOT TESTED | e2e_13 |
+| 느린 망에서 올리기를 취소하고 다른 탭에서 같은 파일을 다시 올려도 내용이 섞이지 않음 | FAIL (1,000바이트 파일이 2.3MB가 됨) | PASS | NOT TESTED | e2e_17 |
+| 느린 망(1.2Mbps)에서 올리기 취소가 바로 표시되고, 이어서 탭이나 앱을 닫아도 `.tacpart`가 남지 않음 | FAIL | PASS | NOT TESTED | e2e_16 |
+| "다른 탭 모두 닫기": 모두 닫힘, 전송 중이면 한 번 확인 | FAIL (죽은 탭이 남고, 묻지 않고 취소됨) | PASS | NOT TESTED | 화면 시험 |
+| 폴더 전송 중 읽을 수 없는 파일이 있어도 나머지 전송 | FAIL (거기서 멈춤) | PASS | NOT TESTED | e2e_15 |
+| 삭제한 세션의 열린 탭에서 다시 연결 | FAIL | PASS | NOT TESTED | e2e_09 |
+| 저장된 비밀번호가 옛것일 때 새로 입력한 값을 계속 사용 | FAIL | PASS | NOT TESTED | 단위 시험, e2e_14, e2e_18 |
+| Ctrl+휠 글자 크기가 다른 설정을 바꿔도 유지 | FAIL | PASS | NOT TESTED | 앱 화면, 화면 시험 |
+| 상태 표시줄의 터미널 크기 | FAIL (옛 크기) | PASS | NOT TESTED | 앱 화면, 화면 시험 |
+| 연결하는 동안 바뀐 창 크기 반영 | FAIL | PASS | NOT TESTED | 화면 시험 |
+| ssh config: BOM·UTF-16, 줄 끝 주석, `Host *` 기본값 | FAIL | PASS | NOT TESTED | 앱 화면(BOM·주석), 단위 시험 |
+| 가져오기에서 잘못된 항목 하나가 나머지를 막지 않음 | FAIL | PASS | NOT TESTED | 앱 화면, 단위 시험 |
+| 그룹 이름 바꾸기·삭제 (하위 그룹, 같은 이름, `/`로 시작하는 이름) | FAIL | PASS | NOT TESTED | 단위 시험 |
+| Esc는 맨 위 창만 닫음, 세션 창 바깥을 눌러도 입력 유지 | FAIL | PASS | NOT TESTED | 화면 시험 |
+| 기존 자동 시험 (단위 5, e2e_01~07) | PASS | PASS | NOT TESTED | 고친 기존 시험 없음 |
+
+### Windows에서만 확인할 수 있는 것 — 전부 NOT RUN
+| 할 일 | 나와야 하는 결과 |
+|---|---|
+| 브랜치를 받아 `npm ci`, `npm test`, `npm run build`, `cd src-tauri; cargo test` | 화면 시험 27개, Rust 시험이 모두 ok (e2e는 `TAC_E2E` 없이는 건너뜀) |
+| `$env:TAC_E2E=1; cargo test e2e -- --nocapture --test-threads=1 --skip e2e_05` (VM 대상, 환경 변수는 `src/e2e.rs` 위쪽) | 모두 ok. e2e_05는 `kill` 명령이 필요해 Windows에서는 뺀다. e2e_15는 Linux에서만 돈다 |
+| 한글로 `안녕하세요`를 치고 바로 Enter를 여러 번 빠르게 | 글자가 빠지거나 Enter보다 뒤로 밀리지 않음 |
+| 세션 목록에서 세션을 우클릭 | "연결, SFTP 열기, 편집…, 세션 복제, 그룹 이동…, 삭제" 메뉴 (저장된 비밀번호가 있으면 "저장된 비밀번호 삭제"도) |
+| 비밀번호를 저장한 세션에서 서버 비밀번호를 바꾼 뒤 접속, 새 비밀번호를 저장하지 않고 입력 → Ctrl+Shift+S | SFTP가 비밀번호를 다시 묻지 않고 열림 (DPAPI 저장값 대신 방금 입력한 값) |
+| SFTP 탭을 연 채 VM을 일시정지하고 1분 뒤 새로 고침, VM을 켠 뒤 "다시 연결" | 끊김 표시와 버튼이 나오고, 보던 폴더로 돌아옴 |
+| 실제 느린 망(VPN·휴대폰 테더링)에서 50MB 이상 내려받기 | Timeout 없이 끝남 |
+| 큰 파일을 올리는 중에 앱의 X를 누름 | "전송 1개가 진행 중입니다" 창. "취소하고 종료"를 누르면 창이 바로 사라지고, 30초 뒤 서버에 `.tacpart` 파일과 작업 관리자에 TAC가 없음 |
+| 내려받을 파일을 다른 프로그램(Excel 등)에서 열어 둔 채 덮어쓰기 | 실패로 표시되고 원래 파일이 그대로이며 `.tacpart`가 없음 |
+| 읽기 전용 속성인 파일 위에 내려받아 덮어쓰기 | 덮어써지거나 실패로 표시됨. 실패면 원래 파일이 그대로이고 `.tacpart`가 없음 |
+| Ctrl+휠로 글자 크기를 바꾸고 앱을 다시 켬 | 화면 전체 확대가 아니라 터미널 글자만 바뀌고, 바꾼 크기가 유지됨 |
+| 메모장에서 "UTF-8(BOM)"으로 저장한 ssh config 가져오기 | 첫 번째 Host도 목록에 나옴 |
+
+자동 테스트 실행: `npm test`, 그리고 `cd src-tauri && TAC_E2E=1 cargo test e2e -- --nocapture --test-threads=1` (환경 변수는 `src/e2e.rs` 상단 참고)
 
 ## 필수 시나리오
 | ID | 검증 내용 | 검증자 | Linux | Windows | 근거 / 비고 |
@@ -120,4 +167,7 @@ Windows·실제 네트워크 수치가 아니다. Xshell/Xftp 비교는 아직 �
 - `cargo test`는 `TAC_E2E` 없이 돌리면 e2e 테스트가 건너뛰어졌는데도 "ok"로 표시된다. 결과를 읽을 때 주의.
 - 탐색기에서 TAC로 파일 직접 드롭, 탭을 끌어서 분할: 미구현(LATER).
 - Tauri `freezePrototype` 보안 옵션은 UI 라이브러리와 충돌해 껐다. CSP와 최소 capability는 적용 중.
-- 설정 화면(테마 전환은 확인함), 가져오기 대화상자, 우클릭 메뉴, 터미널 검색, 탭 순서 드래그는 코드만 있고 화면 확인을 하지 않았다.
+- 탭 순서 드래그와 설정 화면의 나머지 항목은 코드만 있고 화면 확인을 하지 않았다. OpenSSH 가져오기, 우클릭 메뉴, 터미널 검색은 2026-12-23 Linux 앱 화면에서 확인했다.
+- SFTP 전송은 파일의 수정 시각을 유지하지 않는다(받은 시각이 된다).
+- 세션을 편집해도 이미 열려 있는 탭의 이름과 주소 표시는 바뀌지 않는다. 다시 연결하면 새 주소로 접속한다.
+- Windows에서 확인이 필요한 후보(코드로만 봄): 내 PC에서 대소문자만 바꾸는 이름 변경(`Readme` → `README`)이 "같은 이름이 이미 있습니다"로 거부될 수 있고, 폴더를 가리키는 링크·정션 삭제가 실패할 수 있다.

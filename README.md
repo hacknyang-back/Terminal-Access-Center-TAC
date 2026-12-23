@@ -58,7 +58,7 @@ WebView2 Runtime이 필요합니다(Windows 11은 기본 포함). 코드 서명�
 - 요구사항: [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) · 테스트 현황: [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md) · 결정 기록: [`docs/DECISIONS.md`](docs/DECISIONS.md)
 
 ## Windows에서 빌드
-준비물: Rust(stable, MSVC), Node.js 22 이상, Visual Studio C++ Build Tools("C++를 사용한 데스크톱 개발"), WebView2 Runtime(Windows 11은 기본 포함).
+준비물: Rust(stable, MSVC), Node.js 22.22.2 이상(24는 24.15.0 이상), Visual Studio C++ Build Tools("C++를 사용한 데스크톱 개발"), WebView2 Runtime(Windows 11은 기본 포함).
 NASM은 없어도 됩니다(`src-tauri/.cargo/config.toml`에서 미리 어셈블된 오브젝트를 쓰도록 설정).
 
 ```powershell
@@ -71,6 +71,7 @@ Portable: `src-tauri\target\release\tac.exe`를 폴더에 복사하고 같은 �
 
 ## 테스트
 ```powershell
+npm test                                     # 화면 쪽 시험 (jsdom, 실제 소스 + 가짜 코어)
 cd src-tauri
 cargo test                                   # 단위 테스트
 $env:TAC_E2E=1; cargo test e2e -- --nocapture --test-threads=1   # 실제 SSH 서버 대상 (환경 변수는 src\e2e.rs 참고)
@@ -79,6 +80,7 @@ $env:TAC_E2E=1; cargo test e2e -- --nocapture --test-threads=1   # 실제 SSH �
 ## 구조
 ```
 src/                 React UI (App.tsx 탭·분할, terminal.ts 터미널 컨트롤러, SftpView.tsx, Sidebar.tsx)
+tests/               화면 쪽 시험 (npm test)
 src-tauri/src/
   ssh.rs             연결·인증·호스트 키·터미널 패널
   sftp.rs            SFTP 파일 관리·전송

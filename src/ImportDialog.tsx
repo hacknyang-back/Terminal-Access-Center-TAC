@@ -51,6 +51,7 @@ export function ImportDialog(props: { onClose: () => void; onDone: () => void })
     try {
       const r = await api.importApply(items.filter((_, i) => checked.has(i)), skipDup);
       toast(`${r.added}개 가져옴${r.skipped ? `, 중복 ${r.skipped}개 건너뜀` : ""}`, "ok");
+      if (r.failed.length) toast(`${r.failed.length}개는 가져오지 못했습니다 · ${r.failed.join(" · ")}`, "error");
       props.onDone();
     } catch (e) {
       setError(errMsg(e));

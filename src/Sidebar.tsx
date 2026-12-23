@@ -78,6 +78,7 @@ export function Sidebar(props: {
 
   const sessionMenu = (e: React.MouseEvent, s: SessionInfo) => {
     e.preventDefault();
+    e.stopPropagation(); // otherwise the menu of the empty area replaces this one
     setSelected(s.id);
     showMenu(e.clientX, e.clientY, [
       { label: "연결", shortcut: "Enter", onClick: () => props.onConnect(s) },
@@ -124,11 +125,7 @@ export function Sidebar(props: {
         onClick: async () => {
           const n = await ui.askText("그룹 이름 바꾸기", "새 이름", g.path, "변경");
           if (n && n !== g.path) {
-            // rename this group and every sub-group
-            act(async () => {
-              const affected = props.groups.filter((x) => x === g.path || x.startsWith(g.path + "/"));
-              for (const old of affected) await api.groupRename(old, n.trim() + old.slice(g.path.length));
-            });
+            act(() => api.groupRename(g.path, n)); // sub-groups move along
           }
         },
       },
@@ -143,11 +140,7 @@ export function Sidebar(props: {
             okText: "삭제",
             danger: true,
           });
-          if (ok)
-            act(async () => {
-              const affected = props.groups.filter((x) => x === g.path || x.startsWith(g.path + "/"));
-              for (const old of affected) await api.groupDelete(old);
-            });
+          if (ok) act(() => api.groupDelete(g.path)); // sub-groups too
         },
       },
     ]);

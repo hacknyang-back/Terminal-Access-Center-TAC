@@ -10,6 +10,7 @@ import { getSettings, loadSettings, onSettings, updateSettings, type Settings } 
 import { SftpView } from "./SftpView";
 import { Sidebar } from "./Sidebar";
 import { getPane, PaneController, registerPane, removePane } from "./terminal";
+import { runningIn } from "./transfers";
 import { toast, ui } from "./ui";
 
 // ---------------------------------------------------------------- workspace model
@@ -28,6 +29,7 @@ interface TermTab {
 interface SftpTab {
   id: string;
   kind: "sftp";
+  custom?: string;
   title: string;
   target: Target;
   startPath: string | null;
@@ -182,6 +184,7 @@ export function App() {
     const t = ts[idx];
     if (t.kind === "term") paneIds(t.root).forEach(removePane);
     const rest = ts.filter((x) => x.id !== id);
+    tabsRef.current = rest; // several tabs may be closed before the next render
     setTabs(rest);
     if (activeRef.current === id) {
       const next = rest[Math.min(idx, rest.length - 1)];
@@ -204,8 +207,34 @@ export function App() {
           });
           if (ok !== "ok") return;
         }
+      } else if (t?.kind === "sftp" && runningIn(id)) {
+        const ok = await ui.confirm({
+          title: "SFTP 탭 닫기",
+          body: `전송 ${runningIn(id)}개가 진행 중입니다. 닫으면 취소됩니다.`,
+          okText: "취소하고 닫기",
+          danger: true,
+        });
+        if (ok !== "ok") return;
       }
       closeTab(id);
+    },
+    [closeTab],
+  );
+
+  const closeOtherTabs = useCallback(
+    async (keep: string) => {
+      const others = tabsRef.current.filter((x) => x.id !== keep).map((x) => x.id);
+      const running = others.reduce((n, id) => n + runningIn(id), 0);
+      if (running) {
+        const ok = await ui.confirm({
+          title: "다른 탭 모두 닫기",
+          body: `전송 ${running}개가 진행 중입니다. 닫으면 취소됩니다.`,
+          okText: "취소하고 닫기",
+          danger: true,
+        });
+        if (ok !== "ok") return;
+      }
+      others.forEach(closeTab);
     },
     [closeTab],
   );
@@ -291,11 +320,11 @@ export function App() {
 
   const renameTab = useCallback(async (tab: Tab) => {
     if (tab.kind === "home") return;
-    const cur = tab.kind === "term" ? tab.custom ?? getPane(tab.activePane)?.label ?? "" : tab.title;
+    const cur = tab.kind === "term" ? tab.custom ?? getPane(tab.activePane)?.label ?? "" : tab.custom ?? tab.title;
     const n = await ui.askText("탭 이름 바꾸기", "탭 이름", cur, "변경");
     if (n === null) return;
     setTabs((ts) =>
-      ts.map((t) => (t.id !== tab.id ? t : t.kind === "term" ? { ...t, custom: n.trim() || undefined } : t.kind === "sftp" ? { ...t, title: n.trim() || t.title } : t)),
+      ts.map((t) => (t.id !== tab.id ? t : t.kind === "home" ? t : { ...t, custom: n.trim() || undefined })),
     );
   }, []);
 
@@ -336,7 +365,7 @@ export function App() {
           // split tab: close only the focused pane (Xshell-like); otherwise close the tab
           const t = tabsRef.current.find((x) => x.id === activeRef.current);
           if (t?.kind === "term" && t.root.kind === "split") closePane(pane && paneIds(t.root).includes(pane.id) ? pane.id : t.activePane);
-          else if (t) closeTab(t.id);
+          else if (t) requestCloseTab(t.id);
           return true;
         }
         case "KeyE":
@@ -369,7 +398,7 @@ export function App() {
       }
       return false;
     },
-    [cycleTab, selectTab, duplicate, closeTab, closePane, split, sftpForActive, openHome],
+    [cycleTab, selectTab, duplicate, requestCloseTab, closePane, split, sftpForActive, openHome],
   );
 
   const renamePane = useCallback(async (p: PaneController) => {
@@ -426,7 +455,11 @@ export function App() {
     if (!tab) return;
     paneIds(tab.root).forEach((pid) => {
       const o = getPane(pid);
-      if (o && o !== p && o.pendingRestore && o.target.host === p.target.host && o.target.port === p.target.port) o.connect();
+      if (o && o !== p && o.pendingRestore && o.target.host === p.target.host && o.target.port === p.target.port) {
+        // saved without a user name: the one that just worked goes for all of them
+        if (!o.target.username && o.target.sessionId === sid) o.target = { ...o.target, username: p.target.username };
+        o.connect();
+      }
     });
   };
   actions.current.paneFocus = (p) => {
@@ -561,7 +594,7 @@ export function App() {
     return "disconnected";
   };
   const tabTitle = (t: Tab) =>
-    t.kind === "home" ? "새 탭" : t.kind === "sftp" ? t.title : t.custom ?? getPane(t.activePane)?.label ?? "터미널";
+    t.kind === "home" ? "새 탭" : t.kind === "sftp" ? t.custom ?? t.title : t.custom ?? getPane(t.activePane)?.label ?? "터미널";
 
   const tabMenu = (e: React.MouseEvent, t: Tab) => {
     e.preventDefault();
@@ -586,7 +619,7 @@ export function App() {
       {
         label: "다른 탭 모두 닫기",
         disabled: tabs.length < 2,
-        onClick: () => tabsRef.current.filter((x) => x.id !== t.id).forEach((x) => closeTab(x.id)),
+        onClick: () => closeOtherTabs(t.id),
       },
     ]);
   };
@@ -777,11 +810,12 @@ export function App() {
               ) : (
                 <SftpView
                   key={t.id}
+                  tabId={t.id}
                   target={t.target}
                   startPath={t.startPath}
                   home={info?.home ?? ""}
                   visible={t.id === activeId}
-                  onTitle={(title) => setTabs((ts) => ts.map((x) => (x.id === t.id && x.kind === "sftp" ? { ...x, title } : x)))}
+                  onConnected={(title, target) => setTabs((ts) => ts.map((x) => (x.id === t.id && x.kind === "sftp" ? { ...x, title, target } : x)))}
                 />
               ),
             )}
@@ -803,7 +837,7 @@ export function App() {
           </>
         ) : (
           <>
-            <span className="muted">{activeTab?.kind === "sftp" ? activeTab.title : "HackNyang TAC"}</span>
+            <span className="muted">{activeTab?.kind === "sftp" ? activeTab.custom ?? activeTab.title : "HackNyang TAC"}</span>
             <span className="sb-gap" />
           </>
         )}

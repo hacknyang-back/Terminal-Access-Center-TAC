@@ -7,7 +7,8 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { api, Channel, errCode, errMsg, toRequest, type PaneEvent, type Target } from "./api";
-import { getSettings, onSettings, terminalThemes, type Settings } from "./settings";
+import { InputQueue } from "./inputQueue";
+import { getSettings, onSettings, terminalThemes, updateSettings, type Settings } from "./settings";
 import { ui, toast } from "./ui";
 
 export type PaneStatus = "idle" | "connecting" | "connected" | "disconnected";
@@ -50,6 +51,7 @@ export class PaneController {
   private unsubSettings: () => void;
   private connectSeq = 0;
   private lastSize = { cols: 0, rows: 0 };
+  private input = new InputQueue((d) => api.sshWrite(this.id, d));
 
   constructor(id: string, target: Target, hooks: PaneHooks) {
     this.id = id;
@@ -157,9 +159,8 @@ export class PaneController {
   }
 
   zoom(delta: number) {
-    const size = Math.min(40, Math.max(7, (this.term.options.fontSize ?? 14) + delta));
-    this.term.options.fontSize = size;
-    this.refit();
+    // changes the setting itself: anything else would be undone by the next settings change (sidebar, theme, ...)
+    updateSettings({ fontSize: Math.min(40, Math.max(7, getSettings().fontSize + delta)) });
   }
 
   refit() {
@@ -260,7 +261,7 @@ export class PaneController {
 
   private onInput(d: string) {
     if (this.status === "connected") {
-      api.sshWrite(this.id, d).catch(() => {});
+      this.input.push(d);
     } else if (this.status === "disconnected" && (d === "\r" || d === "\n")) {
       this.connect();
     }
@@ -269,6 +270,7 @@ export class PaneController {
   private sendResize(cols: number, rows: number) {
     if (cols === this.lastSize.cols && rows === this.lastSize.rows) return;
     this.lastSize = { cols, rows };
+    this.hooks.onChange(); // the status bar shows the size
     window.clearTimeout(this.resizeTimer);
     this.resizeTimer = window.setTimeout(() => {
       if (this.status === "connected") api.sshResize(this.id, cols, rows).catch(() => {});
@@ -290,6 +292,8 @@ export class PaneController {
     if (this.disposed || this.status === "connecting") return;
     this.pendingRestore = false;
     const seq = ++this.connectSeq;
+    this.input.clear();
+    this.input = new InputQueue((d) => api.sshWrite(this.id, d)); // a write stuck in the old connection must not hold up this one
     this.setStatus("connecting", "연결 중");
     const t = this.target;
     if (!secrets) {
@@ -303,6 +307,7 @@ export class PaneController {
       if (seq !== this.connectSeq) return;
       this.term.write(new Uint8Array(buf));
     };
+    let closed = false; // the shell can end before the "opened" answer arrives (nologin, forced command)
     const onEvent = new Channel<PaneEvent>();
     onEvent.onmessage = async (ev) => {
       if (ev.type === "hostKey") {
@@ -312,6 +317,7 @@ export class PaneController {
         this.term.write(ev.message.replace(/\r?\n/g, "\r\n"));
       } else if (ev.type === "closed") {
         if (seq !== this.connectSeq) return;
+        closed = true;
         this.line(`${ev.reason}. Enter 키를 누르면 다시 연결합니다.`, "\x1b[33m");
         this.setStatus("disconnected", ev.reason);
       }
@@ -321,11 +327,17 @@ export class PaneController {
     if (secrets?.username) req.username = secrets.username;
     try {
       this.refit();
-      const r = await api.sshOpen(this.id, req, this.term.cols, this.term.rows, onData, onEvent);
+      const { cols, rows } = this.term;
+      const r = await api.sshOpen(this.id, req, cols, rows, onData, onEvent);
       if (seq !== this.connectSeq) return;
-      if (secrets?.username && !t.sessionId) this.target = { ...t, username: secrets.username, label: `${secrets.username}@${t.host}` };
-      this.lastSize = { cols: this.term.cols, rows: this.term.rows };
+      if (secrets?.username) {
+        // duplicate, split, reconnect and SFTP use the typed name too
+        this.target = { ...t, username: secrets.username, label: t.sessionId ? t.label : `${secrets.username}@${t.host}` };
+      }
+      if (closed) return;
+      this.lastSize = { cols, rows };
       this.setStatus("connected", `${r.username}@${r.host}:${r.port}`);
+      this.sendResize(this.term.cols, this.term.rows); // the window may have changed while connecting
       if (r.warning) toast(r.warning, "error");
       this.hooks.onConnected(this);
       // dialogs (host key / password) took the focus: give it back so the user can type right away
@@ -340,6 +352,7 @@ export class PaneController {
       this.status = "idle";
       if (code === "NEED_USERNAME") {
         const u = await ui.askText(`${t.host} 접속`, "사용자 이름 (login as)");
+        if (seq !== this.connectSeq) return;
         if (u) return this.connect({ ...secrets, username: u.trim() });
       } else if (code === "NEED_PASSWORD" || (code === "AUTH_FAILED" && t.auth !== "key")) {
         const user = secrets?.username || t.username;
@@ -350,6 +363,7 @@ export class PaneController {
           error: code === "AUTH_FAILED" ? msg : undefined,
           allowSave: !!t.sessionId,
         });
+        if (seq !== this.connectSeq) return;
         if (r) return this.connect({ ...secrets, password: r.value, savePassword: r.save });
       } else if (code === "NEED_PASSPHRASE") {
         const r = await ui.askSecret({
@@ -359,6 +373,7 @@ export class PaneController {
           error: secrets?.passphrase ? "암호가 올바르지 않습니다" : undefined,
           allowSave: false,
         });
+        if (seq !== this.connectSeq) return;
         if (r) return this.connect({ ...secrets, passphrase: r.value });
       }
       this.line(msg, RED);
@@ -377,6 +392,7 @@ export class PaneController {
 
   async disconnect() {
     this.connectSeq++;
+    this.input.clear();
     await api.sshClose(this.id).catch(() => {});
     if (!this.disposed) {
       this.line("연결을 종료했습니다. Enter 키를 누르면 다시 연결합니다.");
@@ -388,6 +404,7 @@ export class PaneController {
     if (this.disposed) return;
     this.disposed = true;
     this.connectSeq++;
+    this.input.clear();
     api.sshClose(this.id).catch(() => {});
     this.ro.disconnect();
     this.unsubSettings();

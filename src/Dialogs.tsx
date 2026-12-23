@@ -2,6 +2,9 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { onDialogs, onToasts, popDialog, type DialogReq, type Toast } from "./ui";
 import { Icon } from "./icons";
 
+// open modals, oldest first: Esc only closes the one on top
+const openModals: symbol[] = [];
+
 export function Modal(props: {
   title: string;
   children: ReactNode;
@@ -9,19 +12,28 @@ export function Modal(props: {
   onClose: () => void;
   width?: number;
   onSubmit?: () => void;
+  /** a form with typed text: a stray click beside it must not throw that away */
+  keepOnOutsideClick?: boolean;
 }) {
+  const id = useRef(Symbol("modal")).current;
+  useEffect(() => {
+    openModals.push(id);
+    return () => {
+      openModals.splice(openModals.indexOf(id), 1);
+    };
+  }, [id]);
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && openModals.at(-1) === id) {
         e.stopPropagation();
         props.onClose();
       }
     };
     window.addEventListener("keydown", k, true);
     return () => window.removeEventListener("keydown", k, true);
-  }, [props.onClose]);
+  }, [props.onClose, id]);
   return (
-    <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && props.onClose()}>
+    <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && !props.keepOnOutsideClick && props.onClose()}>
       <form
         className="modal"
         style={{ width: props.width ?? 420 }}
@@ -201,15 +213,15 @@ export function DialogHost() {
   if (!d) return null;
   switch (d.kind) {
     case "password":
-      return <PasswordDialog key={stack.length} d={d} />;
+      return <PasswordDialog key={d.id} d={d} />;
     case "text":
-      return <TextDialog d={d} />;
+      return <TextDialog key={d.id} d={d} />;
     case "hostkey":
-      return <HostKeyDialog d={d} />;
+      return <HostKeyDialog key={d.id} d={d} />;
     case "confirm":
-      return <ConfirmDialog d={d} />;
+      return <ConfirmDialog key={d.id} d={d} />;
     case "paste":
-      return <PasteDialog d={d} />;
+      return <PasteDialog key={d.id} d={d} />;
   }
 }
 

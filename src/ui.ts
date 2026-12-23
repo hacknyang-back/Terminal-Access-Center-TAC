@@ -3,7 +3,10 @@ import { tildify, type PaneEvent } from "./api";
 
 export type HostKeyEvent = Extract<PaneEvent, { type: "hostKey" }>;
 
-export type DialogReq =
+/** `id` keeps the state of one question (typed text) apart from the next one waiting in line */
+export type DialogReq = { id: number } & DialogBody;
+
+type DialogBody =
   | {
       kind: "password";
       title: string;
@@ -28,10 +31,11 @@ export type DialogReq =
 
 type Listener = (stack: DialogReq[]) => void;
 let stack: DialogReq[] = [];
+let dialogSeq = 0;
 const listeners = new Set<Listener>();
 
-function push(d: DialogReq) {
-  stack = [...stack, d];
+function push(d: DialogBody) {
+  stack = [...stack, { ...d, id: ++dialogSeq }];
   listeners.forEach((l) => l(stack));
 }
 export function popDialog(d: DialogReq) {

@@ -2,24 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } fro
 import { api, Channel, errCode, errMsg, fmtSize, fmtTime, toRequest, tildify, uid, untildify, type Entry, type PaneEvent, type Target, type TransferEvent } from "./api";
 import { Icon } from "./icons";
 import { showMenu } from "./ContextMenu";
+import { applyTransferEvent, setRunning, type Transfer } from "./transfers";
 import { toast, ui } from "./ui";
 
 type Side = "local" | "remote";
-
-interface Transfer {
-  id: string;
-  direction: "upload" | "download";
-  label: string;
-  items: { src: string; destDir: string }[];
-  overwrite: boolean;
-  bytes: number;
-  total: number;
-  speed: number;
-  file: string;
-  state: "running" | "done" | "failed" | "cancelled";
-  error?: string;
-  skipped: number;
-}
 
 const isWin = navigator.userAgent.includes("Windows");
 const lsep = isWin ? "\\" : "/";
@@ -58,7 +44,7 @@ interface PanelState {
 }
 const emptyPanel = (path = ""): PanelState => ({ path, entries: [], loading: false, error: "", sel: new Set(), anchor: null });
 
-export function SftpView(props: { target: Target; startPath: string | null; home: string; visible: boolean; onTitle: (t: string) => void }) {
+export function SftpView(props: { tabId: string; target: Target; startPath: string | null; home: string; visible: boolean; onConnected: (title: string, target: Target) => void }) {
   const sftpId = useMemo(() => uid("sftp"), []);
   const [status, setStatus] = useState<"connecting" | "ready" | "error">("connecting");
   const [statusMsg, setStatusMsg] = useState("");
@@ -67,7 +53,21 @@ export function SftpView(props: { target: Target; startPath: string | null; home
   const [showHidden, setShowHidden] = useState(false);
   const [transfers, setTransfers] = useState<Transfer[]>([]);
   const [focusSide, setFocusSide] = useState<Side>("remote");
+  const remoteRef = useRef(remote);
+  remoteRef.current = remote;
+  const localRef = useRef(local);
+  localRef.current = local;
   const connectSeq = useRef(0);
+  const targetRef = useRef(props.target); // with the user name typed at connect time, if the session has none
+
+  /** true if the server is gone: shows the bar with "reconnect", unless a newer connection (`conn`) is up already */
+  const lost = (e: unknown, conn = connectSeq.current) => {
+    if (errCode(e) !== "NOT_CONNECTED") return false;
+    if (conn !== connectSeq.current) return true;
+    setStatus("error");
+    setStatusMsg(errMsg(e));
+    return true;
+  };
 
   const loadLocal = useCallback(async (path: string) => {
     setLocal((s) => ({ ...s, loading: true, error: "" }));
@@ -84,21 +84,23 @@ export function SftpView(props: { target: Target; startPath: string | null; home
 
   const loadRemote = useCallback(
     async (path: string) => {
+      const conn = connectSeq.current;
       setRemote((s) => ({ ...s, loading: true, error: "" }));
       try {
         const entries = await api.sftpList(sftpId, path);
         setRemote({ ...emptyPanel(path), entries });
       } catch (e) {
-        if (errCode(e) === "NOT_CONNECTED") setStatus("error");
-        setRemote((s) => ({ ...s, loading: false, error: errMsg(e) }));
+        const gone = lost(e, conn);
+        setRemote((s) => ({ ...s, loading: false, error: gone ? "" : errMsg(e) }));
       }
     },
     [sftpId],
   );
 
   const connect = useCallback(
-    async (secrets?: { password?: string; passphrase?: string; savePassword?: boolean }) => {
+    async (secrets?: { username?: string; password?: string; passphrase?: string; savePassword?: boolean }) => {
       const seq = ++connectSeq.current;
+      const target = targetRef.current;
       setStatus("connecting");
       setStatusMsg("");
       const onEvent = new Channel<PaneEvent>();
@@ -106,31 +108,39 @@ export function SftpView(props: { target: Target; startPath: string | null; home
         if (ev.type === "hostKey") api.hostkeyAnswer(ev.requestId, await ui.askHostKey(ev));
       };
       try {
-        const r = await api.sftpOpen(sftpId, { ...toRequest(props.target), ...secrets }, props.startPath, onEvent);
+        const r = await api.sftpOpen(sftpId, { ...toRequest(target), ...secrets }, remoteRef.current.path || props.startPath, onEvent);
         if (seq !== connectSeq.current) return;
         setStatus("ready");
-        props.onTitle(`SFTP ${r.username}@${r.host}`);
+        targetRef.current = { ...target, username: r.username };
+        props.onConnected(`SFTP ${r.username}@${r.host}`, targetRef.current);
         loadRemote(r.start);
       } catch (e) {
+        if (seq !== connectSeq.current) return; // the tab was closed: ask nothing
         const code = errCode(e);
-        if (code === "NEED_PASSWORD" || (code === "AUTH_FAILED" && props.target.auth !== "key")) {
+        if (code === "NEED_USERNAME") {
+          const u = await ui.askText(`${target.host} 접속 (SFTP)`, "사용자 이름 (login as)");
+          if (seq !== connectSeq.current) return;
+          if (u) return connect({ ...secrets, username: u.trim() }); // kept only once it worked, so a typo can be corrected
+        } else if (code === "NEED_PASSWORD" || (code === "AUTH_FAILED" && target.auth !== "key")) {
           const r = await ui.askSecret({
             title: "비밀번호 입력",
-            detail: `${props.target.username}@${props.target.host}:${props.target.port} (SFTP)`,
+            detail: `${secrets?.username || target.username}@${target.host}:${target.port} (SFTP)`,
             label: "비밀번호",
             error: code === "AUTH_FAILED" ? errMsg(e) : undefined,
-            allowSave: !!props.target.sessionId,
+            allowSave: !!target.sessionId,
           });
+          if (seq !== connectSeq.current) return;
           if (r) return connect({ ...secrets, password: r.value, savePassword: r.save });
         } else if (code === "NEED_PASSPHRASE") {
           const r = await ui.askSecret({ title: "개인 키 암호", detail: errMsg(e), label: "키 암호", allowSave: false });
+          if (seq !== connectSeq.current) return;
           if (r) return connect({ ...secrets, passphrase: r.value });
         }
         setStatus("error");
         setStatusMsg(errMsg(e));
       }
     },
-    [sftpId, props.target, props.startPath, loadRemote],
+    [sftpId, props.startPath, loadRemote],
   );
 
   useEffect(() => {
@@ -138,6 +148,7 @@ export function SftpView(props: { target: Target; startPath: string | null; home
     connect();
     return () => {
       connectSeq.current++;
+      setRunning(props.tabId, 0);
       api.sftpClose(sftpId).catch(() => {});
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -146,44 +157,22 @@ export function SftpView(props: { target: Target; startPath: string | null; home
   // ---------------------------------------------------------------- transfers
 
   const runTransfer = async (t: Transfer) => {
+    const conn = connectSeq.current;
     setTransfers((ts) => [t, ...ts.filter((x) => x.id !== t.id)]);
     const ch = new Channel<TransferEvent>();
-    ch.onmessage = (ev) => {
-      setTransfers((ts) =>
-        ts.map((x) => {
-          if (x.id !== t.id) return x;
-          switch (ev.type) {
-            case "progress":
-              return { ...x, bytes: ev.bytes, total: ev.total, speed: ev.speed, file: ev.file };
-            case "skipped":
-              return { ...x, skipped: x.skipped + 1 };
-            case "finished":
-              return {
-                ...x,
-                state: ev.ok ? "done" : ev.cancelled ? "cancelled" : "failed",
-                error: ev.error ?? undefined,
-                bytes: ev.ok ? x.total : x.bytes,
-                speed: ev.ok && ev.seconds > 0 ? ev.bytes / ev.seconds : x.speed,
-              };
-            default:
-              return x;
-          }
-        }),
-      );
-    };
+    ch.onmessage = (ev) => setTransfers((ts) => ts.map((x) => (x.id === t.id ? applyTransferEvent(x, ev) : x)));
     try {
       await api.sftpTransfer(sftpId, t.id, t.direction, t.items, t.overwrite, ch);
     } catch (e) {
-      if (errCode(e) !== "CANCELLED") toast(errMsg(e), "error");
+      // no "finished" event comes when the transfer could not even start (connection lost)
+      setTransfers((ts) => ts.map((x) => (x.id === t.id && x.state === "running" ? { ...x, state: "failed", error: errMsg(e) } : x)));
+      const gone = lost(e, conn);
+      if (!gone && errCode(e) !== "CANCELLED") toast(errMsg(e), "error");
+      if (gone && t.direction === "upload") return;
     }
     if (t.direction === "upload") loadRemote(remoteRef.current.path);
     else loadLocal(localRef.current.path);
   };
-
-  const remoteRef = useRef(remote);
-  remoteRef.current = remote;
-  const localRef = useRef(local);
-  localRef.current = local;
 
   const startTransfer = async (from: Side, entries: Entry[]) => {
     if (status !== "ready" || entries.length === 0) return;
@@ -221,6 +210,7 @@ export function SftpView(props: { target: Target; startPath: string | null; home
       file: "",
       state: "running",
       skipped: 0,
+      notes: [],
     };
     runTransfer(t);
   };
@@ -241,7 +231,7 @@ export function SftpView(props: { target: Target; startPath: string | null; home
         loadRemote(p.path);
       }
     } catch (e) {
-      toast(errMsg(e), "error");
+      if (!lost(e)) toast(errMsg(e), "error");
     }
   };
 
@@ -258,7 +248,7 @@ export function SftpView(props: { target: Target; startPath: string | null; home
         loadRemote(remote.path);
       }
     } catch (err) {
-      toast(errMsg(err), "error");
+      if (!lost(err)) toast(errMsg(err), "error");
     }
   };
 
@@ -284,6 +274,7 @@ export function SftpView(props: { target: Target; startPath: string | null; home
         loadRemote(remote.path);
       }
     } catch (err) {
+      if (lost(err)) return;
       toast(errMsg(err), "error");
       side === "local" ? loadLocal(local.path) : loadRemote(remote.path);
     }
@@ -321,6 +312,7 @@ export function SftpView(props: { target: Target; startPath: string | null; home
   });
 
   const running = transfers.filter((t) => t.state === "running").length;
+  useEffect(() => setRunning(props.tabId, running), [props.tabId, running]);
 
   return (
     <div className="sftp" style={{ display: props.visible ? "flex" : "none" }}>
@@ -391,16 +383,16 @@ export function SftpView(props: { target: Target; startPath: string | null; home
                 <div className="bar">
                   <div style={{ width: `${t.total ? Math.min(100, (t.bytes / t.total) * 100) : t.state === "done" ? 100 : 0}%` }} />
                 </div>
-                <span className="xfer-info">
+                <span className="xfer-info" title={tildify(t.notes.join("\n"))}>
                   {t.state === "running" && `${fmtSize(t.bytes)} / ${fmtSize(t.total)} · ${fmtSize(t.speed)}/s`}
                   {t.state === "done" && `완료 · ${fmtSize(t.total)}${t.speed ? ` · ${fmtSize(t.speed)}/s` : ""}${t.skipped ? ` · ${t.skipped}개 건너뜀` : ""}`}
                   {t.state === "cancelled" && "취소됨"}
-                  {t.state === "failed" && <span className="err" title={t.error}>실패: {t.error}</span>}
+                  {t.state === "failed" && <span className="err" title={tildify([t.error, ...t.notes].join("\n"))}>실패: {t.error}</span>}
                 </span>
                 {t.state === "running" ? (
                   <button className="btn small ghost" onClick={() => api.sftpCancel(t.id)}>취소</button>
                 ) : t.state !== "done" ? (
-                  <button className="btn small ghost" onClick={() => runTransfer({ ...t, id: uid("xfer"), state: "running", bytes: 0, skipped: 0, error: undefined })}>
+                  <button className="btn small ghost" onClick={() => runTransfer({ ...t, id: uid("xfer"), state: "running", bytes: 0, skipped: 0, notes: [], error: undefined })}>
                     재시도
                   </button>
                 ) : (

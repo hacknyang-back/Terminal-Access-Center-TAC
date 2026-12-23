@@ -1,0 +1,222 @@
+import assert from "node:assert/strict";
+import { after, beforeEach, test } from "node:test";
+import { act, click, core, createElement as h, deferred, load, press, render, stop, tick, type } from "./harness.mjs";
+
+const { DialogHost } = await load("Dialogs.tsx");
+const { SftpView } = await load("SftpView.tsx");
+const { App } = await load("App.tsx");
+after(stop);
+beforeEach(() => {
+  core.calls.length = 0;
+  core.handlers = {};
+});
+
+const calls = (cmd) => core.calls.filter((c) => c[0] === cmd).map((c) => c[1]);
+const byText = (host, sel, text) => [...host.querySelectorAll(sel)].find((e) => e.textContent.includes(text));
+const settle = (ms = 5) => act(() => tick(ms));
+const file = (name) => ({ name, path: `/srv/${name}`, isDir: false, isLink: false, size: 3, hidden: false });
+const opened = { home: "/home/u", start: "/srv", host: "h", username: "u" };
+const gone = { code: "NOT_CONNECTED", message: "gone" };
+const needName = ({ req }) => {
+  if (!req.username) throw { code: "NEED_USERNAME", message: "" };
+};
+const answer = async (v, text) => {
+  await type(v.host.querySelector(".modal input"), text);
+  await act(async () => v.host.querySelector(".modal").requestSubmit());
+  await settle(20);
+};
+const refreshRemote = (v) => click(v.host.querySelectorAll('[title="새로 고침 (F5)"]')[1]);
+const reconnect = (v) => click(byText(v.host, ".sftp-status button", "다시 연결"));
+
+// ---------------------------------------------------------------- one SFTP tab
+
+const sftp = (target = {}) =>
+  h(
+    "div",
+    null,
+    h(DialogHost),
+    h(SftpView, {
+      tabId: "t1",
+      target: { host: "h", port: 22, username: "u", auth: "password", label: "web", ...target },
+      startPath: "/srv",
+      home: "/home/me",
+      visible: true,
+      onConnected() {},
+    }),
+  );
+
+test("a mistyped user name in an SFTP tab can be corrected", async () => {
+  core.handlers = {
+    local_list: () => [],
+    sftp_list: () => [],
+    sftp_open: (a) => {
+      needName(a);
+      throw { code: "AUTH_FAILED", message: "bad" };
+    },
+  };
+  const v = await render(sftp({ username: "", sessionId: "s1" }));
+  await settle();
+  await answer(v, "typo");
+  assert.match(v.host.querySelector(".modal").textContent, /typo@h:22/);
+  await press("Escape");
+  await settle();
+  await reconnect(v);
+  await settle();
+  assert.equal(calls("sftp_open").at(-1).req.username, "", "asks for the name again, like the terminal");
+  await press("Escape");
+  await settle();
+  await v.unmount();
+});
+
+test("files that arrived before the connection dropped show up in the local panel", async () => {
+  core.handlers = { local_list: () => [], sftp_open: () => opened, sftp_list: () => [file("a.txt")] };
+  const v = await render(sftp());
+  await settle();
+  const before = calls("local_list").length;
+  core.handlers.sftp_transfer = () => {
+    throw gone;
+  };
+  await click(byText(v.host, ".file-row", "a.txt"), "dblclick");
+  await settle();
+  assert.equal(calls("local_list").length, before + 1);
+  assert.ok(v.host.querySelector(".sftp-status"), "and reconnect is offered");
+  await v.unmount();
+});
+
+test("a late failure of the old connection does not break the new one", async () => {
+  const old = deferred();
+  core.handlers = { local_list: () => [], sftp_open: () => opened, sftp_list: () => [file("a.txt")], sftp_transfer: () => old.promise };
+  const v = await render(sftp());
+  await settle();
+  await click(byText(v.host, ".file-row", "a.txt"), "dblclick");
+  core.handlers.sftp_list = () => {
+    throw gone;
+  };
+  await refreshRemote(v);
+  await settle();
+  core.handlers.sftp_list = () => [];
+  await reconnect(v);
+  await settle();
+  assert.ok(!v.host.querySelector(".sftp-status"), "connected again");
+  old.reject(gone);
+  await settle();
+  assert.ok(!v.host.querySelector(".sftp-status"), "still connected");
+  await v.unmount();
+});
+
+// ---------------------------------------------------------------- the whole app
+
+const session = (id, username = "u") => ({
+  id,
+  name: id,
+  host: `10.0.0.${id.length}`,
+  port: 22,
+  username,
+  auth: "password",
+  group: "",
+  description: "",
+  hasPassword: false,
+  hasPassphrase: false,
+});
+const app = async (more = {}) => {
+  core.handlers = {
+    app_info: () => ({ version: "x", portable: false, secretsSupported: false, platform: "linux", home: "/home/me" }),
+    settings_get: () => null,
+    sessions_list: () => ({ sessions: ["a", "bb", "ccc"].map((n) => session(n)), groups: [] }),
+    ssh_open: ({ req }) => ({ host: req.host, port: 22, username: "u" }),
+    local_list: () => [],
+    sftp_open: () => opened,
+    sftp_list: () => [file("a.txt")],
+    ...more,
+  };
+  const v = await render(h(App));
+  await settle(40);
+  return v;
+};
+const row = (v, name) => [...v.host.querySelectorAll(".tree-row.session")].find((e) => e.querySelector(".tree-name").textContent === name);
+const tabs = (v) => [...v.host.querySelectorAll(".tab")];
+const titles = (v) => tabs(v).map((t) => t.querySelector(".tab-title").textContent);
+const menu = async (v, el, item) => {
+  await click(el, "contextmenu");
+  await click(byText(v.host, ".ctx-item", item));
+  await settle(40);
+};
+const openTerminal = async (v, name) => {
+  await click(row(v, name), "dblclick");
+  await settle(40);
+};
+
+test('"close other tabs" asks once before cancelling running transfers', async () => {
+  const v = await app({ sftp_transfer: () => new Promise(() => {}) });
+  await menu(v, row(v, "a"), "SFTP 열기");
+  await click(byText(v.host, ".file-row", "a.txt"), "dblclick");
+  await openTerminal(v, "bb");
+  await menu(v, tabs(v).at(-1), "다른 탭 모두 닫기");
+  assert.match(v.host.querySelector(".modal").textContent, /전송 1개/);
+  await press("Escape");
+  await settle();
+  assert.deepEqual([tabs(v).length, calls("sftp_close").length], [2, 0], "nothing closed");
+  await menu(v, tabs(v).at(-1), "다른 탭 모두 닫기");
+  await act(async () => v.host.querySelector(".modal").requestSubmit());
+  await settle();
+  assert.deepEqual([titles(v), calls("sftp_close").length], [["bb"], 1]);
+  await v.unmount();
+});
+
+test('"close other tabs" closes all of them', async () => {
+  const v = await app();
+  for (const n of ["a", "bb", "ccc"]) await openTerminal(v, n);
+  assert.deepEqual(titles(v), ["a", "bb", "ccc"]);
+  await menu(v, tabs(v)[0], "다른 탭 모두 닫기");
+  assert.deepEqual(titles(v), ["a"]);
+  await v.unmount();
+});
+
+test("a renamed SFTP tab keeps its name after a reconnect", async () => {
+  const v = await app();
+  await menu(v, row(v, "a"), "SFTP 열기");
+  await click(tabs(v)[0], "dblclick");
+  await answer(v, "backup");
+  assert.deepEqual(titles(v), ["backup"]);
+  core.handlers.sftp_list = () => {
+    throw gone;
+  };
+  await refreshRemote(v);
+  await settle();
+  core.handlers.sftp_list = () => [];
+  await reconnect(v);
+  await settle();
+  assert.ok(!v.host.querySelector(".sftp-status"));
+  assert.deepEqual(titles(v), ["backup"]);
+  await v.unmount();
+});
+
+test("the user name typed in an SFTP tab reaches a terminal opened from it", async () => {
+  const v = await app({
+    sessions_list: () => ({ sessions: [session("a", "")], groups: [] }),
+    sftp_open: (a) => (needName(a), { ...opened, username: a.req.username }),
+    ssh_open: (a) => (needName(a), { host: "h", port: 22, username: a.req.username }),
+  });
+  await menu(v, row(v, "a"), "SFTP 열기");
+  await answer(v, "student");
+  await menu(v, tabs(v)[0], "터미널 열기");
+  assert.deepEqual(calls("ssh_open").map((c) => c.req.username), ["student"]);
+  await v.unmount();
+});
+
+test("restored split panes of a session without a user name: one name wakes them all", async () => {
+  const target = { sessionId: "a", host: "10.0.0.1", port: 22, username: "", auth: "password", label: "a" };
+  const pane = { kind: "pane", target };
+  const workspace = { tabs: [{ root: { kind: "split", dir: "row", ratio: 0.5, a: pane, b: pane } }], active: 0 };
+  const v = await app({
+    sessions_list: () => ({ sessions: [session("a", "")], groups: [] }),
+    settings_get: ({ key }) => (key === "workspace" ? JSON.stringify(workspace) : null),
+    ssh_open: (a) => (needName(a), { host: "h", port: 22, username: a.req.username }),
+  });
+  await click(v.host.querySelector(".pane-btn"));
+  await settle(20);
+  await answer(v, "student");
+  assert.ok(!v.host.querySelector(".modal"), "asked once");
+  assert.deepEqual(calls("ssh_open").map((c) => c.req.username), ["", "student", "student"]);
+  await v.unmount();
+});

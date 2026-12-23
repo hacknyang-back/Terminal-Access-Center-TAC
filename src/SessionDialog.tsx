@@ -70,6 +70,7 @@ export function SessionDialog(props: {
     <Modal
       title={s ? "세션 편집" : "새 세션"}
       width={460}
+      keepOnOutsideClick
       onClose={props.onClose}
       onSubmit={() => save(!s)}
       footer={

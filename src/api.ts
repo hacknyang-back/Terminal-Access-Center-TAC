@@ -129,6 +129,7 @@ export type TransferEvent =
   | { type: "progress"; file: string; bytes: number; total: number; fileBytes: number; fileTotal: number; speed: number }
   | { type: "fileDone"; file: string }
   | { type: "skipped"; file: string; reason: string }
+  | { type: "failed"; file: string; error: string }
   | { type: "finished"; ok: boolean; cancelled: boolean; error?: string | null; bytes: number; seconds: number };
 
 export interface ImportItem {
@@ -218,7 +219,7 @@ export const api = {
   importScan: (kind: "xshell" | "openssh", path: string) =>
     invoke<{ items: ImportItem[]; warnings: string[]; source: string }>("import_scan", { kind, path }),
   importApply: (items: ImportItem[], skipDuplicates: boolean) =>
-    invoke<{ added: number; skipped: number }>("import_apply", { items, skipDuplicates }),
+    invoke<{ added: number; skipped: number; failed: string[] }>("import_apply", { items, skipDuplicates }),
 };
 
 export { Channel };

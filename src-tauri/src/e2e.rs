@@ -1129,3 +1129,30 @@ async fn e2e_21_unreadable_host_keys_block_the_connection() {
     assert!(sink.wait_event("hostKey", 1).await.is_none(), "asked as if the server were new");
     assert_eq!(r.err().unwrap().code, "HOSTKEY_REJECTED");
 }
+
+/// Some servers refuse every change of mode (`sftp-server -P setstat,fsetstat`). Overwriting must still work there, and
+/// if the group could not be kept, the new group must not get what the old one was allowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_22_server_without_setstat() {
+    let Ok(p) = std::env::var("TAC_E2E_NOSETSTAT_PORT") else {
+        println!("[skip] TAC_E2E_NOSETSTAT_PORT is not set");
+        return;
+    };
+    let p: u16 = p.parse().unwrap();
+    let st = state();
+    let (r, term) = open(&st, "t", on_port(req_pw(Some(&pass())), p), 200, 24).await;
+    r.unwrap();
+    let o = open_sftp(&st, "a", on_port(req_pw(None), p)).await.unwrap();
+    let dir = remote_dir(&st, "a", &o.home).await;
+    send(&st, "t", &format!("cd {dir}; for f in key page grp; do echo old > $f; done; chmod 600 key; chmod 644 page; chmod 640 grp; chgrp $(id -G | tr ' ' '\\n' | tail -1) grp; echo GROUPS_$(id -G | wc -w)_\r")).await;
+    assert!(term.wait_for("GROUPS_2", 5).await, "the test account needs a second group");
+    let l = local_dir();
+    for (f, mode) in [("key", "-rw-------"), ("page", "-rw-r--r--"), ("grp", "-rw-------")] {
+        std::fs::write(l.join(f), "newer").unwrap();
+        xfer(&st, "a", f, "upload", &l.join(f).to_string_lossy(), &dir, true).await.0.unwrap();
+        let e = sftp::list(&st, "a", &dir).await.unwrap().into_iter().find(|e| e.name == f).unwrap();
+        assert_eq!((e.size, e.perm.as_deref()), (5, Some(mode)), "{f}");
+    }
+    sftp::remove(&st, "a", vec![dir]).await.unwrap();
+    std::fs::remove_dir_all(&l).ok();
+}

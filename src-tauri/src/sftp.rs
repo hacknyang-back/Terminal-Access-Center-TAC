@@ -863,9 +863,11 @@ async fn create_replacement(sftp: &SftpSession, path: &str, old: &FileAttributes
     match sftp.set_metadata(path, only_mode(0o600)).await {
         Ok(()) => Ok((f, true)),
         Err(SftpError::Status(_)) => {
+            let now = sftp.metadata(path).await?;
+            let mode = old.permissions.map(|m| safe_mode(m, now.uid == old.uid, now.gid == old.gid) & 0o777);
             drop(f);
             sftp.remove_file(path).await?;
-            Ok((create_remote(sftp, path, old.permissions.map(|m| m & 0o777)).await?, false))
+            Ok((create_remote(sftp, path, mode).await?, false))
         }
         Err(e) => Err(e),
     }

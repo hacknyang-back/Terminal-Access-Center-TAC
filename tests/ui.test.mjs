@@ -192,3 +192,23 @@ test("the tab knows how many transfers run, and names the files that failed", as
   assert.match(v.host.querySelector(".xfer .err").title, /b\.txt: 권한이 없습니다/);
   await v.unmount();
 });
+
+test("a double click on one host-key question does not accept the next one", async () => {
+  const v = await render(h(DialogHost));
+  const ev = { type: "hostKey", host: "h", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:x" };
+  let first, second;
+  await act(async () => {
+    first = ui.askHostKey({ ...ev, requestId: "1", status: "new" });
+    second = ui.askHostKey({ ...ev, requestId: "2", status: "changed", oldFingerprint: "SHA256:y" });
+  });
+  const accept = () => [...v.host.querySelectorAll(".modal-foot button")].at(-1);
+  await settle(700);
+  await click(accept());
+  await click(accept());
+  assert.equal(await first, true);
+  assert.match(v.host.querySelector(".modal").textContent, /변경되었습니다/, "the warning is still on screen");
+  await settle(700);
+  await click(accept());
+  assert.equal(await second, true, "after a moment it can be answered");
+  await v.unmount();
+});

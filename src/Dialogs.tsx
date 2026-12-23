@@ -115,6 +115,12 @@ function TextDialog({ d }: { d: Extract<DialogReq, { kind: "text" }> }) {
 function HostKeyDialog({ d }: { d: Extract<DialogReq, { kind: "hostkey" }> }) {
   const ev = d.ev;
   const changed = ev.status === "changed";
+  // questions can wait in line: the second half of a double click must not accept the next one
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setReady(true), 600);
+    return () => clearTimeout(t);
+  }, []);
   const done = (ok: boolean) => {
     popDialog(d);
     d.resolve(ok);
@@ -129,7 +135,7 @@ function HostKeyDialog({ d }: { d: Extract<DialogReq, { kind: "hostkey" }> }) {
           <button type="button" className="btn" autoFocus onClick={() => done(false)}>
             {changed ? "연결 차단" : "취소"}
           </button>
-          <button type="button" className={"btn " + (changed ? "danger" : "primary")} onClick={() => done(true)}>
+          <button type="button" className={"btn " + (changed ? "danger" : "primary")} disabled={!ready} onClick={() => done(true)}>
             {changed ? "새 키로 교체하고 연결" : "신뢰하고 연결"}
           </button>
         </>

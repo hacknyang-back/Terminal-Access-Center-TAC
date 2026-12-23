@@ -216,7 +216,14 @@ impl client::Handler for Client {
         let pk = server_public_key.public_key();
         let fp = pk.fingerprint(HashAlg::Sha256).to_string();
         let alg = pk.algorithm().to_string();
-        let known = self.store.known_host(&self.host, self.port).ok().flatten();
+        let known = match self.store.known_host(&self.host, self.port) {
+            Ok(k) => k,
+            Err(e) => {
+                // never treat "cannot read" as "never seen": a changed key would look like a new server
+                *self.reject_reason.lock() = Some(format!("저장된 호스트 키를 읽을 수 없어 연결을 중단했습니다: {e}"));
+                return Ok(false);
+            }
+        };
         let (status, old) = match known {
             Some(k) if k.fingerprint == fp => return Ok(true),
             Some(k) => ("changed", Some(k.fingerprint)),

@@ -267,6 +267,12 @@ impl Store {
         Ok(())
     }
 
+    /// stands in for a damaged database file
+    #[cfg(test)]
+    pub fn break_known_hosts(&self) {
+        self.conn.lock().execute_batch("ALTER TABLE known_hosts RENAME TO gone").unwrap();
+    }
+
     pub fn known_host(&self, host: &str, port: u16) -> anyhow::Result<Option<KnownHost>> {
         let c = self.conn.lock();
         Ok(c.query_row(

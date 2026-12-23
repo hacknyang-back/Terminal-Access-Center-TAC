@@ -1115,3 +1115,17 @@ async fn e2e_20_overwrite_keeps_mode_and_link() {
     sftp::remove(&st, "a", vec![dir]).await.unwrap();
     std::fs::remove_dir_all(&l).ok();
 }
+
+/// If the saved host keys cannot be read, a known server must not be presented as a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_21_unreadable_host_keys_block_the_connection() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    open(&st, "p", req_pw(Some(&pass())), 80, 24).await.0.unwrap();
+    st.store.break_known_hosts();
+    let (r, sink) = open(&st, "q", req_pw(Some(&pass())), 80, 24).await;
+    assert!(sink.wait_event("hostKey", 1).await.is_none(), "asked as if the server were new");
+    assert_eq!(r.err().unwrap().code, "HOSTKEY_REJECTED");
+}

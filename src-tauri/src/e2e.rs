@@ -1095,6 +1095,14 @@ async fn e2e_20_overwrite_keeps_mode_and_link() {
     assert!(names(&st, "a", &format!("{dir}/real")).await.contains(&"later".to_string()));
     assert!(!top.iter().any(|e| e.name.ends_with(".tacpart")));
 
+    // a link by us to a file of somebody else is not followed: in a shared folder it could be a trap
+    send(&st, "t", "ln -s /etc/hostname trap2; ln -s /etc/tac-new trap3; echo OTHER_$((1+1))\r").await;
+    assert!(term.wait_for("OTHER_2", 5).await);
+    for f in ["trap2", "trap3"] {
+        std::fs::write(l.join(f), "x").unwrap();
+        assert_eq!(xfer(&st, "a", f, "upload", &l.join(f).to_string_lossy(), &dir, true).await.0.unwrap_err().code, "UNSAFE_LINK", "{f}");
+    }
+
     // a file or link that somebody put at the temporary name is refused, not written to
     send(&st, "t", "echo safe > victim; ln -s victim trap; echo TRAP_$((1+1))\r").await;
     assert!(term.wait_for("TRAP_2", 5).await);
@@ -1153,6 +1161,37 @@ async fn e2e_22_server_without_setstat() {
         let e = sftp::list(&st, "a", &dir).await.unwrap().into_iter().find(|e| e.name == f).unwrap();
         assert_eq!((e.size, e.perm.as_deref()), (5, Some(mode)), "{f}");
     }
+    sftp::remove(&st, "a", vec![dir]).await.unwrap();
+    std::fs::remove_dir_all(&l).ok();
+}
+
+/// Somebody who can write to the folder swaps the temporary file for a link while the upload runs: the file behind the
+/// link must stay as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_23_swapped_temporary_file() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let (r, term) = open(&st, "t", req_pw(Some(&pass())), 200, 24).await;
+    r.unwrap();
+    let o = open_sftp(&st, "a", req_pw(None)).await.unwrap();
+    let dir = remote_dir(&st, "a", &o.home).await;
+    send(&st, "t", &format!("cd {dir}; mkdir in; echo old > in/f; chmod 666 in/f; echo secret > secret; chmod 600 secret; echo MADE_$((1+1))\r")).await;
+    assert!(term.wait_for("MADE_2", 5).await);
+    let l = local_dir();
+    std::fs::write(l.join("f"), vec![1u8; 2_000_000]).unwrap();
+    let (p, _) = slow_link(Duration::ZERO, 1_000_000, 1_000_000).await;
+    open_sftp(&st, "s", on_port(req_pw(Some(&pass())), p)).await.unwrap();
+    let (st2, src, dest) = (st.clone(), l.join("f").to_string_lossy().to_string(), format!("{dir}/in"));
+    let up = tokio::spawn(async move { xfer(&st2, "s", "x", "upload", &src, &dest, true).await.0 });
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    send(&st, "t", "P=$(ls in/.*.tacpart) && mv $P in/gone && ln -s ../secret $P && echo SWAPPED_$((1+1))\r").await;
+    assert!(term.wait_for("SWAPPED_2", 5).await, "{}", term.text());
+    let r = up.await.unwrap();
+    let secret = sftp::list(&st, "a", &dir).await.unwrap().into_iter().find(|e| e.name == "secret").unwrap();
+    println!("[info] upload: {r:?}; secret: {:?} {} bytes", secret.perm, secret.size);
+    assert_eq!((secret.perm.as_deref(), secret.size), (Some("-rw-------"), 7));
     sftp::remove(&st, "a", vec![dir]).await.unwrap();
     std::fs::remove_dir_all(&l).ok();
 }

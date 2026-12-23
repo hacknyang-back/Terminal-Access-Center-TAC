@@ -4,6 +4,8 @@
 //! Env:  TAC_E2E_HOST (127.0.0.1) TAC_E2E_PORT (2222) TAC_E2E_USER (tacuser) TAC_E2E_PASS
 //!       TAC_E2E_KEYS  dir with id_plain / id_enc (passphrase "keypass123") / id_rsa, all authorised
 //!       TAC_E2E_BIG_MB  size of the big-file transfer (default 1024)
+//!       TAC_E2E_NOSETSTAT_PORT  sshd with "Subsystem sftp .../sftp-server -P setstat,fsetstat" (e2e_22; the test
+//!       account needs a second group)
 //! Tests that freeze/kill the server-side sshd process need to run on the same machine as sshd, as root.
 
 use crate::sftp::{self, TransferEvent, TransferItem};
@@ -1095,12 +1097,14 @@ async fn e2e_20_overwrite_keeps_mode_and_link() {
     assert!(names(&st, "a", &format!("{dir}/real")).await.contains(&"later".to_string()));
     assert!(!top.iter().any(|e| e.name.ends_with(".tacpart")));
 
-    // a link by us to a file of somebody else is not followed: in a shared folder it could be a trap
-    send(&st, "t", "ln -s /etc/hostname trap2; ln -s /etc/tac-new trap3; echo OTHER_$((1+1))\r").await;
+    // our own link to a file of somebody else is followed, and then the server decides
+    send(&st, "t", "ln -s /etc/hostname conf2; ln -s /etc/tac-new conf3; echo OTHER_$((1+1))\r").await;
     assert!(term.wait_for("OTHER_2", 5).await);
-    for f in ["trap2", "trap3"] {
+    for f in ["conf2", "conf3"] {
         std::fs::write(l.join(f), "x").unwrap();
-        assert_eq!(xfer(&st, "a", f, "upload", &l.join(f).to_string_lossy(), &dir, true).await.0.unwrap_err().code, "UNSAFE_LINK", "{f}");
+        let e = xfer(&st, "a", f, "upload", &l.join(f).to_string_lossy(), &dir, true).await.0.unwrap_err();
+        assert_eq!(e.code, "PERMISSION_DENIED", "{f}");
+        assert!(e.message.contains("/etc/"), "says where the link leads: {}", e.message);
     }
 
     // a file or link that somebody put at the temporary name is refused, not written to

@@ -24,6 +24,8 @@ use tokio::sync::RwLock;
 pub struct SftpConn {
     sftp: SftpSession,
     handle: ssh::SshHandle,
+    /// user id on the server (the owner of the home folder), if it tells
+    me: Option<u32>,
     /// held (shared) by every running transfer, so `close` can wait until they cleaned up
     busy: Arc<RwLock<()>>,
     /// set when the tab is closed: running transfers stop
@@ -217,7 +219,8 @@ async fn open_session(
             }
         }
     }
-    let conn = SftpConn { sftp, handle, busy: Default::default(), closing: AtomicBool::new(false) };
+    let me = sftp.metadata(home.clone()).await.ok().and_then(|m| m.uid);
+    let conn = SftpConn { sftp, handle, me, busy: Default::default(), closing: AtomicBool::new(false) };
     Ok((conn, SftpOpenResult { home, start, host: resolved.host, username: resolved.username }))
 }
 
@@ -563,7 +566,7 @@ pub async fn transfer(
             }
             let before = pr.done;
             let r = c.check(if upload {
-                upload_job(&c.sftp, j, overwrite, &stop, &mut pr).await
+                upload_job(&c.sftp, c.me, j, overwrite, &stop, &mut pr).await
             } else {
                 download_job(&c.sftp, j, overwrite, &stop, &mut pr).await
             });
@@ -776,12 +779,16 @@ fn skip_existing(j: &Job, pr: &mut Progress<'_>) {
     let _ = pr.ch.send(TransferEvent::Skipped { file: j.dest.clone(), reason: "이미 있음".into() });
 }
 
-async fn upload_job(sftp: &SftpSession, j: &Job, overwrite: bool, stop: &Stop<'_>, pr: &mut Progress<'_>) -> CmdResult<()> {
+async fn upload_job(
+    sftp: &SftpSession,
+    me: Option<u32>,
+    j: &Job,
+    overwrite: bool,
+    stop: &Stop<'_>,
+    pr: &mut Progress<'_>,
+) -> CmdResult<()> {
     // both at once: on a slow link every round trip counts when a folder has many small files
-    let look = async {
-        let link = async { if j.is_dir { None } else { Some(sftp.symlink_metadata(j.dest.clone()).await) } };
-        Ok(tokio::join!(sftp.metadata(j.dest.clone()), link))
-    };
+    let look = async { Ok(tokio::join!(sftp.metadata(j.dest.clone()), sftp.symlink_metadata(j.dest.clone()))) };
     let (stat, link) = stop.or(look).await?;
     let there = match &stat {
         Ok(m) if m.file_type().is_dir() => Existing::Dir,
@@ -791,18 +798,21 @@ async fn upload_job(sftp: &SftpSession, j: &Job, overwrite: bool, stop: &Stop<'_
     if let Some(e) = conflict(j, &there) {
         return Err(e);
     }
-    let Some(link) = link else {
+    if j.is_dir {
+        if let Some(l) = link.ok().filter(is_link) {
+            trust_link(&l, me, &j.dest)?;
+        }
         if matches!(there, Existing::None) {
             let op = format!("폴더 만들기 {}", j.dest);
             stop.or(async { sftp.create_dir(j.dest.clone()).await.map_err(|e| map_err(&op, e)) }).await?;
         }
         return Ok(());
-    };
+    }
     if matches!(there, Existing::File) && !overwrite {
         skip_existing(j, pr);
         return Ok(());
     }
-    let (dest, old) = stop.or(real_dest(sftp, &j.dest, stat.ok(), link)).await?;
+    let (dest, old) = stop.or(real_dest(sftp, me, &j.dest, stat.ok(), link)).await?;
     upload_file(sftp, j, &dest, old, stop, pr).await?;
     let _ = pr.ch.send(TransferEvent::FileDone { file: j.dest.clone() });
     Ok(())
@@ -831,23 +841,37 @@ async fn download_job(sftp: &SftpSession, j: &Job, overwrite: bool, stop: &Stop<
 
 const TYPE_BITS: u32 = 0o170000;
 
+fn is_link(md: &FileAttributes) -> bool {
+    md.permissions.is_some() && md.file_type().is_symlink()
+}
+
+/// Links are only followed if root or the user made them. Otherwise anybody who can write to a folder could choose
+/// where an upload by somebody else (perhaps root) ends up. The kernel has the same rule for shared folders.
+fn trust_link(link: &FileAttributes, me: Option<u32>, path: &str) -> CmdResult<()> {
+    if link.uid.is_some_and(|o| o == 0 || Some(o) == me) {
+        return Ok(());
+    }
+    Err(CmdError::new("UNSAFE_LINK", format!("{path}: 다른 사용자가 만든 링크라서 따라가지 않습니다")))
+}
+
 /// The file an upload to `path` really replaces, and what it is now. `stat` and `link` are the server's answers to STAT
 /// and LSTAT for `path`. Symlinks are followed here and not with REALPATH, which some servers answer without looking at
 /// the disk.
 async fn real_dest(
     sftp: &SftpSession,
+    me: Option<u32>,
     path: &str,
-    stat: Option<FileAttributes>,
+    mut stat: Option<FileAttributes>,
     mut link: Result<FileAttributes, SftpError>,
 ) -> CmdResult<(String, Option<FileAttributes>)> {
     let mut path = path.to_string();
-    let mut link_owners = Vec::new();
     for _ in 0..40 {
         let old = match link {
-            Ok(md) if md.permissions.is_some() && md.file_type().is_symlink() => {
+            Ok(md) if is_link(&md) => {
+                trust_link(&md, me, &path)?;
                 let to = sftp.read_link(path.clone()).await.map_err(|e| map_err(&format!("업로드 {path}"), e))?.to_string();
                 path = if to.starts_with('/') { to } else { rjoin(parent(&path), &to) };
-                link_owners.extend(md.uid);
+                stat = None; // was about the first path; the link may lead somewhere else by now
                 link = sftp.symlink_metadata(path.clone()).await;
                 continue;
             }
@@ -859,17 +883,6 @@ async fn real_dest(
         if let Some(kind) = old.as_ref().and_then(|o| o.permissions).map(|p| p & TYPE_BITS) {
             if kind != 0 && kind != 0o100000 {
                 return Err(CmdError::new("EXISTS", format!("{path}: 일반 파일이 아니라서 덮어쓰지 않습니다")));
-            }
-        }
-        if !link_owners.is_empty() {
-            // Like the kernel in shared folders: a link leads on only if root or the owner of what is behind it made it.
-            // Otherwise anybody who can write to a folder could choose which file an upload by root ends up in.
-            let owner = match &old {
-                Some(o) => o.uid,
-                None => sftp.metadata(parent(&path)).await.map_err(|e| map_err(&format!("업로드 {path}"), e))?.uid,
-            };
-            if owner.is_some_and(|o| link_owners.iter().any(|l| *l != 0 && *l != o)) {
-                return Err(CmdError::new("UNSAFE_LINK", format!("다른 사용자가 만든 링크라서 따라가지 않습니다 (링크 대상 {path})")));
             }
         }
         return Ok((path, old));
@@ -1013,6 +1026,8 @@ async fn upload_file(
     if !stop.or(step).await? {
         // server without posix-rename
         if old.is_some() {
+            let step = async { sftp.metadata(tmp.clone()).await.map_err(|e| map_err(&format!("임시 파일 {tmp}"), e)) };
+            stop.or(step).await?; // the new file must be there before the old one goes
             // the old file has to go first. Not cancellable: it would be lost.
             sftp.remove_file(dest).await.map_err(|e| map_err(&format!("덮어쓰기 {}", j.dest), e))?;
             // from here on the temporary file is the only copy: keep it if the rename fails
@@ -1107,11 +1122,12 @@ mod tests {
     }
 }
 
-/// Uploads against an in-memory SFTP server with the habits of servers other than OpenSSH.
+/// Uploads against an in-memory SFTP server with the habits of servers other than OpenSSH. It has no SETSTAT: changing
+/// mode or owner by name is a mistake (somebody could swap the file), and the tests notice.
 #[cfg(test)]
 mod other_servers {
     use super::*;
-    use russh_sftp::protocol::{Attrs, Data, Handle, SftpHandle, Status, StatusCode};
+    use russh_sftp::protocol::{Attrs, Data, File, Handle, Name, SftpHandle, Status, StatusCode};
 
     #[derive(Clone, Copy, Default)]
     struct Habits {
@@ -1120,14 +1136,38 @@ mod other_servers {
         no_lstat: bool,
         no_type_bits: bool,
         no_modes: bool,
+        no_uids: bool,
         no_fstat: bool,
         refuses_setstat: bool,
         refuses_remove: bool,
         /// new files always get this mode
         fixed_mode: Option<u32>,
+        /// somebody deletes the temporary file at the end
+        loses_part: bool,
+        /// the target of a link disappears as soon as the link was read
+        target_vanishes: bool,
     }
 
-    type Files = Arc<PMutex<HashMap<String, (Vec<u8>, u32)>>>;
+    const FILE: u32 = 0o100000;
+    const DIR: u32 = 0o040000;
+    const LINK: u32 = 0o120000;
+    /// who is logged in
+    const ME: u32 = 1000;
+    const OTHER: u32 = 2000;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Node {
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        /// content, or where a link leads
+        data: Vec<u8>,
+    }
+    fn node(mode: u32, uid: u32, data: &str) -> Node {
+        Node { mode, uid, gid: uid, data: data.into() }
+    }
+
+    type Files = Arc<PMutex<HashMap<String, Node>>>;
 
     struct Server {
         files: Files,
@@ -1135,13 +1175,22 @@ mod other_servers {
     }
 
     impl Server {
-        fn attrs(&self, id: u32, path: &str) -> Result<Attrs, StatusCode> {
+        fn missing(&self) -> StatusCode {
+            self.h.missing.unwrap_or(StatusCode::NoSuchFile)
+        }
+        fn attrs(&self, id: u32, path: &str, follow: bool) -> Result<Attrs, StatusCode> {
             let files = self.files.lock();
-            let (data, mode) = files.get(path).ok_or(self.h.missing.unwrap_or(StatusCode::NoSuchFile))?;
+            let mut n = files.get(path).ok_or(self.missing())?;
+            while follow && n.mode & TYPE_BITS == LINK {
+                n = files.get(std::str::from_utf8(&n.data).unwrap()).ok_or(self.missing())?;
+            }
             let mut attrs = FileAttributes::empty();
-            attrs.size = Some(data.len() as u64);
+            attrs.size = Some(n.data.len() as u64);
             if !self.h.no_modes {
-                attrs.permissions = Some(mode | if self.h.no_type_bits { 0 } else { 0o100000 });
+                attrs.permissions = Some(if self.h.no_type_bits { n.mode & 0o7777 } else { n.mode });
+            }
+            if !self.h.no_uids {
+                (attrs.uid, attrs.gid) = (Some(n.uid), Some(n.gid));
             }
             Ok(Attrs { id, attrs })
         }
@@ -1161,19 +1210,23 @@ mod other_servers {
         }
         async fn open(&mut self, id: u32, path: String, flags: OpenFlags, attrs: FileAttributes) -> Result<Handle, StatusCode> {
             let mut files = self.files.lock();
-            if flags.contains(OpenFlags::EXCLUDE) && files.contains_key(&path) {
+            assert!(flags.contains(OpenFlags::EXCLUDE), "uploads only write to files they made");
+            if files.contains_key(&path) {
                 return Err(StatusCode::Failure);
             }
             let mode = self.h.fixed_mode.or(attrs.permissions).unwrap_or(0o644);
-            files.insert(path.clone(), (vec![], mode));
+            files.insert(path.clone(), node(FILE | mode, ME, ""));
             Ok(Handle { id, handle: SftpHandle::from(&path) })
         }
-        async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, StatusCode> {
+        async fn close(&mut self, id: u32, h: SftpHandle) -> Result<Status, StatusCode> {
+            if self.h.loses_part {
+                self.files.lock().remove(&name(&h));
+            }
             ok(id)
         }
         async fn write(&mut self, id: u32, h: SftpHandle, offset: u64, data: Vec<u8>) -> Result<Status, StatusCode> {
             let mut files = self.files.lock();
-            let f = &mut files.get_mut(&name(&h)).ok_or(StatusCode::Failure)?.0;
+            let f = &mut files.get_mut(&name(&h)).ok_or(StatusCode::Failure)?.data;
             f.resize(f.len().max(offset as usize + data.len()), 0);
             f[offset as usize..offset as usize + data.len()].copy_from_slice(&data);
             ok(id)
@@ -1182,27 +1235,47 @@ mod other_servers {
             Err(StatusCode::Eof)
         }
         async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
-            self.attrs(id, &path)
+            self.attrs(id, &path, true)
         }
         async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
             if self.h.no_lstat {
                 return Err(StatusCode::OpUnsupported);
             }
-            self.attrs(id, &path)
+            self.attrs(id, &path, false)
+        }
+        async fn readlink(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
+            let mut files = self.files.lock();
+            let to = String::from_utf8(files.get(&path).ok_or(StatusCode::NoSuchFile)?.data.clone()).unwrap();
+            if self.h.target_vanishes {
+                files.remove(&to);
+            }
+            Ok(Name { id, files: vec![File::dummy(to)] })
         }
         async fn fstat(&mut self, id: u32, h: SftpHandle) -> Result<Attrs, StatusCode> {
             if self.h.no_fstat {
                 return Err(StatusCode::OpUnsupported);
             }
-            self.attrs(id, &name(&h))
+            self.attrs(id, &name(&h), false)
         }
         async fn fsetstat(&mut self, id: u32, h: SftpHandle, attrs: FileAttributes) -> Result<Status, StatusCode> {
-            if self.h.refuses_setstat {
+            if self.h.refuses_setstat || attrs.uid.is_some_and(|u| u != ME) {
                 return Err(StatusCode::PermissionDenied);
             }
+            let mut files = self.files.lock();
+            let n = files.get_mut(&name(&h)).ok_or(StatusCode::Failure)?;
             if let Some(m) = attrs.permissions {
-                self.files.lock().get_mut(&name(&h)).ok_or(StatusCode::Failure)?.1 = m;
+                n.mode = FILE | m;
             }
+            if let Some(g) = attrs.gid {
+                if g != ME && g != 50 {
+                    return Err(StatusCode::PermissionDenied); // not a member
+                }
+                n.gid = g;
+            }
+            ok(id)
+        }
+        async fn mkdir(&mut self, id: u32, path: String, _: FileAttributes) -> Result<Status, StatusCode> {
+            self.files.lock().insert(path, node(DIR | 0o755, ME, ""));
             ok(id)
         }
         async fn remove(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
@@ -1223,29 +1296,33 @@ mod other_servers {
         }
     }
 
-    /// Uploads "new" over /f, which has mode `old` (None: does not exist). Returns the result and the mode of /f after.
-    async fn upload(h: Habits, old: Option<u32>) -> (CmdResult<()>, Option<(String, u32)>) {
-        let files: Files = Default::default();
-        if let Some(mode) = old {
-            files.lock().insert("/f".into(), (b"old".to_vec(), mode));
-        }
+    /// Uploads "new" (or a folder) to `dest` on a server that holds `start`. Returns the result and what is there after.
+    async fn run(h: Habits, start: &[(&str, Node)], dest: &str, is_dir: bool) -> (CmdResult<()>, HashMap<String, Node>) {
+        let files: Files = Arc::new(PMutex::new(start.iter().map(|(p, n)| (p.to_string(), n.clone())).collect()));
         let (here, there) = tokio::io::duplex(1 << 20);
         russh_sftp::server::run(there, Server { files: files.clone(), h }).await;
         let sftp = SftpSession::new(here).await.unwrap();
         let src = std::env::temp_dir().join(format!("tac-up-{}", uuid::Uuid::new_v4()));
         std::fs::write(&src, "new").unwrap();
-        let j = Job { src: src.to_string_lossy().into(), dest: "/f".into(), size: 3, is_dir: false };
+        let j = Job { src: src.to_string_lossy().into(), dest: dest.into(), size: 3, is_dir };
         let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
         let ch = Channel::new(|_| Ok(()));
         let mut leftover = None;
         let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover };
-        let r = upload_job(&sftp, &j, true, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await;
+        let r = upload_job(&sftp, Some(ME), &j, true, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await;
         std::fs::remove_file(src).unwrap();
-        let files = files.lock();
+        let files = files.lock().clone();
         if r.is_ok() {
-            assert_eq!(files.len(), 1, "temporary file left: {:?}", files.keys());
+            assert!(!files.keys().any(|k| k.ends_with(".tacpart")), "temporary file left: {:?}", files.keys());
         }
-        (r, files.get("/f").map(|(d, m)| (String::from_utf8(d.clone()).unwrap(), *m)))
+        (r, files)
+    }
+
+    /// Uploads over /f, which has mode `old` (None: does not exist).
+    async fn upload(h: Habits, old: Option<u32>) -> (CmdResult<()>, Option<(String, u32)>) {
+        let start: Vec<_> = old.map(|m| ("/f", node(FILE | m, ME, "old"))).into_iter().collect();
+        let (r, files) = run(h, &start, "/f", false).await;
+        (r, files.get("/f").map(|n| (String::from_utf8(n.data.clone()).unwrap(), n.mode & 0o7777)))
     }
 
     #[tokio::test]
@@ -1256,7 +1333,8 @@ mod other_servers {
             ("missing file is a general failure", Habits { missing: Some(StatusCode::Failure), ..d() }),
             ("no lstat", Habits { no_lstat: true, ..d() }),
             ("modes without file type", Habits { no_type_bits: true, ..d() }),
-            ("no fstat", Habits { no_fstat: true, ..d() }),
+            ("no fstat", Habits { no_fstat: true, no_uids: true, ..d() }),
+            ("no uids", Habits { no_uids: true, ..d() }),
             ("refuses setstat", Habits { refuses_setstat: true, ..d() }),
         ] {
             let (r, f) = upload(h, None).await;
@@ -1282,5 +1360,55 @@ mod other_servers {
         assert_eq!(r.unwrap_err().code, "MODE_NOT_KEPT");
         assert_eq!(f, Some(("old".into(), 0o600)));
         assert!(upload(h, Some(0o644)).await.0.is_ok());
+    }
+
+    #[tokio::test]
+    async fn group_is_kept_or_loses_its_rights() {
+        let of_group = |gid| [("/f", Node { gid, ..node(FILE | 0o660, OTHER, "old") })];
+        let (r, files) = run(Habits::default(), &of_group(50), "/f", false).await;
+        r.unwrap();
+        assert_eq!((files["/f"].gid, files["/f"].mode & 0o777), (50, 0o660), "a member keeps the group");
+        let (r, files) = run(Habits::default(), &of_group(60), "/f", false).await;
+        r.unwrap();
+        assert_eq!((files["/f"].gid, files["/f"].mode & 0o777), (ME, 0o600), "another group gets nothing");
+    }
+
+    #[tokio::test]
+    async fn only_links_of_root_and_the_user_are_followed() {
+        let d = Habits::default;
+        let start = |owner| [("/f", node(LINK | 0o777, owner, "/real")), ("/real", node(FILE | 0o644, ME, "old"))];
+        for owner in [ME, 0] {
+            let (r, files) = run(d(), &start(owner), "/f", false).await;
+            r.unwrap();
+            assert_eq!((&files["/real"].data[..], files["/f"].mode), (&b"new"[..], LINK | 0o777));
+        }
+        // made by somebody else, or by an unknown user; to a file, to nothing, to a folder
+        for (h, s) in [(d(), start(OTHER)), (Habits { no_uids: true, ..d() }, start(ME))] {
+            for keep in [2, 1] {
+                let (r, files) = run(h, &s[..keep], "/f", false).await;
+                assert_eq!(r.unwrap_err().code, "UNSAFE_LINK");
+                assert_eq!(files.len(), keep, "nothing was written: {files:?}");
+            }
+        }
+        let folder = |owner| [("/f", node(LINK | 0o777, owner, "/real")), ("/real", node(DIR | 0o755, ME, ""))];
+        assert_eq!(run(d(), &folder(OTHER), "/f", true).await.0.unwrap_err().code, "UNSAFE_LINK");
+        run(d(), &folder(ME), "/f", true).await.0.unwrap();
+        run(d(), &[], "/f", true).await.0.unwrap();
+    }
+
+    /// What was behind a link a moment ago says nothing about what is there now.
+    #[tokio::test]
+    async fn a_vanished_link_target_is_a_new_file() {
+        let start = [("/f", node(LINK | 0o777, ME, "/real")), ("/real", Node { gid: 50, ..node(FILE | 0o666, ME, "old") })];
+        let (r, files) = run(Habits { target_vanishes: true, ..Default::default() }, &start, "/f", false).await;
+        r.unwrap();
+        assert_eq!(files["/real"], node(FILE | 0o644, ME, "new"), "mode and group of the old target were used");
+    }
+
+    #[tokio::test]
+    async fn the_old_file_stays_if_the_new_one_is_gone() {
+        let (r, f) = upload(Habits { loses_part: true, ..Default::default() }, Some(0o644)).await;
+        assert_eq!(r.unwrap_err().code, "NOT_FOUND");
+        assert_eq!(f, Some(("old".into(), 0o644)));
     }
 }

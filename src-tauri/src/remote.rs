@@ -532,9 +532,9 @@ pub fn others_can_swap(folder: &FileAttributes, entry: Option<&FileAttributes>, 
     !ours(folder.uid) || mode & 0o022 != 0 && !(mode & 0o1000 != 0 && entry.is_some_and(|e| ours(e.uid)))
 }
 
-/// Without the mode nobody can say who may write to a folder.
+/// Without the mode and the owner nobody can say who may write to a folder.
 fn tells_rights(folder: &FileAttributes) -> bool {
-    folder.permissions.is_some()
+    folder.permissions.is_some() && folder.uid.is_some()
 }
 
 /// A folder to work in.

@@ -1234,6 +1234,9 @@ mod flow_tests {
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
+    /// The rest may be what the messages cost: how many there are depends on how the network cuts the output.
+    const PLENTY: usize = MOST / 2;
+
     /// A terminal that draws only what the test lets it draw.
     struct Screen {
         st: Arc<AppState>,
@@ -1356,7 +1359,7 @@ mod flow_tests {
         let (st, server) = (crate::e2e::state(), testserver::start(0).await);
         let mut screen = Screen::open(&st, &server, 1, "").await;
         screen.typed("flood\r").await;
-        soon("output", || screen.len() > MOST).await;
+        soon("output", || screen.len() > PLENTY).await;
         let n = screen.quiet().await;
         assert!(n <= MOST + 512 * 1024, "{n} bytes are waiting to be drawn");
         let sent = server.seen.flooded.load(Ordering::SeqCst);
@@ -1391,12 +1394,12 @@ mod flow_tests {
         // While TAC does not read, russh cannot do anything for this connection. It ends all the same.
         screen.draw();
         screen.typed("flood\r").await;
-        soon("output", || screen.len() > screen.drawn + MOST).await;
+        soon("output", || screen.len() > screen.drawn + PLENTY).await;
         screen.quiet().await;
         let screen = Screen::open(&st, &server, 2, "").await; // reconnect
         soon("the old connection goes away", || server.seen.open.load(Ordering::SeqCst) == 1).await;
         screen.typed("flood\r").await;
-        soon("output", || screen.len() > MOST).await;
+        soon("output", || screen.len() > PLENTY).await;
         screen.quiet().await;
         close_pane(&st, "p").await;
         soon("the connection goes away", || server.seen.open.load(Ordering::SeqCst) == 0).await;

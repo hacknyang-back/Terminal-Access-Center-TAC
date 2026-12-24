@@ -217,3 +217,36 @@ test("a key file on another computer is asked about before it is opened", async 
   off();
   assert.equal(p.status, "connected");
 });
+
+test("the core hears how much output is on the screen, and only of this connection", async () => {
+  const { p } = pane();
+  let out;
+  core.handlers.ssh_open = (a) => ((out = a), { host: "h", port: 22, username: "u" });
+  await p.connect();
+  const part = new Uint8Array(100 * 1024).buffer;
+  const told = () => calls("ssh_drawn").reduce((sum, c) => sum + c.bytes, 0);
+  p.term.stuck = [];
+  for (let i = 0; i < 10; i++) out.onData.onmessage(part);
+  await tick(5);
+  assert.equal(told(), 0, "nothing is drawn yet");
+  p.term.stuck.splice(0).forEach((done) => done());
+  assert.ok(told() > (1000 - 128) * 1024 && told() <= 1000 * 1024, `${told()}`);
+  assert.ok(calls("ssh_drawn").every((c) => c.paneId === p.id && c.attempt === out.attempt));
+  assert.ok(calls("ssh_drawn").length <= 8, "not one call for every part");
+
+  // a hidden window takes it on arrival, but not without an end
+  core.calls.length = 0;
+  Object.defineProperty(document, "hidden", { value: true, configurable: true });
+  for (let i = 0; i < 400; i++) out.onData.onmessage(part);
+  delete document.hidden;
+  assert.ok(told() > 15 * 1024 * 1024 && told() < 17 * 1024 * 1024, `${told()}`);
+
+  // what the old connection still had on its way says nothing about the new one
+  const [old, done] = [out.attempt, p.term.stuck.splice(0)];
+  await p.connect(); // already connected: ends the old one
+  assert.notEqual(out.attempt, old);
+  core.calls.length = 0;
+  done.forEach((d) => d());
+  assert.equal(told(), 0);
+  p.dispose();
+});

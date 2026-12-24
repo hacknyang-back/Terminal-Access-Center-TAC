@@ -39,7 +39,11 @@ const stubs = {
       loadAddon() {} open() {} focus() {} dispose() {} attachCustomKeyEventHandler() {} hasSelection() { return false; }
       onTitleChange() {} onBinary() {} onSelectionChange() {}
       onData(f) { this.on.data = f; } onResize(f) { this.on.resize = f; }
-      write(d) { this.written += typeof d === "string" ? d : new TextDecoder().decode(d); }
+      // like the real one: later, and only then the callback. "stuck": a terminal that cannot keep up
+      write(d, done) {
+        this.written += typeof d === "string" ? d : new TextDecoder().decode(d);
+        if (done) (this.stuck ??= null) ? this.stuck.push(done) : setTimeout(done);
+      }
       paste(d) { this.pasted = d; }
       resizeTo(cols, rows) { this.cols = cols; this.rows = rows; this.on.resize({ cols, rows }); }
     }`,

@@ -534,6 +534,9 @@ pub enum TransferEvent {
     /// this file or folder could not be transferred; the rest goes on
     #[serde(rename_all = "camelCase")]
     Failed { file: String, error: String },
+    /// it was transferred, but the user has to know something about it
+    #[serde(rename_all = "camelCase")]
+    Note { file: String, text: String },
     #[serde(rename_all = "camelCase")]
     Finished { ok: bool, cancelled: bool, error: Option<String>, bytes: u64, seconds: f64 },
 }
@@ -565,6 +568,8 @@ struct Progress<'a> {
     last_emit: Instant,
     /// remote files of an upload that did not finish: the half-written one, a second name of the old one
     leftover: &'a mut Vec<Leftover>,
+    /// the user knows that this drive cannot mark downloads
+    unmarked: bool,
 }
 
 /// A name that a transfer made for itself. Nothing is lost when it is deleted: as soon as it is (or may be) the only
@@ -669,7 +674,7 @@ pub async fn transfer(
             let _ = on_event.send(TransferEvent::Failed { file: f.file.clone(), error: f.error.message.clone() });
         }
         let total = jobs.iter().map(|j| j.size).sum();
-        let mut pr = Progress { ch: &on_event, total, done: 0, start, last_emit: Instant::now(), leftover: &mut leftover };
+        let mut pr = Progress { ch: &on_event, total, done: 0, start, last_emit: Instant::now(), leftover: &mut leftover, unmarked: false };
 
         // 2) run
         let mut up = Uploads { r: &c.r, server: &c.server, conns: &state.sftp, stop: &stop, folders: HashMap::new(), start: Vec::new(), shell: Shell::Ssh(&c), consent: &c.consent };
@@ -1342,8 +1347,8 @@ impl Uploads<'_> {
     /// Deletes a file that is no longer needed. The upload is done: if this fails, the user has to know, but no more.
     async fn tidy(&self, file: Leftover, pr: &Progress<'_>) {
         if let Err(e) = file.remove(self.r).await {
-            let error = format!("임시 파일을 지우지 못했습니다. 직접 지우세요 ({e})");
-            let _ = pr.ch.send(TransferEvent::Failed { file: file.folder.show(&file.name), error });
+            let text = format!("임시 파일을 지우지 못했습니다. 직접 지우세요 ({e})");
+            let _ = pr.ch.send(TransferEvent::Note { file: file.folder.show(&file.name), text });
         }
     }
 
@@ -1677,6 +1682,18 @@ pub async fn create_through(state: &AppState, sftp_id: &str, path: &str) -> CmdR
     made.map(|_| ()).map_err(|e| map_err("만들기", e))
 }
 
+/// The mark that browsers leave on downloads ("Mark of the Web"): Windows warns before it runs such a file, and Office
+/// opens it protected. Where it came from is not written down: everybody who gets the file could read the address of
+/// the server.
+#[cfg(windows)]
+fn mark_as_foreign(path: &str) -> std::io::Result<()> {
+    std::fs::write(format!("{path}:Zone.Identifier"), "[ZoneTransfer]\r\nZoneId=3\r\n")
+}
+#[cfg(not(windows))]
+fn mark_as_foreign(_: &str) -> std::io::Result<()> {
+    Ok(())
+}
+
 async fn download_file(r: &Remote, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'_>) -> CmdResult<()> {
     let op = format!("다운로드 {}", j.src);
     let src = stop.or(async { r.open(&j.src, OpenFlags::READ, None).await.map_err(|e| map_err(&op, e)) }).await?;
@@ -1684,6 +1701,11 @@ async fn download_file(r: &Remote, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'
     let sep = std::path::MAIN_SEPARATOR;
     let tmp = new_part_name(&j.dest, sep);
     let mut dst = tokio::fs::File::create_new(&tmp).await.map_err(|e| map_err(&j.dest, e))?;
+    // before there is anything in it: no program finds the file without the mark
+    if mark_as_foreign(&tmp).is_err() && !std::mem::replace(&mut pr.unmarked, true) {
+        let text = "이 드라이브(FAT, exFAT 등)에는 인터넷에서 받은 파일이라는 표시를 남길 수 없습니다. Windows가 경고하지 않으니 실행 파일은 출처를 확인하고 여세요";
+        let _ = pr.ch.send(TransferEvent::Note { file: j.dest.clone(), text: text.into() });
+    }
     let mut fb = 0u64;
     let mut res: CmdResult<()> = stop
         .or(async {
@@ -2195,7 +2217,7 @@ mod other_servers {
         let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
         let ch = Channel::new(|_| Ok(()));
         let mut leftover = Vec::new();
-        let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover };
+        let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false };
         let (conns, stop) = (SftpConns::default(), Stop { cancel: &cancel, closing: &closing });
         let dir = parent(dest).to_string();
         let shell = Shell::Says(Box::new(|path| match (h.acl, files.lock().get(path)) {
@@ -2503,11 +2525,16 @@ mod other_servers {
             let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
             let ch = Channel::new(|_| Ok(()));
             let mut leftover = Vec::new();
-            let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover };
+            let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false };
             let got = download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await;
             assert_eq!(got.map_err(|e| e.code), code);
             assert_eq!(std::fs::read_to_string(&dest).unwrap(), content);
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "temporary file left");
+            if cfg!(windows) {
+                // the file that TAC downloaded is marked, the one of the other program is left as it is
+                let mark = std::fs::read_to_string(format!("{dest}:Zone.Identifier")).ok();
+                assert_eq!(mark.as_deref(), overwrite.then_some("[ZoneTransfer]\r\nZoneId=3\r\n"));
+            }
             std::fs::remove_dir_all(dir).unwrap();
         }
     }

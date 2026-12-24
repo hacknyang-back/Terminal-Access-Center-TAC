@@ -151,6 +151,7 @@ export type TransferEvent =
   | { type: "fileDone"; file: string }
   | { type: "skipped"; file: string; reason: string }
   | { type: "failed"; file: string; error: string }
+  | { type: "note"; file: string; text: string }
   | { type: "finished"; ok: boolean; cancelled: boolean; error?: string | null; bytes: number; seconds: number };
 
 export interface ImportItem {
@@ -191,6 +192,7 @@ export const api = {
 
   sshOpen: (
     paneId: string,
+    attempt: number,
     req: ConnectRequest,
     cols: number,
     rows: number,
@@ -199,6 +201,7 @@ export const api = {
   ) =>
     invoke<{ host: string; port: number; username: string; warning?: string | null }>("ssh_open", {
       paneId,
+      attempt,
       req,
       cols,
       rows,
@@ -206,6 +209,8 @@ export const api = {
       onEvent,
     }),
   sshWrite: (paneId: string, data: string) => invoke<void>("ssh_write", { paneId, data }),
+  /** `bytes` of the output of connection `attempt` are on the screen: the core only sends on if there is room */
+  sshDrawn: (paneId: string, attempt: number, bytes: number) => invoke<void>("ssh_drawn", { paneId, attempt, bytes }),
   sshResize: (paneId: string, cols: number, rows: number) => invoke<void>("ssh_resize", { paneId, cols, rows }),
   sshClose: (paneId: string) => invoke<void>("ssh_close", { paneId }),
   /** "" for "none of it" */

@@ -400,14 +400,14 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
                 </div>
                 <span className="xfer-info" title={plain(tildify(t.notes.join("\n")), true)}>
                   {t.state === "running" && `${fmtSize(t.bytes)} / ${fmtSize(t.total)} · ${fmtSize(t.speed)}/s`}
-                  {t.state === "done" && `완료 · ${fmtSize(t.total)}${t.speed ? ` · ${fmtSize(t.speed)}/s` : ""}${t.skipped ? ` · ${t.skipped}개 건너뜀` : ""}`}
+                  {t.state === "done" && `완료 · ${fmtSize(t.total)}${t.speed ? ` · ${fmtSize(t.speed)}/s` : ""}${t.skipped ? ` · ${t.skipped}개 건너뜀` : ""}${t.toKnow ? " · 확인할 내용 있음" : ""}`}
                   {t.state === "cancelled" && "취소됨"}
                   {t.state === "failed" && <span className="err" title={plain(tildify([t.error, ...t.notes].join("\n")), true)}>실패: {plain(t.error ?? "", true)}</span>}
                 </span>
                 {t.state === "running" ? (
                   <button className="btn small ghost" onClick={() => api.sftpCancel(t.id)}>취소</button>
                 ) : t.state !== "done" ? (
-                  <button className="btn small ghost" onClick={() => runTransfer({ ...t, id: uid("xfer"), state: "running", bytes: 0, skipped: 0, notes: [], error: undefined })}>
+                  <button className="btn small ghost" onClick={() => runTransfer({ ...t, id: uid("xfer"), state: "running", bytes: 0, skipped: 0, notes: [], toKnow: false, error: undefined })}>
                     재시도
                   </button>
                 ) : (

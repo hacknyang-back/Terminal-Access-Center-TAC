@@ -24,6 +24,14 @@ export interface PaneHooks {
   onRename: (pane: PaneController) => void;
 }
 
+/** The core hears what was drawn in steps of this size (it goes on below 512 KB, `GO_ON` in ssh.rs). */
+const ACK_STEP = 128 * 1024;
+/**
+ * A window that is not visible may draw very little: browsers slow its timers down. A long build in a minimized window
+ * must not wait for that, so output is taken on arrival there, up to this much (xterm.js throws data away at 50 MB).
+ */
+const HIDDEN_BACKLOG = 16 * 1024 * 1024;
+
 const DIM = "\x1b[90m";
 const RED = "\x1b[31m";
 const RST = "\x1b[0m";
@@ -339,10 +347,25 @@ export class PaneController {
       this.term.write(`${DIM}${t.username ? t.username + "@" : ""}${t.host}:${t.port} 에 연결하는 중...${RST}\r\n`);
     }
 
+    let undrawn = 0; // here, not in the core
+    let untold = 0;
+    const drawn = (bytes: number) => {
+      untold += bytes;
+      if (untold < ACK_STEP || seq !== this.connectSeq) return;
+      api.sshDrawn(this.id, seq, untold).catch(() => {});
+      untold = 0;
+    };
     const onData = new Channel<ArrayBuffer>();
     onData.onmessage = (buf) => {
       if (seq !== this.connectSeq) return;
-      this.term.write(new Uint8Array(buf));
+      const size = buf.byteLength;
+      const early = document.hidden && undrawn < HIDDEN_BACKLOG;
+      undrawn += size;
+      this.term.write(new Uint8Array(buf), () => {
+        undrawn -= size;
+        if (!early) drawn(size);
+      });
+      if (early) drawn(size);
     };
     let closed = false; // the shell can end before the "opened" answer arrives (nologin, forced command)
     const onEvent = new Channel<PaneEvent>();
@@ -365,7 +388,7 @@ export class PaneController {
     try {
       this.refit();
       const { cols, rows } = this.term;
-      const r = await api.sshOpen(this.id, req, cols, rows, onData, onEvent);
+      const r = await api.sshOpen(this.id, seq, req, cols, rows, onData, onEvent);
       if (seq !== this.connectSeq) return;
       if (secrets?.username) {
         // duplicate, split, reconnect and SFTP use the typed name too

@@ -94,11 +94,12 @@ impl Sink {
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.out.lock()).to_string()
     }
-    fn data_channel(&self) -> Channel<InvokeResponseBody> {
-        let out = self.out.clone();
+    fn data_channel(&self, st: &Arc<AppState>, id: &str) -> Channel<InvokeResponseBody> {
+        let (out, st, id) = (self.out.clone(), st.clone(), id.to_string());
         Channel::new(move |b| {
             if let InvokeResponseBody::Raw(v) = b {
                 out.lock().extend_from_slice(&v);
+                ssh::drawn(&st, &id, 0, v.len());
             }
             Ok(())
         })
@@ -151,7 +152,7 @@ impl Sink {
 
 async fn open(st: &Arc<AppState>, id: &str, req: ConnectRequest, cols: u32, rows: u32) -> (Result<ssh::OpenResult, ssh::CmdError>, Sink) {
     let sink = Sink::default();
-    let r = ssh::open_pane(st, id.into(), req, cols, rows, sink.data_channel(), sink.event_channel::<PaneEvent>(st, true)).await;
+    let r = ssh::open_pane(st, id.into(), 0, req, cols, rows, sink.data_channel(st, id), sink.event_channel::<PaneEvent>(st, true)).await;
     (r, sink)
 }
 
@@ -276,7 +277,7 @@ async fn e2e_04_host_key_new_reject_and_changed_blocked() {
     let st = state();
     // user says "no" on first contact
     let sink = Sink::default();
-    let r = ssh::open_pane(&st, "h1".into(), req_pw(Some(&pass())), 80, 24, sink.data_channel(), sink.event_channel::<PaneEvent>(&st, false)).await;
+    let r = ssh::open_pane(&st, "h1".into(), 0, req_pw(Some(&pass())), 80, 24, sink.data_channel(&st, "h1"), sink.event_channel::<PaneEvent>(&st, false)).await;
     assert_eq!(r.err().unwrap().code, "HOSTKEY_REJECTED");
     assert!(st.store.known_host(&host(), port()).unwrap().is_none(), "rejected key must not be stored");
 
@@ -288,7 +289,7 @@ async fn e2e_04_host_key_new_reject_and_changed_blocked() {
     st.store.trust_host(&host(), port(), &real.algorithm, "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap();
 
     let sink = Sink::default();
-    let r = ssh::open_pane(&st, "h3".into(), req_pw(Some(&pass())), 80, 24, sink.data_channel(), sink.event_channel::<PaneEvent>(&st, false)).await;
+    let r = ssh::open_pane(&st, "h3".into(), 0, req_pw(Some(&pass())), 80, 24, sink.data_channel(&st, "h3"), sink.event_channel::<PaneEvent>(&st, false)).await;
     assert_eq!(r.err().unwrap().code, "HOSTKEY_REJECTED");
     let ev = sink.events.lock()[0].clone();
     assert_eq!(ev["status"], "changed");
@@ -299,7 +300,7 @@ async fn e2e_04_host_key_new_reject_and_changed_blocked() {
     // known + matching key: no prompt at all
     st.store.trust_host(&host(), port(), &real.algorithm, &real.fingerprint).unwrap();
     let sink = Sink::default();
-    let r = ssh::open_pane(&st, "h4".into(), req_pw(Some(&pass())), 80, 24, sink.data_channel(), sink.event_channel::<PaneEvent>(&st, false)).await;
+    let r = ssh::open_pane(&st, "h4".into(), 0, req_pw(Some(&pass())), 80, 24, sink.data_channel(&st, "h4"), sink.event_channel::<PaneEvent>(&st, false)).await;
     r.unwrap();
     assert!(sink.events.lock().iter().all(|e| e["type"] != "hostKey"));
 }

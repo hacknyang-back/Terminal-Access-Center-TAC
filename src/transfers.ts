@@ -14,6 +14,8 @@ export interface Transfer {
   skipped: number;
   /** which files were skipped or failed, and why (shown as a tooltip) */
   notes: string[];
+  /** there is something in the notes about files that were transferred */
+  toKnow?: boolean;
 }
 
 const MAX_NOTES = 20;
@@ -28,6 +30,8 @@ export function applyTransferEvent(t: Transfer, ev: TransferEvent): Transfer {
       return { ...t, skipped: t.skipped + 1, notes: note(t, ev.file, ev.reason) };
     case "failed":
       return { ...t, notes: note(t, ev.file, ev.error) };
+    case "note":
+      return { ...t, toKnow: true, notes: note(t, ev.file, ev.text) };
     case "finished":
       return {
         ...t,

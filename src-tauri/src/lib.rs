@@ -6,6 +6,8 @@ mod secret;
 mod sftp;
 mod ssh;
 mod store;
+#[cfg(test)]
+mod testserver;
 
 use serde::{Deserialize, Serialize};
 use ssh::{CmdError, CmdResult, ConnectRequest, PaneEvent};
@@ -243,21 +245,28 @@ fn known_host_forget(state: State<'_, AppState>, host: String, port: u16) -> Cmd
 // ---------------------------------------------------------------- terminal
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn ssh_open(
     state: State<'_, AppState>,
     pane_id: String,
+    attempt: u32,
     req: ConnectRequest,
     cols: u32,
     rows: u32,
     on_data: Channel<InvokeResponseBody>,
     on_event: Channel<PaneEvent>,
 ) -> CmdResult<ssh::OpenResult> {
-    ssh::open_pane(&state, pane_id, req, cols, rows, on_data, on_event).await
+    ssh::open_pane(&state, pane_id, attempt, req, cols, rows, on_data, on_event).await
 }
 
 #[tauri::command]
 async fn ssh_write(state: State<'_, AppState>, pane_id: String, data: String) -> CmdResult<()> {
     ssh::write_pane(&state, &pane_id, data.as_bytes()).await
+}
+
+#[tauri::command]
+fn ssh_drawn(state: State<'_, AppState>, pane_id: String, attempt: u32, bytes: usize) {
+    ssh::drawn(&state, &pane_id, attempt, bytes);
 }
 
 #[tauri::command]
@@ -580,6 +589,7 @@ pub fn run() {
             known_host_forget,
             ssh_open,
             ssh_write,
+            ssh_drawn,
             ssh_resize,
             ssh_close,
             hostkey_answer,

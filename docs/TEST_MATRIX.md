@@ -66,10 +66,10 @@
 
 Windows에서 직접 확인할 것은 [`TO_VERIFY.md`](TO_VERIFY.md)에 있다. 전부 NOT RUN이다.
 
-## 다음 버전 변경 확인: 2차 보안 점검 (2026-12-24)
+## v1.3.0 변경 확인: 2차 보안 점검 (2026-12-24)
 환경은 위와 같다(Ubuntu 24.04, OpenSSH 9.6 loopback, rustc 1.97.0, Node.js 22.24.0). "1.2.1" 열은 같은 시험을 v1.2.1에 했을 때의 결과다. 약점의 설명은 [`SECURITY_LESSONS.md`](SECURITY_LESSONS.md)에 있다.
 
-| 항목 | 1.2.1 | 다음 버전 (Linux) | Windows | 근거 |
+| 항목 | 1.2.1 | 1.3.0 (Linux) | Windows | 근거 |
 |---|---|---|---|---|
 | ACL이 있는 파일을 덮어써도 ACL·권한·소유자·하드 링크 유지 (`copy-data`가 있는 서버와 없는 서버) | FAIL | PASS | NOT TESTED | e2e_24 |
 | 읽기 전용 파일의 ACL, 폴더의 기본 ACL, 셸이 실행할 만한 파일 이름 | FAIL | PASS | NOT TESTED | e2e_29, `ssh::lister_tests` |

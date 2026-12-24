@@ -1,4 +1,4 @@
-# 직접 확인할 항목 (다음 버전)
+# 직접 확인할 항목 (v1.3.0)
 
 자동 시험은 Linux(Ubuntu 24.04, OpenSSH 9.6)에서 했다. 아래는 Windows에서 직접 해 봐야 아는 것이고 **전부 NOT RUN**이다.
 확인한 뒤에는 결과를 [`TEST_MATRIX.md`](TEST_MATRIX.md)의 Windows 열에 PASS 또는 FAIL로 옮긴다.

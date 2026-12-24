@@ -14,7 +14,7 @@
 | 05 보안 점검, 회귀 시험 | 1차(12-23), 2차(12-24) 점검 끝 | 8시간 사용, 메모리, Windows 확인 |
 | 06 설치 파일, Portable | 설치 파일 배포 중 | 깨끗한 PC에서 설치·제거, 다른 PC에서 Portable |
 
-## 다음 버전에 들어갈 것 (코드 끝, 아직 내지 않음)
+## v1.3.0에 들어간 것
 - 2차 보안 점검에서 찾은 약점 수정: [SECURITY_LESSONS](SECURITY_LESSONS.md), [CHANGELOG](../CHANGELOG.md)
 
 ## 내기 전에 할 것

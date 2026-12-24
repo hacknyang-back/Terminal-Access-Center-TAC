@@ -30,7 +30,7 @@ const ACK_STEP = 128 * 1024;
  * A window that is not visible may draw very little: browsers slow its timers down. A long build in a minimized window
  * must not wait for that, so output is taken on arrival there, up to this much (xterm.js throws data away at 50 MB).
  */
-const HIDDEN_BACKLOG = 16 * 1024 * 1024;
+const HIDDEN_BACKLOG = 32 * 1024 * 1024;
 
 const DIM = "\x1b[90m";
 const RED = "\x1b[31m";

@@ -1,0 +1,71 @@
+name: Tests on Linux
+
+# The core against real OpenSSH servers, on a machine that GitHub throws away afterwards. Nothing is published here.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -vV
+
+      - name: Libraries for the window, and the servers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev librsvg2-dev openssh-server acl putty-tools
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+
+      - run: npm ci
+
+      - name: User interface
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Unit tests
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: Real SSH servers
+        shell: bash # with pipefail: `tee` must not hide a failure
+        working-directory: src-tauri
+        run: |
+          sudo TAC_THROWAWAY=1 ../tests/sshd.sh /tmp/tackeys
+          exe=$(cargo test --locked --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -n 1)
+          sudo env TAC_E2E=1 TAC_E2E_ADMIN=root TAC_E2E_NOSETSTAT_PORT=2223 TAC_E2E_NOCOPY_PORT=2224 LANG=C.UTF-8 \
+            "$exe" e2e --nocapture --test-threads=1 2>&1 | tee /tmp/e2e.log
+          # a test that skips itself is not a test that passed
+          ! grep -F '[skip]' /tmp/e2e.log

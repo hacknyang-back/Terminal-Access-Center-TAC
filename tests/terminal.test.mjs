@@ -239,7 +239,7 @@ test("the core hears how much output is on the screen, and only of this connecti
   Object.defineProperty(document, "hidden", { value: true, configurable: true });
   for (let i = 0; i < 400; i++) out.onData.onmessage(part);
   delete document.hidden;
-  assert.ok(told() > 15 * 1024 * 1024 && told() < 17 * 1024 * 1024, `${told()}`);
+  assert.ok(told() > 31 * 1024 * 1024 && told() < 33 * 1024 * 1024, `${told()}`);
 
   // what the old connection still had on its way says nothing about the new one
   const [old, done] = [out.attempt, p.term.stuck.splice(0)];

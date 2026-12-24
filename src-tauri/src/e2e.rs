@@ -2,7 +2,8 @@
 //!
 //! Run:  TAC_E2E=1 cargo test e2e -- --nocapture --test-threads=1
 //! Env:  TAC_E2E_HOST (127.0.0.1) TAC_E2E_PORT (2222) TAC_E2E_USER (tacuser) TAC_E2E_PASS
-//!       TAC_E2E_KEYS  dir with id_plain / id_enc (passphrase "keypass123") / id_rsa, all authorised
+//!       TAC_E2E_KEYS  dir with id_plain / id_enc (passphrase "keypass123") / id_rsa, all authorised; for e2e_33 also
+//!       id_putty.ppk and id_putty_enc.ppk (the same passphrase)
 //!       TAC_E2E_BIG_MB  size of the big-file transfer (default 1024)
 //!       TAC_E2E_NOSETSTAT_PORT  sshd with "Subsystem sftp .../sftp-server -P setstat,fsetstat" (e2e_22; the test
 //!       account needs a second group)
@@ -11,7 +12,8 @@
 //!       TAC_E2E_ADMIN  "root", if id_plain may log in as root and this is the same machine; TAC_E2E_OTHER (nobody) is
 //!       the other user of e2e_25, e2e_26 and e2e_30. These tests swap and delete files as root: only on a machine that
 //!       may be thrown away.
-//! e2e_24, e2e_28 and e2e_29 need `setfacl` on the server.
+//! e2e_24, e2e_28, e2e_29 and e2e_31 need `setfacl` on the server.
+//! `tests/sshd.sh` sets all of this up on a Linux machine that is thrown away afterwards.
 //! Tests that freeze/kill the server-side sshd process need to run on the same machine as sshd, as root.
 
 use crate::sftp::{self, TransferEvent, TransferItem};
@@ -1615,4 +1617,142 @@ async fn e2e_30_folders_of_others() {
     assert_eq!(sh(&format!("cat {theirs}/drop/f; ls -A {theirs}/drop | wc -l")), "from admin1");
     sh(&format!("rm -rf {base}"));
     std::fs::remove_dir_all(&l).ok();
+}
+
+/// A server whose text is EUC-KR: on its disk the names are EUC-KR, and with them everything that TAC does by name,
+/// also the question about access control lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_31_a_server_with_euc_kr() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let korean = |r| ConnectRequest { encoding: Some("euc-kr".into()), ..r };
+    let (r, term) = open(&st, "t", korean(req_pw(Some(&pass()))), 200, 24).await;
+    assert_eq!(r.unwrap().encoding, "euc-kr");
+    let o = open_sftp(&st, "a", korean(req_pw(None))).await.unwrap();
+    let dir = remote_dir(&st, "a", &o.home).await;
+    let l = local_dir();
+    std::fs::create_dir(l.join("보고서")).unwrap();
+    std::fs::write(l.join("보고서/한글.txt"), "one").unwrap();
+    let src = l.join("보고서").to_string_lossy().to_string();
+    xfer(&st, "a", "1", "upload", &src, &dir, true).await.0.unwrap();
+    assert_eq!(names(&st, "a", &dir).await, ["보고서"]);
+    // what is really on the disk; the shell itself may use another character set
+    send(&st, "t", &format!("cd {dir}; echo HEX_$(printf %s */* | od -An -v -tx1 | tr -d ' \\n')_\r")).await;
+    assert!(term.wait_for("HEX_bab8b0edbcad2fc7d1b1db2e747874_", 5).await, "{}", term.text());
+
+    // overwritten, with a list that only `ls` can see
+    send(&st, "t", "setfacl -m u:mail:rw */* && echo ACL_$((1+1))\r").await;
+    assert!(term.wait_for("ACL_2", 5).await, "{}", term.text());
+    std::fs::write(l.join("보고서/한글.txt"), "two").unwrap();
+    xfer(&st, "a", "2", "upload", &src, &dir, true).await.0.unwrap();
+    send(&st, "t", "echo NOW_$(cat */*)_$(getfacl -c */* 2>/dev/null | grep -c mail)_\r").await;
+    assert!(term.wait_for("NOW_two_1_", 5).await, "{}", term.text());
+
+    // through the terminal, both ways; without echo, only `cat` can show it
+    send(&st, "t", "stty -echo; echo READY_$((1+1)); cat > typed\r").await;
+    assert!(term.wait_for("READY_2", 5).await);
+    send(&st, "t", "가나다 한글🐱\r\x04").await;
+    send(&st, "t", "stty echo; cat typed; echo HEX_$(od -An -v -tx1 typed | tr -d ' \\n')_\r").await;
+    assert!(term.wait_for("HEX_b0a1b3aab4d920c7d1b1db3f0a_", 5).await, "{}", term.text());
+    assert!(term.text().contains("가나다 한글?"), "{}", term.text());
+
+    // back again, renamed, refused, deleted
+    let back = l.join("back");
+    std::fs::create_dir(&back).unwrap();
+    xfer(&st, "a", "3", "download", &format!("{dir}/보고서"), &back.to_string_lossy(), true).await.0.unwrap();
+    assert_eq!(std::fs::read_to_string(back.join("보고서/한글.txt")).unwrap(), "two");
+    sftp::rename(&st, "a", &format!("{dir}/보고서/한글.txt"), &format!("{dir}/보고서/똠방각하.txt")).await.unwrap();
+    assert_eq!(sftp::mkdir(&st, "a", &format!("{dir}/🐱")).await.unwrap_err().code, "BAD_NAME");
+    assert_eq!(names(&st, "a", &format!("{dir}/보고서")).await, ["똠방각하.txt"]);
+    sftp::remove(&st, "a", vec![dir.clone()]).await.unwrap();
+    assert!(sftp::list(&st, "a", &dir).await.is_err());
+    ssh::close_pane(&st, "t").await;
+    std::fs::remove_dir_all(&l).ok();
+}
+
+/// `yes` in front of a screen that stands still: TAC stops reading, and goes on where it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_32_endless_output_waits_for_the_screen() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let sink = Sink::default();
+    let out = sink.out.clone();
+    let still = Channel::new(move |b| {
+        if let InvokeResponseBody::Raw(v) = b {
+            out.lock().extend_from_slice(&v);
+        }
+        Ok(())
+    });
+    ssh::open_pane(&st, "t".into(), 0, req_pw(Some(&pass())), 80, 24, still, sink.event_channel::<PaneEvent>(&st, true)).await.unwrap();
+    send(&st, "t", "yes 0123456789\r").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let n = sink.out.lock().len();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(sink.out.lock().len(), n, "still reading");
+    assert!((1024 * 1024..2 * 1024 * 1024).contains(&n), "{n}");
+    // the other tabs do not notice
+    let (r, other) = open(&st, "o", req_pw(None), 80, 24).await;
+    r.unwrap();
+    send(&st, "o", "echo OTHER_$((1+1))\r").await;
+    assert!(other.wait_for("OTHER_2", 5).await);
+    // the screen goes on, and Ctrl+C gets through
+    let mut drawn = 0;
+    let mut draw = || {
+        let n = sink.out.lock().len();
+        ssh::drawn(&st, "t", 0, n - drawn);
+        drawn = n;
+        n
+    };
+    let end = Instant::now() + Duration::from_secs(20);
+    while draw() < 20 * 1024 * 1024 {
+        assert!(Instant::now() < end, "it does not go on");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let st2 = st.clone();
+    let typing = tokio::spawn(async move { send(&st2, "t", "\x03").await });
+    let mut quiet = 0;
+    while quiet < 30 {
+        assert!(Instant::now() < end, "Ctrl+C did not get through");
+        let before = drawn_now(&sink);
+        draw();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        quiet = if drawn_now(&sink) == before { quiet + 1 } else { 0 };
+    }
+    typing.await.unwrap();
+    let out = sink.out.lock().clone();
+    let lines = out.split(|c| *c == b'\n').filter(|l| l.starts_with(b"0123")).collect::<Vec<_>>();
+    assert!(lines[..lines.len() - 1].iter().all(|l| l == b"0123456789\r"), "something is missing in between");
+    ssh::close_pane(&st, "t").await;
+    ssh::close_pane(&st, "o").await;
+}
+fn drawn_now(sink: &Sink) -> usize {
+    sink.out.lock().len()
+}
+
+/// Keys in PuTTY's own format, as `puttygen` writes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_33_keys_of_putty() {
+    if !enabled() {
+        return;
+    }
+    if !std::path::Path::new(&format!("{}/id_putty.ppk", keys())).exists() {
+        println!("[skip] there is no id_putty.ppk");
+        return;
+    }
+    let st = state();
+    let (r, _) = open(&st, "1", req_key("id_putty.ppk", None), 80, 24).await;
+    r.unwrap();
+    let (r, _) = open(&st, "2", req_key("id_putty_enc.ppk", None), 80, 24).await;
+    assert_eq!(r.err().unwrap().code, "NEED_PASSPHRASE");
+    let (r, sink) = open(&st, "3", req_key("id_putty_enc.ppk", Some("keypass123")), 80, 24).await;
+    r.unwrap();
+    send(&st, "3", "echo PPK_$((1+1))\r").await;
+    assert!(sink.wait_for("PPK_2", 5).await);
+    for id in ["1", "3"] {
+        ssh::close_pane(&st, id).await;
+    }
 }

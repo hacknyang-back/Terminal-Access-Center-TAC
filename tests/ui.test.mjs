@@ -10,7 +10,7 @@ const { SftpView } = await load("SftpView.tsx");
 const { runningIn } = await load("transfers.ts");
 const { ui } = await load("ui.ts");
 const { ImportDialog } = await load("ImportDialog.tsx");
-const { errMsg, hasPassword, parseQuick, plain, withoutPassword } = await load("api.ts");
+const { errMsg, fmtSize, hasPassword, parseQuick, plain, withoutPassword } = await load("api.ts");
 const { refuseForeignDrops } = await load("drops.ts");
 after(stop);
 beforeEach(() => {
@@ -192,8 +192,34 @@ test("the tab knows how many transfers run, and names the files that failed", as
   });
   await settle();
   assert.equal(runningIn("t1"), 0);
-  assert.match(v.host.querySelector(".xfer .err").title, /b\.txt: 권한이 없습니다/);
+  assert.match(v.host.querySelector(".xfer-notes").textContent, /b\.txt: 권한이 없습니다/);
   await v.unmount();
+});
+
+test("what is left on the server is shown, whatever else happened and however it ended", async () => {
+  core.handlers = { local_list: () => [], sftp_open: () => opened, sftp_list: () => [file("a.txt")], sftp_transfer: () => null };
+  const v = await render(sftp());
+  await settle();
+  for (const end of [{ ok: true, cancelled: false }, { ok: false, cancelled: true }, { ok: false, cancelled: false, error: "x" }]) {
+    await click(byText(v.host, ".file-row", "a.txt"), "dblclick");
+    const ch = calls("sftp_transfer").at(-1).onEvent;
+    await act(async () => {
+      for (let i = 0; i < 100; i++) ch.onmessage({ type: "skipped", file: `/srv/${i}`, reason: "이미 있음" });
+      for (let i = 0; i < 300; i++) ch.onmessage({ type: "failed", file: `/srv/x${i}\n/srv/b: 전송 완료`, error: "권한이\n없습니다" });
+      ch.onmessage({ type: "note", file: "/srv/.a.\u202e.tacpart", text: "직접 지우세요" });
+      ch.onmessage({ type: "finished", bytes: 0, seconds: 1, ...end });
+    });
+    await settle();
+    const lines = [...v.host.querySelector(".xfers-list .xfer-notes").children].map((e) => e.textContent);
+    assert.deepEqual(lines.slice(0, 2), ["/srv/.a.\ufffd.tacpart: 직접 지우세요", "/srv/x0\ufffd/srv/b: 전송 완료: 권한이 없습니다"]);
+    assert.equal(lines.length, 202, "one line for each, and an end");
+    await click(byText(v.host, ".xfers-head button", "완료 항목 지우기"));
+  }
+  await v.unmount();
+});
+
+test("a slow transfer has a speed that people can read", () => {
+  assert.deepEqual([0, 0.5910977632698086, 326.772690789299, 1023.4, 1023.7, 1536, 5e9].map(fmtSize), ["0 B", "1 B", "327 B", "1023 B", "1.0 KB", "1.5 KB", "4.7 GB"]);
 });
 
 test("a double click on one host-key question does not accept the next one", async () => {
@@ -248,6 +274,23 @@ test("the session form keeps, replaces or deletes the saved passphrase", async (
   assert.equal(await saved((v) => click(byText(v.host, ".seg button", "비밀번호"))), "", "a session without a key keeps none");
 });
 
+test("the session form keeps and changes the character encoding", async () => {
+  const saved = async (encoding, button) => {
+    core.calls.length = 0;
+    core.handlers = { session_save: () => ({ id: "s1" }) };
+    const v = await render(h(SessionDialog, { initial: { ...session, encoding }, groups: [], secretsSupported: true, onClose() {}, onSaved() {} }));
+    if (button) await click(byText(v.host, ".seg button", button));
+    await act(async () => v.host.querySelector(".modal").requestSubmit());
+    await settle();
+    await v.unmount();
+    return calls("session_save")[0].input.encoding;
+  };
+  assert.equal(await saved(undefined), "");
+  assert.equal(await saved("euc-kr"), "euc-kr", "kept");
+  assert.equal(await saved("", "EUC-KR"), "euc-kr");
+  assert.equal(await saved("euc-kr", "UTF-8"), "");
+});
+
 test("a password in the quick connect address is refused, not stored", () => {
   for (const s of ["root:secret@10.0.0.1", "ssh root:se@cret@10.0.0.1 -p 22", ":x@h"]) {
     assert.equal(hasPassword(s), true, s);
@@ -276,6 +319,8 @@ test("names cannot hide what they are", () => {
   assert.equal(plain("invoice\u202efdp.exe"), "invoice\ufffdfdp.exe");
   assert.equal(plain("a\nb\x1b\x9b\u2066"), "a\ufffdb\ufffd\ufffd\ufffd");
   assert.equal(plain("한글 파일 é 🐱.txt"), "한글 파일 é 🐱.txt");
+  for (const c of "\u00ad\u115f\u1160\u180e\u2028\u2029\u3164\uffa0") assert.equal(plain(`a${c}b`), "a\ufffdb", c.codePointAt(0).toString(16));
+  assert.equal(plain("👨\u200d👩\u200d👧 می\u200cخواهم"), "👨\u200d👩\u200d👧 می\u200cخواهم", "emoji and Persian words are made with these");
   assert.equal(errMsg({ message: "a\nb\u202e" }), "a\nb\ufffd");
 });
 
@@ -366,6 +411,11 @@ test("the paste warning does not have its finger on the trigger", async () => {
   assert.equal(document.activeElement.textContent, "붙여넣기");
   await press("Escape");
   await a;
+  await act(async () => void (a = ui.confirmPaste("rm a_b_", false, ["🐱", "\u00a0"])));
+  assert.equal(document.activeElement.textContent, "취소", "the command may do something else now");
+  assert.match(v.host.querySelector(".form-error").textContent, /🐱, U\+00A0/);
+  await press("Escape");
+  await a;
   await v.unmount();
 });
 
@@ -380,4 +430,74 @@ test("the import preview shows the key file of each session", async () => {
   await settle();
   assert.match(byText(v.host, ".import-row", "u@h:22").textContent, /키 \/keys\/id/);
   await v.unmount();
+});
+
+test("sessions of PuTTY are read without a path, and their encoding goes along", async () => {
+  const item = { name: "w", host: "h", port: 22, username: "u", auth: "password", keyPath: null, group: "PuTTY", encoding: "euc-kr", source: "PuTTY", notes: ["문자 인코딩: EUC-KR"] };
+  core.handlers = {
+    import_defaults: () => ({ xshell: [], sshConfig: null }),
+    import_scan: ({ kind }) => ({ items: kind === "putty" ? [item] : [], warnings: ["t: telnet 프로토콜은 지원하지 않습니다"], source: "" }),
+    import_apply: () => ({ added: 1, skipped: 0, failed: [] }),
+  };
+  const v = await render(h(ImportDialog, { onClose() {}, onDone() {} }));
+  await settle();
+  assert.ok(v.host.querySelector(".modal-foot .primary").disabled, "Xshell needs a folder");
+  await click(byText(v.host, ".seg button", "PuTTY"));
+  assert.ok(!v.host.querySelector(".modal .field input"), "nothing to fill in");
+  await act(async () => v.host.querySelector(".modal").requestSubmit());
+  await settle();
+  assert.match(byText(v.host, ".import-row", "u@h:22").textContent, /EUC-KR/);
+  assert.match(v.host.querySelector("details").textContent, /telnet/);
+  await act(async () => v.host.querySelector(".modal").requestSubmit());
+  await settle();
+  assert.equal(calls("import_apply")[0].items[0].encoding, "euc-kr");
+  await v.unmount();
+});
+
+test("what the server cannot tell or prevent is decided by the user, not by TAC", async () => {
+  let events;
+  core.handlers = { sftp_open: (a) => ((events = a.onEvent), { home: "/", start: "/", host: "h", username: "u" }), sftp_list: () => [], local_list: () => [] };
+  const dialogs = await render(h(DialogHost));
+  const target = { host: "h", port: 22, username: "u", auth: "password", label: "x" };
+  const v = await render(h(SftpView, { tabId: "t", target, startPath: null, home: "/", visible: true, onConnected: () => {} }));
+  await settle();
+  const answer = async (topic, button) => {
+    core.calls.length = 0;
+    await act(async () => void events.onmessage({ type: "question", requestId: "q", topic, path: "/srv/a\u202eb" }));
+    // the name comes from the server: it is not part of the sentences
+    const [server, path] = [...dialogs.host.querySelectorAll(".about code")].map((e) => e.textContent);
+    assert.deepEqual([server, path], ["u@h:22", "/srv/a\ufffdb"]);
+    assert.ok(!dialogs.host.querySelector("p.pre").textContent.includes("/srv"));
+    // it can come while the user is still clicking something else
+    assert.ok([...dialogs.host.querySelectorAll(".modal-foot button")].every((b) => b.textContent === "취소" || b.disabled));
+    assert.equal(document.activeElement.textContent, "취소");
+    await settle(650);
+    await click(byText(dialogs.host, ".modal-foot button", button));
+    await settle();
+    assert.equal(calls("question_answer").length, 1);
+    return calls("question_answer")[0].answer;
+  };
+  assert.equal(await answer("folder", "계속"), "go");
+  assert.equal(await answer("folder", "취소"), "");
+  assert.equal(await answer("folderUnknown", "계속"), "go");
+  assert.equal(await answer("folderUnknown", "취소"), "");
+  assert.equal(await answer("acl", "권한 지키며 덮어쓰기"), "keep");
+  assert.equal(await answer("acl", "새 파일로 바꾸기"), "replace");
+  assert.equal(await answer("acl", "취소"), "");
+  assert.equal(await ui.question({ requestId: "q", topic: "something new", path: "/x" }, "u@h"), "", "an unknown question is never answered with yes");
+  // cancelled on the server's side: the question goes away, and only this one
+  core.calls.length = 0;
+  await act(async () => {
+    events.onmessage({ type: "question", requestId: "1", topic: "folder", path: "/one" });
+    events.onmessage({ type: "question", requestId: "2", topic: "acl", path: "/two" });
+    events.onmessage({ type: "questionOver", requestId: "1" });
+  });
+  await settle();
+  assert.equal(dialogs.host.querySelectorAll(".about code")[1].textContent, "/two");
+  assert.deepEqual(calls("question_answer"), [{ requestId: "1", answer: "" }]);
+  await act(async () => events.onmessage({ type: "questionOver", requestId: "2" }));
+  await settle();
+  assert.ok(!dialogs.host.querySelector(".modal"));
+  await v.unmount();
+  await dialogs.unmount();
 });

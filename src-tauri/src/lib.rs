@@ -1,3 +1,4 @@
+mod charset;
 #[cfg(test)]
 mod e2e;
 mod import;
@@ -6,6 +7,8 @@ mod secret;
 mod sftp;
 mod ssh;
 mod store;
+#[cfg(test)]
+mod testserver;
 
 use serde::{Deserialize, Serialize};
 use ssh::{CmdError, CmdResult, ConnectRequest, PaneEvent};
@@ -19,6 +22,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 pub struct AppState {
     pub store: Arc<Store>,
     pub prompts: Arc<ssh::HostKeyPrompts>,
+    pub questions: Arc<ssh::Questions>,
     pub creds: ssh::CredCache,
     pub attempts: ssh::Attempts,
     pub panes: Arc<ssh::Panes>,
@@ -139,6 +143,9 @@ fn validate_session(s: &SessionInput) -> CmdResult<()> {
     if s.auth != "password" && s.auth != "key" {
         return Err(CmdError::new("BAD_REQUEST", "인증 방식이 올바르지 않습니다"));
     }
+    if !["", "euc-kr"].contains(&&s.encoding[..]) {
+        return Err(CmdError::new("BAD_REQUEST", "문자 인코딩이 올바르지 않습니다"));
+    }
     Ok(())
 }
 
@@ -242,21 +249,40 @@ fn known_host_forget(state: State<'_, AppState>, host: String, port: u16) -> Cmd
 // ---------------------------------------------------------------- terminal
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn ssh_open(
     state: State<'_, AppState>,
     pane_id: String,
+    attempt: u32,
     req: ConnectRequest,
     cols: u32,
     rows: u32,
     on_data: Channel<InvokeResponseBody>,
     on_event: Channel<PaneEvent>,
 ) -> CmdResult<ssh::OpenResult> {
-    ssh::open_pane(&state, pane_id, req, cols, rows, on_data, on_event).await
+    ssh::open_pane(&state, pane_id, attempt, req, cols, rows, on_data, on_event).await
 }
 
 #[tauri::command]
 async fn ssh_write(state: State<'_, AppState>, pane_id: String, data: String) -> CmdResult<()> {
-    ssh::write_pane(&state, &pane_id, data.as_bytes()).await
+    ssh::write_pane(&state, &pane_id, &data).await
+}
+
+/// Another character set from now on, for a connection that is open.
+#[tauri::command]
+fn ssh_set_encoding(state: State<'_, AppState>, pane_id: String, encoding: String) -> CmdResult<()> {
+    ssh::set_charset(&state, &pane_id, charset::Charset::named(&encoding))
+}
+
+/// What a server with this encoding will get for a pasted text, and which characters it does not have.
+#[tauri::command]
+fn paste_preview(text: String, encoding: String) -> (String, Vec<char>) {
+    charset::Charset::named(&encoding).preview(&text)
+}
+
+#[tauri::command]
+fn ssh_drawn(state: State<'_, AppState>, pane_id: String, attempt: u32, bytes: usize) {
+    ssh::drawn(&state, &pane_id, attempt, bytes);
 }
 
 #[tauri::command]
@@ -273,6 +299,11 @@ async fn ssh_close(state: State<'_, AppState>, pane_id: String) -> CmdResult<()>
 #[tauri::command]
 fn hostkey_answer(state: State<'_, AppState>, request_id: String, accept: bool) {
     state.prompts.answer(&request_id, accept);
+}
+
+#[tauri::command]
+fn question_answer(state: State<'_, AppState>, request_id: String, answer: String) {
+    state.questions.answer(&request_id, answer);
 }
 
 // ---------------------------------------------------------------- sftp
@@ -402,6 +433,7 @@ fn scan(kind: &str, path: &str) -> CmdResult<import::ImportPreview> {
                 .map_err(|e| CmdError::new("NOT_FOUND", format!("config 파일을 읽을 수 없습니다: {e}")))?;
             Ok(import::parse_ssh_config(&import::decode_text(&bytes), path))
         }
+        "putty" => import::scan_putty().ok_or_else(|| CmdError::new("NOT_FOUND", "이 PC의 이 사용자에게 저장된 PuTTY 세션이 없습니다")),
         _ => Err(CmdError::new("BAD_REQUEST", "알 수 없는 형식")),
     }
 }
@@ -416,6 +448,8 @@ struct ImportApplyItem {
     auth: String,
     key_path: Option<String>,
     group: String,
+    #[serde(default)]
+    encoding: String,
 }
 
 #[derive(Serialize)]
@@ -454,6 +488,7 @@ fn apply_import(store: &Store, items: Vec<ImportApplyItem>, skip_duplicates: boo
             key_path: it.key_path.filter(|p| !import::is_network_path(p)),
             group: it.group,
             description: String::new(),
+            encoding: it.encoding,
             password: None,
             passphrase: None,
         };
@@ -511,6 +546,7 @@ pub fn run() {
     let state = AppState {
         store,
         prompts: Arc::new(ssh::HostKeyPrompts::default()),
+        questions: Default::default(),
         creds: ssh::CredCache::default(),
         attempts: ssh::Attempts::default(),
         panes: Arc::new(ssh::Panes::default()),
@@ -573,9 +609,13 @@ pub fn run() {
             known_host_forget,
             ssh_open,
             ssh_write,
+            ssh_drawn,
+            ssh_set_encoding,
+            paste_preview,
             ssh_resize,
             ssh_close,
             hostkey_answer,
+            question_answer,
             sftp_open,
             sftp_close,
             sftp_list,
@@ -630,6 +670,24 @@ mod tests {
         std::fs::remove_dir_all(&st.store.data_dir).ok();
     }
 
+    /// What the user chose for the tab, or else what the session says now, or else what it said before it was deleted.
+    #[test]
+    fn who_decides_how_the_server_writes() {
+        let st = e2e::state();
+        let s = serde_json::json!({ "name": "a", "host": "h", "port": 22, "username": "u", "auth": "password", "group": "", "description": "", "encoding": "euc-kr" });
+        let id = st.store.save_session(&serde_json::from_value(s).unwrap(), None, None).unwrap();
+        let of = |id: &str, tab: Option<&str>, before: Option<&str>| {
+            let r = serde_json::json!({ "sessionId": id, "host": "h", "username": "u", "auth": "password", "encoding": tab, "sessionEncoding": before });
+            ssh::resolve(&st, &serde_json::from_value(r).unwrap()).unwrap().charset.id()
+        };
+        assert_eq!(of(&id, None, Some("")), "euc-kr", "edited since the tab was opened");
+        assert_eq!(of(&id, Some(""), None), "utf-8");
+        assert_eq!(of("deleted", None, Some("euc-kr")), "euc-kr");
+        assert_eq!(of("deleted", Some(""), Some("euc-kr")), "utf-8");
+        assert_eq!(of("deleted", None, None), "utf-8");
+        std::fs::remove_dir_all(&st.store.data_dir).ok();
+    }
+
     #[test]
     fn the_window_only_shows_tac() {
         let ok = |u: &str| is_tac(&u.parse().unwrap());
@@ -655,6 +713,7 @@ mod tests {
             key_path: None,
             group: String::new(),
             description: String::new(),
+            encoding: String::new(),
             password: None,
             passphrase: None,
         };
@@ -688,6 +747,7 @@ mod tests {
             auth: "password".into(),
             key_path: None,
             group: String::new(),
+            encoding: String::new(),
         };
         let r = apply_import(&store, vec![item("bad", "10.0.0.2 x"), item("good", "10.0.0.3")], true).unwrap();
         assert_eq!((r.added, r.skipped), (1, 0));

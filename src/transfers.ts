@@ -1,4 +1,4 @@
-import type { TransferEvent, TransferItem } from "./api";
+import { plain, type TransferEvent, type TransferItem } from "./api";
 
 export interface Transfer {
   id: string;
@@ -12,22 +12,28 @@ export interface Transfer {
   state: "running" | "done" | "failed" | "cancelled";
   error?: string;
   skipped: number;
-  /** which files were skipped or failed, and why (shown as a tooltip) */
+  /** which files were skipped, and why (shown as a tooltip) */
   notes: string[];
+  /** files that failed. Always shown */
+  failed: string[];
+  /** what the user has to know or do, such as files that were left on the server. Always shown, before the failed ones */
+  toKnow: string[];
 }
 
-const MAX_NOTES = 20;
-const note = (t: Transfer, file: string, why: string) =>
-  t.notes.length < MAX_NOTES ? [...t.notes, `${file}: ${why}`] : t.notes.length === MAX_NOTES ? [...t.notes, "…"] : t.notes;
+/** One line for each: a name with a line break in it must not look like two. */
+const add = (list: string[], most: number, file: string, why: string) =>
+  list.length < most ? [...list, `${plain(file)}: ${plain(why.replace(/\s*[\r\n]\s*/g, " "))}`] : list.length === most ? [...list, "… (더 있습니다)"] : list;
 
 export function applyTransferEvent(t: Transfer, ev: TransferEvent): Transfer {
   switch (ev.type) {
     case "progress":
       return { ...t, bytes: ev.bytes, total: ev.total, speed: ev.speed, file: ev.file };
     case "skipped":
-      return { ...t, skipped: t.skipped + 1, notes: note(t, ev.file, ev.reason) };
+      return { ...t, skipped: t.skipped + 1, notes: add(t.notes, 20, ev.file, ev.reason) };
     case "failed":
-      return { ...t, notes: note(t, ev.file, ev.error) };
+      return { ...t, failed: add(t.failed, 200, ev.file, ev.error) };
+    case "note":
+      return { ...t, toKnow: add(t.toKnow, 200, ev.file, ev.text) };
     case "finished":
       return {
         ...t,

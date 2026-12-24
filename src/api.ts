@@ -35,11 +35,11 @@ export function untildify(s: string): string {
 /**
  * Text from outside (file names, server messages) as it can be shown safely: control and invisible characters, and characters that turn
  * the direction of the text around them ("exe.pdf" for "fdp.exe"), are made visible. The core has the same list
- * (`misleading` in sftp.rs). `lines` keeps line breaks and tabs, for whole messages.
+ * (`misleading` in sftp.rs), and says why U+200C and U+200D are not in it. `lines` keeps line breaks and tabs, for whole messages.
  */
 export function plain(s: string, lines = false): string {
   // eslint-disable-next-line no-control-regex
-  return s.replace(/[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, (c) => (lines && (c === "\n" || c === "\t") ? c : "\ufffd"));
+  return s.replace(/[\x00-\x1f\x7f-\x9f\xad\u061c\u115f\u1160\u180e\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\u3164\ufeff\uffa0]/g, (c) => (lines && (c === "\n" || c === "\t") ? c : "\ufffd"));
 }
 
 export function errMsg(e: unknown): string {
@@ -51,6 +51,9 @@ export function errCode(e: unknown): string {
   return "ERROR";
 }
 
+/** How a server writes text: "" is UTF-8. */
+export type Encoding = "" | "euc-kr";
+
 export interface SessionInfo {
   id: string;
   name: string;
@@ -61,6 +64,7 @@ export interface SessionInfo {
   keyPath?: string | null;
   group: string;
   description: string;
+  encoding?: Encoding;
   hasPassword: boolean;
   hasPassphrase: boolean;
 }
@@ -75,6 +79,7 @@ export interface SessionInput {
   keyPath?: string | null;
   group: string;
   description: string;
+  encoding: Encoding;
   password?: string | null;
   passphrase?: string | null;
 }
@@ -87,6 +92,10 @@ export interface Target {
   username: string;
   auth: "password" | "key" | "auto";
   keyPath?: string | null;
+  /** chosen for this tab, in place of what the session says */
+  encoding?: Encoding;
+  /** what the session said, in case it is deleted while the tab is open */
+  sessionEncoding?: Encoding;
   label: string;
 }
 
@@ -97,6 +106,8 @@ export interface ConnectRequest {
   username: string;
   auth: string;
   keyPath?: string | null;
+  encoding?: Encoding;
+  sessionEncoding?: Encoding;
   password?: string;
   passphrase?: string;
   savePassword?: boolean;
@@ -114,6 +125,9 @@ export type PaneEvent =
       fingerprint: string;
       oldFingerprint?: string | null;
     }
+  | { type: "question"; requestId: string; topic: string; path: string }
+  /** nobody waits for the answer any more */
+  | { type: "questionOver"; requestId: string }
   | { type: "banner"; message: string }
   | { type: "closed"; reason: string; exitStatus?: number | null };
 
@@ -150,6 +164,7 @@ export type TransferEvent =
   | { type: "fileDone"; file: string }
   | { type: "skipped"; file: string; reason: string }
   | { type: "failed"; file: string; error: string }
+  | { type: "note"; file: string; text: string }
   | { type: "finished"; ok: boolean; cancelled: boolean; error?: string | null; bytes: number; seconds: number };
 
 export interface ImportItem {
@@ -160,12 +175,22 @@ export interface ImportItem {
   auth: "password" | "key";
   keyPath?: string | null;
   group: string;
+  encoding: Encoding;
   source: string;
   notes: string[];
 }
 
 export function toRequest(t: Target): ConnectRequest {
-  return { sessionId: t.sessionId, host: t.host, port: t.port, username: t.username, auth: t.auth, keyPath: t.keyPath };
+  return { sessionId: t.sessionId, host: t.host, port: t.port, username: t.username, auth: t.auth, keyPath: t.keyPath, encoding: t.encoding, sessionEncoding: t.sessionEncoding };
+}
+
+/** How the server's text is read in this tab, or will be once it is connected. */
+export function encodingOf(t: Target): Encoding {
+  return t.encoding ?? t.sessionEncoding ?? "";
+}
+/** `t`, connected: `used` is what the core says ("utf-8" or "euc-kr"). */
+export function connectedWith(t: Target, used?: string): Target {
+  return t.encoding === undefined ? { ...t, sessionEncoding: used === "euc-kr" ? "euc-kr" : "" } : t;
 }
 
 export const api = {
@@ -190,14 +215,16 @@ export const api = {
 
   sshOpen: (
     paneId: string,
+    attempt: number,
     req: ConnectRequest,
     cols: number,
     rows: number,
     onData: Channel<ArrayBuffer>,
     onEvent: Channel<PaneEvent>,
   ) =>
-    invoke<{ host: string; port: number; username: string; warning?: string | null }>("ssh_open", {
+    invoke<{ host: string; port: number; username: string; encoding?: "utf-8" | "euc-kr"; warning?: string | null }>("ssh_open", {
       paneId,
+      attempt,
       req,
       cols,
       rows,
@@ -205,12 +232,19 @@ export const api = {
       onEvent,
     }),
   sshWrite: (paneId: string, data: string) => invoke<void>("ssh_write", { paneId, data }),
+  /** `bytes` of the output of connection `attempt` are on the screen: the core only sends on if there is room */
+  sshDrawn: (paneId: string, attempt: number, bytes: number) => invoke<void>("ssh_drawn", { paneId, attempt, bytes }),
+  sshSetEncoding: (paneId: string, encoding: Encoding) => invoke<void>("ssh_set_encoding", { paneId, encoding }),
+  /** the text as a server with this encoding gets it ("_" for what it does not have), and the characters it does not have */
+  pastePreview: (text: string, encoding: Encoding) => invoke<[string, string[]]>("paste_preview", { text, encoding }),
   sshResize: (paneId: string, cols: number, rows: number) => invoke<void>("ssh_resize", { paneId, cols, rows }),
   sshClose: (paneId: string) => invoke<void>("ssh_close", { paneId }),
+  /** "" for "none of it" */
+  questionAnswer: (requestId: string, answer: string) => invoke<void>("question_answer", { requestId, answer }),
   hostkeyAnswer: (requestId: string, accept: boolean) => invoke<void>("hostkey_answer", { requestId, accept }),
 
   sftpOpen: (sftpId: string, req: ConnectRequest, startPath: string | null, onEvent: Channel<PaneEvent>) =>
-    invoke<{ home: string; start: string; host: string; username: string }>("sftp_open", {
+    invoke<{ home: string; start: string; host: string; username: string; encoding: string }>("sftp_open", {
       sftpId,
       req,
       startPath,
@@ -236,7 +270,7 @@ export const api = {
   localRemove: (paths: string[]) => invoke<void>("local_remove", { paths }),
 
   importDefaults: () => invoke<{ xshell: string[]; sshConfig?: string | null }>("import_defaults"),
-  importScan: (kind: "xshell" | "openssh", path: string) =>
+  importScan: (kind: "xshell" | "putty" | "openssh", path: string) =>
     invoke<{ items: ImportItem[]; warnings: string[]; source: string }>("import_scan", { kind, path }),
   importApply: (items: ImportItem[], skipDuplicates: boolean) =>
     invoke<{ added: number; skipped: number; failed: string[] }>("import_apply", { items, skipDuplicates }),
@@ -302,12 +336,13 @@ export function sessionTarget(s: SessionInfo): Target {
     username: s.username,
     auth: s.auth,
     keyPath: s.keyPath,
+    sessionEncoding: s.encoding ?? "",
     label: s.name || `${s.username}@${s.host}`,
   };
 }
 
 export function fmtSize(n: number): string {
-  if (n < 1024) return `${n} B`;
+  if (n < 1023.5) return `${Math.round(n)} B`; // a speed is seldom a whole number
   const u = ["KB", "MB", "GB", "TB"];
   let v = n / 1024;
   let i = 0;

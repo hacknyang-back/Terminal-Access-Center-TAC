@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, errMsg, hasPassword, parseQuick, plain, sessionTarget, setHome, uid, withoutPassword, type AppInfo, type SessionInfo, type Target } from "./api";
+import { api, encodingOf, errMsg, hasPassword, parseQuick, plain, sessionTarget, setHome, uid, withoutPassword, type AppInfo, type Encoding, type SessionInfo, type Target } from "./api";
 import { ContextMenuHost, showMenu, type MenuItem } from "./ContextMenu";
 import { DialogHost, ToastHost } from "./Dialogs";
 import { Icon } from "./icons";
@@ -414,6 +414,11 @@ export function App() {
     p.focus();
   }, []);
 
+  const setEncoding = useCallback((p: PaneController, encoding: Encoding) => {
+    p.setEncoding(encoding);
+    setTabs((ts) => [...ts]); // persist workspace
+  }, []);
+
   const paneMenu = useCallback(
     (x: number, y: number, p: PaneController) => {
       const tab = tabsRef.current.find((t) => t.kind === "term" && paneIds(t.root).includes(p.id)) as TermTab | undefined;
@@ -431,6 +436,9 @@ export function App() {
         "sep",
         { label: "다시 연결", shortcut: "Ctrl+Shift+R", onClick: () => p.disconnect().then(() => p.connect()) },
         { label: "화면 지우기 (스크롤백 포함)", onClick: () => p.term.clear() },
+        p.encoding === "euc-kr"
+          ? { label: "이 창의 한글을 UTF-8로 읽기", disabled: p.status === "connecting", onClick: () => setEncoding(p, "") }
+          : { label: "이 창의 한글을 EUC-KR로 읽기", disabled: p.status === "connecting", onClick: () => setEncoding(p, "euc-kr") },
         { label: multi ? "이 창 이름 바꾸기" : "탭 이름 바꾸기", onClick: () => (multi ? renamePane(p) : tab && renameTab(tab)) },
         "sep",
         multi
@@ -526,7 +534,7 @@ export function App() {
               if (target.sessionId) {
                 const cur = list.find((x) => x.id === target.sessionId);
                 if (cur) {
-                  target = sessionTarget(cur);
+                  target = { ...sessionTarget(cur), encoding: n.target.encoding };
                   auto = cur.auth === "key" || cur.hasPassword;
                 } else target = { ...target, sessionId: undefined, auth: "auto" };
               }
@@ -619,7 +627,13 @@ export function App() {
             "sep",
           ] as MenuItem[])
         : t.kind === "sftp"
-          ? ([{ label: "이 서버에 터미널 열기", onClick: () => openTerminal({ ...t.target }) }, "sep"] as MenuItem[])
+          ? ([
+              { label: "이 서버에 터미널 열기", onClick: () => openTerminal({ ...t.target }) },
+              encodingOf(t.target) === "euc-kr"
+                ? { label: "파일 이름을 UTF-8로 읽기 (새 탭)", onClick: () => openSftp({ ...t.target, encoding: "" }, null) }
+                : { label: "파일 이름을 EUC-KR로 읽기 (새 탭)", onClick: () => openSftp({ ...t.target, encoding: "euc-kr" }, null) },
+              "sep",
+            ] as MenuItem[])
           : []),
       ...(t.kind !== "home" ? [{ label: "탭 이름 바꾸기", onClick: () => renameTab(t) } as MenuItem] : []),
       { label: "탭 닫기", shortcut: t.kind === "term" && t.root.kind === "split" ? undefined : "Ctrl+Shift+W", onClick: () => requestCloseTab(t.id) },
@@ -703,7 +717,7 @@ export function App() {
           <Icon name="splitV" />
         </button>
         <span className="tb-sep" />
-        <button className="icon-btn" title="세션 가져오기 (Xshell / OpenSSH)" onClick={() => setImportOpen(true)}>
+        <button className="icon-btn" title="세션 가져오기 (Xshell / PuTTY / OpenSSH)" onClick={() => setImportOpen(true)}>
           <Icon name="import" />
         </button>
         <button className="icon-btn" title="설정" onClick={() => setSettingsOpen(true)}>
@@ -840,7 +854,7 @@ export function App() {
             <span className="sb-gap" />
             {activePane.cwd && <span className="mono muted" title="SFTP를 열면 이 경로에서 시작합니다">{plain(activePane.cwd)}</span>}
             <span className="mono">{activePane.term.cols}×{activePane.term.rows}</span>
-            <span>UTF-8</span>
+            <span title="이 서버의 문자 인코딩. 한글이 깨지면 터미널의 오른쪽 클릭 메뉴나 세션 편집에서 바꿉니다">{activePane.encoding === "euc-kr" ? "EUC-KR" : "UTF-8"}</span>
           </>
         ) : (
           <>
@@ -1101,7 +1115,7 @@ function HomeView(props: {
           <button className="icon-btn" title="새 세션 (Ctrl+Shift+N)" onClick={props.onNew}>
             <Icon name="plus" />
           </button>
-          <button className="icon-btn" title="세션 가져오기 (Xshell / OpenSSH)" onClick={props.onImport}>
+          <button className="icon-btn" title="세션 가져오기 (Xshell / PuTTY / OpenSSH)" onClick={props.onImport}>
             <Icon name="import" />
           </button>
         </div>

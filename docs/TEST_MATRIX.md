@@ -4,6 +4,7 @@
 검증자: **자동** = Claude Code가 스크립트·빌드로 확인 · **강사님** = 사람이 실제 Windows 앱에서 확인
 
 ## 현재 요약 (2026-12-10)
+- **2026-12-25 추가**: v1.4.0에서 바뀐 것은 아래 "v1.4.0 변경 확인" 표에 있다. 실제 SSH 서버 시험은 이제 GitHub Actions에서 자동으로 돈다.
 - **2026-12-24 추가**: v1.3.0 빌드를 Windows에서 Portable로 켜서 확인한 것은 아래 "v1.3.0 Windows 확인" 표에 있다. 그 표에 없는 Windows 항목은 여전히 확인하지 않았다.
 - **Linux 열**: 클라우드 Ubuntu 24.04에서 실제 OpenSSH 9.6 서버(loopback)를 대상으로 확인한 결과. 코어 로직과 UI 동작의 근거이지, Windows 품질의 근거가 아니다.
 - **Windows 열**: 필수 시나리오(T01~T29)는 전부 NOT TESTED. 강사님 PC(Windows 11 Pro)에서 MSVC 네이티브 빌드, 단위 테스트 5개, 첫 실행(창 표시)만 확인했다. 아래 "Windows 네이티브 빌드 검증" 표 참고.
@@ -112,6 +113,45 @@ Windows에서 직접 확인할 것은 [`TO_VERIFY.md`](TO_VERIFY.md)에 있다. 
 
 자동 테스트 실행: `npm test`, 그리고 `cd src-tauri && TAC_E2E=1 cargo test e2e -- --nocapture --test-threads=1` (환경 변수는 `src/e2e.rs` 상단 참고)
 
+## v1.4.0 변경 확인 (2026-12-25)
+"흉내 낸 서버"는 시험 코드 안에서 도는 작은 SFTP·SSH 서버다. 일부러 답을 늦추거나 연결을 끊을 수 있어서 진짜 서버로는 만들기 어려운 순간을 시험한다. 이 PC(Windows 11)에서 돌렸다. "실제 OpenSSH"는 GitHub Actions의 일회용 Ubuntu 24.04다(`tests/sshd.sh`). 약점의 설명은 [`SECURITY_LESSONS.md`](SECURITY_LESSONS.md) 18~23번에 있다.
+
+| 항목 | 흉내 낸 서버 (Windows) | 실제 OpenSSH (Linux) | Windows 앱에서 사람이 | 근거 |
+|---|---|---|---|---|
+| 올리는 중 어느 순간에 답이 없거나 끊겨도 옛 내용이나 새 내용이 온전히 남음 | PASS (서버 종류 6가지) | NOT TESTED | NOT TESTED | `no_answer_at_any_moment_never_loses_both_files`, `a_refused_step_leaves_the_old_file` |
+| 파일을 닫을 때에야 디스크가 찼다고 말하는 서버에서 옛 파일을 잃지 않음 | PASS | NOT TESTED | NOT TESTED | `a_full_disk_that_shows_late_does_not_cost_the_old_file` |
+| 끝나는 순간에 건 ACL과 권한이 사라지지 않음 | PASS (하드 링크가 되는 서버). 안 되는 서버의 틈은 시험에 적어 둠 | NOT TESTED | NOT TESTED | `a_list_or_mode_that_comes_at_the_last_moment_is_not_lost` |
+| ACL을 알 수 없으면 묻고, 고른 대로 함 | PASS | NOT TESTED | NOT TESTED | `the_user_decides_about_a_list_that_may_be_there` |
+| `ls`와 `df`에게 묻는 명령, 오래된 `df` | NOT TESTED (Linux에서만 도는 시험) | PASS | — | `ssh::lister_tests` |
+| 올리는 사이에 바뀐 권한이나 ACL을 놓쳤을 때 아무 말 없이 넘어가지 않음 | PASS (서버 종류 6가지, 메시지마다 늦추고 끊음) | NOT TESTED | NOT TESTED | `no_answer_at_any_moment_never_hides_that_rights_were_lost` |
+| 막을 수 없는 폴더에서는 먼저 묻고, "아니요"면 아무것도 바뀌지 않음 | PASS | NOT TESTED | NOT TESTED | `the_user_decides_about_folders_that_others_can_exchange`, `no_means_that_nothing_is_deleted` |
+| 묻는 동안 바꿔치기된 폴더를 건드리지 않음 | PASS | NOT TESTED | NOT TESTED | `a_folder_exchanged_while_the_question_is_open_is_left_alone` |
+| 내려받은 파일에 인터넷 표시 | PASS (표시가 붙는 것까지) | — | NOT TESTED (SmartScreen, Office의 제한된 보기) | `a_file_that_turns_up_during_a_download_is_left_alone` |
+| 끝없는 출력, 1바이트씩 오는 출력이 화면을 기다림 | PASS | PASS | NOT TESTED (작업 관리자로 본 메모리) | `flow_tests`, e2e_32 |
+| 창을 내려 두고 32MB 넘게 출력할 때 서버가 연결을 끊지 않음 | NOT TESTED | NOT TESTED | NOT TESTED | TO_VERIFY 0번 |
+| EUC-KR 서버: 출력, 입력, 파일 이름, 쪼개져 온 글자 | PASS | PASS | NOT TESTED (한글 입력기) | `charset`, `korean_on_a_server_with_euc_kr`, `file_names_of_a_server_with_euc_kr`, e2e_31 |
+| EUC-KR에 없는 글자를 붙여넣기 전에 보여 줌 | PASS (화면 시험) | — | NOT TESTED | `tests/terminal.test.mjs` |
+| PuTTY 세션 가져오기 | PASS (시험용 레지스트리 키) | — | NOT TESTED (실제 PuTTY) | `import::putty_sessions_from_a_registry` |
+| 암호가 걸린 `.ppk` 키로 접속 | PASS (키 읽기) | PASS | NOT TESTED | `keys_of_putty_are_opened_and_ask_for_their_passphrase`, e2e_33 |
+| v1.3.0의 자료를 그대로 열기 | PASS (DB 단위 시험) | — | NOT TESTED (자동으로 켜 본 것은 아래 표) | `a_database_without_encodings_goes_on_working_in_both_versions` |
+| 전체 자동 시험 | PASS (화면 64, Rust 69. 서버가 필요한 25개는 NOT TESTED) | PASS (화면 64, Rust 102. 그중 e2e 33개는 실제 서버로, 건너뛴 것 없음) [실행 51678922000](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/51678922000) | — | 2026-12-25 |
+
+### v1.4.0 Windows 확인 (2026-12-25, 자동)
+환경: Windows 11 Home 10.0.26300. 앱은 GitHub Actions가 만든 `tac.exe`([실행 51678200773](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/51678200773), 커밋 `3497790`, SHA-256 `6254d977d3a10d13872059cd688fc884bdf5abaa85b3c249291d536ac271e096`)를 새 폴더에 `portable.flag`와 함께 두고 켰다. 그 뒤에 바뀐 것은 시험 코드와 문서뿐이다. 화면은 WebView2 원격 디버깅으로 읽고 눌렀다. 서버는 같은 PC 안에서만 듣는 시험용 SSH 서버이고, 파일 전송은 Git for Windows에 든 OpenSSH의 `sftp-server`가 맡았다. 실제 마우스·키보드·한글 입력기와 진짜 서버는 쓰지 않았고, 설치 파일은 실행하지 않았다.
+
+| 항목 | 결과 | 근거 |
+|---|---|---|
+| v1.3.0으로 만든 폴더에서 exe만 바꿔 열기 | PASS | 세션 2개, 그룹, 열려 있던 탭이 그대로. 저장된 비밀번호와 호스트 키로 묻지 않고 접속됨 |
+| 서버의 호스트 키가 바뀌면 막음 | PASS | v1.3.0이 저장한 키와 다르다는 경고 창이 뜨고, 누르기 전에는 접속하지 않음(하루 중 먼저 만든 빌드, 커밋 `229a735`에서) |
+| 우클릭 메뉴로 EUC-KR로 바꾸기 | PASS | "가"가 `ea b0 80` 대신 `b0 a1`로 나가고, 서버의 EUC-KR 한글이 바로 보임. 앱을 다시 켜도 EUC-KR |
+| EUC-KR에 없는 글자 붙여넣기 | PASS | 고양이 이모지가 `_`로 바뀐다고 묻고 "취소"가 먼저 선택됨. 붙여넣으면 창에서 본 그대로 감. 모양이 같은 한자 두 개(金)는 다른 글자로 남음 |
+| 끝없는 출력 56초(2.2GB) | PASS | WebView2까지 더한 메모리가 390~504MB 사이에서 오르내림. 같은 방법으로 v1.3.0은 몇 초 만에 393MB에서 1,655MB로 늘어 시험을 중단했다. Ctrl+C는 1.5초 안에 들음 |
+| 창을 최소화하고 끝없는 출력 20초 | PASS | 메모리 443~503MB. 되돌린 뒤 계속 쓸 수 있음 |
+| 내려받은 파일의 인터넷 표시 | PASS | 파일과 폴더 안의 `.exe` 모두 `Zone.Identifier`에 `ZoneId=3`. SmartScreen과 Office의 반응은 NOT TESTED |
+| 올리기(덮어쓰기), 서버 폴더 삭제 | PASS | 서버에 새 내용만 있고 임시 파일이 남지 않음 |
+| 저장한 비밀번호가 평문으로 남지 않음 | PASS | `data` 폴더의 파일 228개에서 찾지 못함(UTF-8, UTF-16) |
+| 창을 닫으면 끝남 | PASS | 1초 안팎. `tac.exe`와 그 WebView2 프로세스가 남지 않음. 화면 오류 0건 |
+
 ## 필수 시나리오
 | ID | 검증 내용 | 검증자 | Linux | Windows | 근거 / 비고 |
 |---|---|---|---|---|---|
@@ -211,3 +251,9 @@ Windows·실제 네트워크 수치가 아니다. Xshell/Xftp 비교는 아직 �
 - SFTP 전송은 파일의 수정 시각을 유지하지 않는다(받은 시각이 된다).
 - 세션을 편집해도 이미 열려 있는 탭의 이름과 주소 표시는 바뀌지 않는다. 다시 연결하면 새 주소로 접속한다.
 - Windows에서 확인이 필요한 후보(코드로만 봄): 내 PC에서 대소문자만 바꾸는 이름 변경(`Readme` → `README`)이 "같은 이름이 이미 있습니다"로 거부될 수 있고, 폴더를 가리키는 링크·정션 삭제가 실패할 수 있다.
+- `.ppk` 키의 설명 글이 EUC-KR로 적혀 있으면(오래된 PuTTYgen) 읽을 수 없는 키라고 나온다. PuTTYgen으로 열어 설명을 영문으로 바꿔 저장하면 된다.
+- 폴더 삭제는 도중에 취소할 수 없고, 끝없이 깊은 폴더를 보여 주는 악의적인 서버에서는 끝나지 않을 수 있다. 탭을 닫으면 멈춘다.
+- 누구로 접속했는지 알려 주지 않는 서버에서는 빈 파일(`.tac.….tacpart`)을 하나 만들어 소유자를 보고 바로 지운다. 서버가 삭제를 거절하면 그 파일이 남는다.
+- 소유자도, 파일 크기를 바꾸는 요청도 모르는 드문 서버에서는 맨 위 폴더(`/`)에 바로 있는 파일을 더 짧은 파일로 덮어쓰지 못할 수 있다. 지우고 다시 올리면 된다.
+- 로그인 도중 답을 멈춘 서버를 끊는 전체 시간 제한은 없다(첫 응답을 기다리는 20초는 있다). 탭을 닫으면 끝난다.
+- 아주 오래된 마우스 신호 방식을 쓰는 프로그램에서는 95번째 칸보다 오른쪽의 클릭이 전달되지 않는다. vim, tmux, htop 같은 요즘 프로그램이 쓰는 방식(SGR)은 해당하지 않는다.

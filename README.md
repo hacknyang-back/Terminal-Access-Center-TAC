@@ -13,9 +13,9 @@
 Xshell·Xftp 없이 TAC 하나로 매일 하는 서버 작업을 하는 것이 목표입니다.
 기능 수가 아니라 매일 쓰는 기능의 완성도를 기준으로 만듭니다. 설치 파일은 약 4.7MB입니다.
 
-> **현재 버전: v1.3.0 (보안 업데이트)**
-> 보안 약점 17개를 고쳤습니다. v1.2.1 이하를 쓰고 있다면 업데이트하세요. 바뀐 내용: [`CHANGELOG.md`](CHANGELOG.md)
-> 서버가 필요한 시험은 Linux에서 했고, Windows에서는 Portable 실행과 v1.2.1 자료 그대로 열기까지 확인했습니다. 무엇이 남았는지는 [`docs/TO_VERIFY.md`](docs/TO_VERIFY.md)에 적어 둡니다.
+> **현재 버전: v1.4.0**
+> EUC-KR 서버의 한글, PuTTY 세션 가져오기를 넣고 v1.3.0에 남아 있던 약점 여섯 개를 다뤘습니다. 바뀐 내용: [`CHANGELOG.md`](CHANGELOG.md)
+> 서버가 필요한 시험은 Linux에서 자동으로 하고, Windows에서 사람이 확인할 것은 [`docs/TO_VERIFY.md`](docs/TO_VERIFY.md)에 적어 둡니다.
 
 ## 화면
 
@@ -36,9 +36,10 @@ Xshell·Xftp 없이 TAC 하나로 매일 하는 서버 작업을 하는 것이 �
 - **빠른 시작**: 새 탭에 검색창과 세션 타일, 최근 접속순
 - **테마**: 블랙(기본) / Dracula
 - **SFTP**: 로컬·원격 2단 보기, 폴더째 전송, 충돌 시 건너뛰기/덮어쓰기, 취소·재시도
-- **인증**: 비밀번호, SSH 키(ed25519, RSA, 암호가 걸린 키)
-- **보안**: 비밀번호는 Windows DPAPI로만 저장, 호스트 키가 바뀌면 접속 차단, 서버 파일을 덮어써도 권한과 ACL 유지
-- **가져오기**: Xshell 세션(.xsh), OpenSSH config
+- **인증**: 비밀번호, SSH 키(ed25519, RSA, PuTTY의 .ppk, 암호가 걸린 키)
+- **보안**: 비밀번호는 Windows DPAPI로만 저장, 호스트 키가 바뀌면 접속 차단, 서버 파일을 덮어써도 권한과 ACL 유지, 내려받은 파일에 인터넷 표시
+- **한글**: UTF-8, 그리고 오래된 서버의 EUC-KR(CP949)
+- **가져오기**: Xshell 세션(.xsh), PuTTY, OpenSSH config
 - **하지 않는 것**: 회원가입, 클라우드 계정, 텔레메트리, 로컬 리스닝 포트
 
 ## 내려받기
@@ -79,6 +80,7 @@ cd src-tauri
 cargo test                                   # 단위 테스트
 $env:TAC_E2E=1; cargo test e2e -- --nocapture --test-threads=1   # 실제 SSH 서버 대상 (환경 변수는 src\e2e.rs 참고)
 ```
+실제 SSH 서버로 하는 시험은 `main`에 올릴 때마다 GitHub Actions가 일회용 Ubuntu에서 모두 돌립니다(`tests/sshd.sh`, `.github/workflows/linux-tests.yml`).
 
 ## 구조
 ```
@@ -90,8 +92,10 @@ src-tauri/src/
   remote.rs          SFTP 요청, 바꿔치기할 수 없게 폴더 붙잡기
   store.rs           SQLite (세션, 그룹, 호스트 키, 설정)
   secret.rs          Windows DPAPI
-  import.rs          Xshell .xsh / OpenSSH config 가져오기
+  charset.rs         UTF-8과 EUC-KR
+  import.rs          Xshell .xsh / PuTTY / OpenSSH config 가져오기
   e2e.rs             실제 sshd 대상 테스트
+  testserver.rs      시험할 때만 쓰는 작은 SSH 서버
 ```
 
 ## 단축키

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
-import { api, Channel, errCode, errMsg, fmtSize, fmtTime, plain, toRequest, tildify, uid, untildify, type Entry, type PaneEvent, type Target, type TransferEvent } from "./api";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { api, Channel, connectedWith, errCode, errMsg, fmtSize, fmtTime, plain, toRequest, tildify, uid, untildify, type Entry, type PaneEvent, type Target, type TransferEvent } from "./api";
 import { Icon } from "./icons";
 import { showMenu } from "./ContextMenu";
 import { applyTransferEvent, setRunning, type Transfer } from "./transfers";
@@ -63,6 +63,10 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
   const connectSeq = useRef(0);
   const targetRef = useRef(props.target); // with the user name typed at connect time, if the session has none
 
+  const failed = (e: unknown) => {
+    if (!lost(e) && errCode(e) !== "CANCELLED") toast(errMsg(e), "error");
+  };
+
   /** true if the server is gone: shows the bar with "reconnect", unless a newer connection (`conn`) is up already */
   const lost = (e: unknown, conn = connectSeq.current) => {
     if (errCode(e) !== "NOT_CONNECTED") return false;
@@ -109,12 +113,14 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
       const onEvent = new Channel<PaneEvent>();
       onEvent.onmessage = async (ev) => {
         if (ev.type === "hostKey") api.hostkeyAnswer(ev.requestId, await ui.askHostKey(ev));
+        else if (ev.type === "question") api.questionAnswer(ev.requestId, await ui.question(ev, `${targetRef.current.username}@${target.host}:${target.port}`));
+        else if (ev.type === "questionOver") ui.questionOver(ev.requestId);
       };
       try {
         const r = await api.sftpOpen(sftpId, { ...toRequest(target), ...secrets }, remoteRef.current.path || props.startPath, onEvent);
         if (seq !== connectSeq.current) return;
         setStatus("ready");
-        targetRef.current = { ...target, username: r.username };
+        targetRef.current = connectedWith({ ...target, username: r.username }, r.encoding);
         props.onConnected(`SFTP ${r.username}@${r.host}`, targetRef.current);
         loadRemote(r.start);
       } catch (e) {
@@ -221,6 +227,8 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
       state: "running",
       skipped: 0,
       notes: [],
+      failed: [],
+      toKnow: [],
     };
     runTransfer(t);
   };
@@ -241,7 +249,7 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
         loadRemote(p.path);
       }
     } catch (e) {
-      if (!lost(e)) toast(errMsg(e), "error");
+      failed(e);
     }
   };
 
@@ -258,7 +266,7 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
         loadRemote(remote.path);
       }
     } catch (err) {
-      if (!lost(err)) toast(errMsg(err), "error");
+      failed(err);
     }
   };
 
@@ -285,7 +293,7 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
       }
     } catch (err) {
       if (lost(err)) return;
-      toast(errMsg(err), "error");
+      failed(err);
       side === "local" ? loadLocal(local.path) : loadRemote(remote.path);
     }
   };
@@ -387,28 +395,35 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
           </div>
           <div className="xfers-list">
             {transfers.map((t) => (
-              <div key={t.id} className={"xfer " + t.state}>
-                <span className="xfer-dir">{t.direction === "upload" ? "↑" : "↓"}</span>
-                <span className="xfer-name" title={plain(tildify(t.file || t.label))}>{tildify(t.label)}</span>
-                <div className="bar">
-                  <div style={{ width: `${t.total ? Math.min(100, (t.bytes / t.total) * 100) : t.state === "done" ? 100 : 0}%` }} />
+              <Fragment key={t.id}>
+                <div className={"xfer " + t.state}>
+                  <span className="xfer-dir">{t.direction === "upload" ? "↑" : "↓"}</span>
+                  <span className="xfer-name" title={plain(tildify(t.file || t.label))}>{tildify(t.label)}</span>
+                  <div className="bar">
+                    <div style={{ width: `${t.total ? Math.min(100, (t.bytes / t.total) * 100) : t.state === "done" ? 100 : 0}%` }} />
+                  </div>
+                  <span className="xfer-info" title={plain(tildify(t.notes.join("\n")), true)}>
+                    {t.state === "running" && `${fmtSize(t.bytes)} / ${fmtSize(t.total)} · ${fmtSize(t.speed)}/s`}
+                    {t.state === "done" && `완료 · ${fmtSize(t.total)}${t.speed ? ` · ${fmtSize(t.speed)}/s` : ""}${t.skipped ? ` · ${t.skipped}개 건너뜀` : ""}`}
+                    {t.state === "cancelled" && "취소됨"}
+                    {t.state === "failed" && <span className="err" title={plain(tildify(t.error ?? ""), true)}>실패: {plain(t.error ?? "", true)}</span>}
+                  </span>
+                  {t.state === "running" ? (
+                    <button className="btn small ghost" onClick={() => api.sftpCancel(t.id)}>취소</button>
+                  ) : t.state !== "done" ? (
+                    <button className="btn small ghost" onClick={() => runTransfer({ ...t, id: uid("xfer"), state: "running", bytes: 0, skipped: 0, notes: [], failed: [], toKnow: [], error: undefined })}>
+                      재시도
+                    </button>
+                  ) : (
+                    <span />
+                  )}
                 </div>
-                <span className="xfer-info" title={plain(tildify(t.notes.join("\n")), true)}>
-                  {t.state === "running" && `${fmtSize(t.bytes)} / ${fmtSize(t.total)} · ${fmtSize(t.speed)}/s`}
-                  {t.state === "done" && `완료 · ${fmtSize(t.total)}${t.speed ? ` · ${fmtSize(t.speed)}/s` : ""}${t.skipped ? ` · ${t.skipped}개 건너뜀` : ""}`}
-                  {t.state === "cancelled" && "취소됨"}
-                  {t.state === "failed" && <span className="err" title={plain(tildify([t.error, ...t.notes].join("\n")), true)}>실패: {plain(t.error ?? "", true)}</span>}
-                </span>
-                {t.state === "running" ? (
-                  <button className="btn small ghost" onClick={() => api.sftpCancel(t.id)}>취소</button>
-                ) : t.state !== "done" ? (
-                  <button className="btn small ghost" onClick={() => runTransfer({ ...t, id: uid("xfer"), state: "running", bytes: 0, skipped: 0, notes: [], error: undefined })}>
-                    재시도
-                  </button>
-                ) : (
-                  <span />
+                {t.toKnow.length + t.failed.length > 0 && (
+                  <div className={"xfer-notes" + (t.state === "failed" ? "" : " muted")}>
+                    {[...t.toKnow, ...t.failed].map((line, i) => <div key={i}>{plain(tildify(line))}</div>)}
+                  </div>
                 )}
-              </div>
+              </Fragment>
             ))}
           </div>
         </div>

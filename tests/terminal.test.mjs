@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, beforeEach, test } from "node:test";
 import { core, deferred, load, stop, tick } from "./harness.mjs";
 
-const { PaneController, withoutPasteMarks } = await load("terminal.ts");
+const { PaneController, composed, withoutPasteMarks } = await load("terminal.ts");
 const { getSettings, updateSettings } = await load("settings.ts");
 const ui = await load("ui.ts");
 after(stop);
@@ -131,8 +131,8 @@ test("the status bar is refreshed when the terminal size changes", () => {
 // ---------------------------------------------------------------- paste
 
 /** Pastes `text`; `answer` is the user's answer if TAC asks. Returns what reached the terminal and whether TAC asked. */
-async function paste(text, answer = false) {
-  const { p } = pane();
+async function paste(text, answer = false, target = {}) {
+  const { p } = pane(target);
   let asked = null;
   const off = ui.onDialogs((stack) => stack[0] && ((asked = stack[0]), ui.popDialog(stack[0]), stack[0].resolve(answer)));
   await p.paste(text);
@@ -169,7 +169,82 @@ test("pasted text cannot end the paste itself and go on as typed keys", async ()
 
 test("text that reads differently from what it is gets the warning", async () => {
   assert.equal((await paste("ls \u202egnp.x")).asked.dangerous, true);
+  assert.equal((await paste("rm a\u3164")).asked.dangerous, true, "a character that cannot be seen");
   assert.equal((await paste("echo 안녕 \t é 🐱")).asked, null);
+});
+
+test("a paste shows what a server with EUC-KR will really get", async () => {
+  core.handlers.paste_preview = ({ text, encoding }) => {
+    assert.equal(encoding, "euc-kr");
+    return [text.replaceAll("🐱", "_"), text.includes("🐱") ? ["🐱"] : []];
+  };
+  const korean = (text, answer) => paste(text, answer, { sessionEncoding: "euc-kr" });
+  const r = await korean("rm 보고서🐱", true);
+  assert.deepEqual([r.got, r.asked.text, r.asked.missing], ["rm 보고서_", "rm 보고서_", ["🐱"]]);
+  assert.equal((await korean("rm 보고서🐱", false)).got, undefined);
+  // as macOS writes it
+  assert.deepEqual(await korean("rm 한글.txt 漢".normalize("NFD")), { got: "rm 한글.txt 漢", asked: null });
+  assert.deepEqual(await paste("rm 보고서🐱"), { got: "rm 보고서🐱", asked: null });
+  // typed or dropped in some other way
+  const { p } = pane({ encoding: "euc-kr" });
+  core.handlers.ssh_open = () => ({ host: "h", port: 22, username: "u", encoding: "euc-kr" });
+  await p.connect();
+  p.term.on.data("한".normalize("NFD"));
+  await tick(5);
+  assert.equal(calls("ssh_write").at(-1).data, "한");
+  // Hanja that EUC-KR has twice, and other characters of it that NFC would exchange: whatever the server can write stays
+  // what it is, or "rm" would meet another file
+  const decoder = new TextDecoder("euc-kr");
+  let all = "";
+  for (let a = 0x81; a < 0xff; a++) for (let b = 0x41; b < 0xff; b++) all += decoder.decode(new Uint8Array([a, b])).replace(/\ufffd.?/, "");
+  assert.ok(all.length > 8000 && all.includes("\uf9e1") && all.normalize("NFC") !== all, `${all.length}`);
+  core.handlers.paste_preview = ({ text }) => [text, []];
+  assert.ok((await korean(all, true)).got === all);
+  p.term.on.data(all);
+  await tick(5);
+  assert.ok(calls("ssh_write").at(-1).data === all);
+});
+
+test("putting Korean together exchanges no character for another, least of all for one that a shell acts on", () => {
+  for (let i = 0x80; i <= 0x10ffff; i++) {
+    const c = String.fromCodePoint(i);
+    if (composed(c) !== c) assert.fail(`U+${i.toString(16)}`);
+  }
+  assert.equal(composed("ls a\u037e \u1fefid\u1fef \u212a"), "ls a\u037e \u1fefid\u1fef \u212a");
+  const mac = (s) => s.normalize("NFD");
+  assert.equal(composed(mac("한글 파일 똠방각하.txt é が")), "한글 파일 똠방각하.txt é が");
+  const accents = "a" + "\u0301\u0323".repeat(100_000);
+  const start = Date.now();
+  assert.equal(composed(accents).length, accents.length - 1);
+  assert.ok(Date.now() - start < 3000, "an endless row of accents freezes the window");
+  assert.equal(composed(mac("한") + "\uf9e1\u037e" + mac("글")), "한\uf9e1\u037e글");
+});
+
+test("a paste is shown again if the connection comes up with another encoding meanwhile", async () => {
+  core.handlers.paste_preview = ({ text }) => [text.replaceAll("🐱", "_"), text.includes("🐱") ? ["🐱"] : []];
+  core.handlers.ssh_open = () => ({ host: "h", port: 22, username: "u", encoding: "euc-kr" });
+  const { p } = pane();
+  const shown = [];
+  const off = ui.onDialogs(async (stack) => {
+    const d = stack[0];
+    if (!d) return;
+    shown.push(d.text);
+    ui.popDialog(d);
+    if (shown.length === 1) await p.connect();
+    d.resolve(true);
+  });
+  await p.paste("cd /srv\nrm 보고서🐱\n");
+  off();
+  assert.deepEqual([shown, p.term.pasted], [["cd /srv\nrm 보고서🐱\n", "cd /srv\nrm 보고서_\n"], "cd /srv\nrm 보고서_\n"]);
+});
+
+test("a click that an old program could not understand is not sent as another one", async () => {
+  const { p } = pane();
+  await p.connect();
+  p.term.on.binary("\x1b[M !!");
+  p.term.on.binary("\x1b[M \xa0!");
+  await tick(5);
+  assert.deepEqual(calls("ssh_write").map((c) => c.data), ["\x1b[M !!"]);
 });
 
 test("links made by the server do not open anything", () => {
@@ -216,4 +291,55 @@ test("a key file on another computer is asked about before it is opened", async 
   await p.connect();
   off();
   assert.equal(p.status, "connected");
+});
+
+test("the core hears how much output is on the screen, and only of this connection", async () => {
+  const { p } = pane();
+  let out;
+  core.handlers.ssh_open = (a) => ((out = a), { host: "h", port: 22, username: "u" });
+  await p.connect();
+  const part = new Uint8Array(100 * 1024).buffer;
+  const told = () => calls("ssh_drawn").reduce((sum, c) => sum + c.bytes, 0);
+  p.term.stuck = [];
+  for (let i = 0; i < 10; i++) out.onData.onmessage(part);
+  await tick(5);
+  assert.equal(told(), 0, "nothing is drawn yet");
+  p.term.stuck.splice(0).forEach((done) => done());
+  assert.ok(told() > (1000 - 128) * 1024 && told() <= 1010 * 1024, `${told()}`);
+  assert.ok(calls("ssh_drawn").every((c) => c.paneId === p.id && c.attempt === out.attempt));
+  assert.ok(calls("ssh_drawn").length <= 8, "not one call for every part");
+
+  // a hidden window takes it on arrival, but not without an end
+  core.calls.length = 0;
+  Object.defineProperty(document, "hidden", { value: true, configurable: true });
+  for (let i = 0; i < 400; i++) out.onData.onmessage(part);
+  delete document.hidden;
+  assert.ok(told() > 31 * 1024 * 1024 && told() < 33 * 1024 * 1024, `${told()}`);
+
+  // many tiny parts cost as much as a few big ones: the core has to hear of them
+  p.term.stuck.splice(0).forEach((done) => done());
+  core.calls.length = 0;
+  for (let i = 0; i < 1000; i++) out.onData.onmessage(new Uint8Array(1).buffer);
+  p.term.stuck.splice(0).forEach((done) => done());
+  assert.ok(told() > 800 * 1024, `${told()}`);
+
+  // a terminal that takes no more throws the output away: that must not stop the server for ever
+  core.calls.length = 0;
+  const write = p.term.write;
+  p.term.write = () => {
+    throw new Error("write data discarded");
+  };
+  for (let i = 0; i < 10; i++) out.onData.onmessage(part);
+  p.term.write = write;
+  assert.ok(told() > 800 * 1024, `${told()}`);
+  for (let i = 0; i < 2; i++) out.onData.onmessage(part);
+
+  // what the old connection still had on its way says nothing about the new one
+  const [old, done] = [out.attempt, p.term.stuck.splice(0)];
+  await p.connect(); // already connected: ends the old one
+  assert.notEqual(out.attempt, old);
+  core.calls.length = 0;
+  done.forEach((d) => d());
+  assert.equal(told(), 0);
+  p.dispose();
 });

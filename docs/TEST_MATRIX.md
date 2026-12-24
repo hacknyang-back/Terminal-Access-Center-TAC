@@ -66,6 +66,31 @@
 
 Windows에서 직접 확인할 것은 [`TO_VERIFY.md`](TO_VERIFY.md)에 있다. 전부 NOT RUN이다.
 
+## 다음 버전 변경 확인: 2차 보안 점검 (2026-12-24)
+환경은 위와 같다(Ubuntu 24.04, OpenSSH 9.6 loopback, rustc 1.97.0, Node.js 22.24.0). "1.2.1" 열은 같은 시험을 v1.2.1에 했을 때의 결과다. 약점의 설명은 [`SECURITY_LESSONS.md`](SECURITY_LESSONS.md)에 있다.
+
+| 항목 | 1.2.1 | 다음 버전 (Linux) | Windows | 근거 |
+|---|---|---|---|---|
+| ACL이 있는 파일을 덮어써도 ACL·권한·소유자·하드 링크 유지 (`copy-data`가 있는 서버와 없는 서버) | FAIL | PASS | NOT TESTED | e2e_24 |
+| 읽기 전용 파일의 ACL, 폴더의 기본 ACL, 셸이 실행할 만한 파일 이름 | FAIL | PASS | NOT TESTED | e2e_29, `ssh::lister_tests` |
+| 올리는 동안 바꾼 권한 유지 | FAIL (600으로 바꿔도 644가 됨) | PASS | NOT TESTED | e2e_24 |
+| 올리기·이름 바꾸기·새 폴더 중 폴더를 링크로 바꿔치기 | FAIL (링크 너머 파일을 덮어씀) | PASS (12초 동안 계속 바꿔도 안전) | NOT TESTED | e2e_25 |
+| 폴더 삭제 중 바꿔치기 | FAIL (링크 너머 300개 모두 삭제) | PASS (300개 모두 남음) | NOT TESTED | e2e_26 |
+| 그룹이 쓸 수 있는 폴더에서 평소 작업: 올리는 중 다른 작업, 링크, 실행 중인 프로그램, 취소 뒤 재시도, 폴더 300개 | PASS | PASS | NOT TESTED | e2e_27 |
+| 마지막 쓰기 중 파일이 교체되면 알리고 새 내용을 남김 | FAIL (ACL이 사라짐) | PASS | NOT TESTED | e2e_28 |
+| 내 링크가 가리키는 길에 놓인 남의 링크, 목록을 볼 수 없는 제출용 폴더 | FAIL (남의 링크를 따라감) | PASS | NOT TESTED | e2e_30 |
+| 공유 폴더에서 남의 파일을 덮어쓰지 않음 | — | PASS (흉내 낸 서버) | NOT TESTED | 단위 시험 `other_servers` |
+| 비정상적인 목록과 아주 긴 링크에 꺼지지 않음 | FAIL (스택이 넘쳐 꺼짐) | PASS (흉내 낸 서버) | NOT TESTED | 단위 시험 `other_servers` |
+| 저장된 키 암호만 삭제 | FAIL (기능 없음) | PASS | NOT TESTED | 화면 시험, 단위 시험 |
+| 지운 비밀이 메모리와 디스크에 남지 않음 | FAIL | PASS (암호문 자리에 넣은 시험 자료) | NOT TESTED | 단위 시험 `store`, `tests` |
+| 주소 칸의 비밀번호 거절, 예전에 저장된 것 제거 | FAIL | PASS | NOT TESTED | 화면 시험, 앱 화면 |
+| 한 줄 붙여넣기가 저절로 실행되지 않음, 숨긴 표시 제거, 브라우저 붙여넣기 | FAIL | PASS | NOT TESTED | 화면 시험, 앱 화면 |
+| 확인 창에 보인 파일만 덮어쓰기, 이름 속이기, 바깥에서 끌어다 놓기 | FAIL | PASS | NOT TESTED | 화면 시험, 앱 화면(패널 사이 끌기) |
+| 다른 컴퓨터의 키 파일을 가져오지 않고, 열기 전에 물음 | FAIL | PASS | NOT TESTED | 단위 시험, 화면 시험 |
+| 워크플로: 커밋 고정, 쓰기 권한 분리 | FAIL | PASS (설정 파일 검사) | — | `tests/workflow.test.mjs`. 태그를 올렸을 때의 publish 작업은 NOT TESTED |
+| `cargo audit`, `npm audit` 취약점 | 0건 | 0건 | — | 2026-12-24 |
+| 전체 자동 시험 | — | PASS (화면 52, Rust 69, 건너뛴 것 없음, 1GB 전송 SHA-256 일치 포함) | NOT TESTED | 2026-12-24 한 번 |
+
 자동 테스트 실행: `npm test`, 그리고 `cd src-tauri && TAC_E2E=1 cargo test e2e -- --nocapture --test-threads=1` (환경 변수는 `src/e2e.rs` 상단 참고)
 
 ## 필수 시나리오
@@ -84,7 +109,7 @@ Windows에서 직접 확인할 것은 [`TO_VERIFY.md`](TO_VERIFY.md)에 있다. 
 | T11 | UTF-8 한글 출력 | 자동 | PASS | NOT TESTED | e2e_01, 앱 화면 |
 | T11b | **한글 IME 조합 입력** | 강사님 | NOT TESTED | NOT TESTED | 자동화 불가. 조합 중 글자 깨짐·중복 입력 여부 확인 필요 |
 | T12 | 복사·붙여넣기 (선택 복사, 우클릭, Ctrl+Shift+C/V) | 강사님 | NOT TESTED | NOT TESTED | 코드 구현됨, 화면에서 미확인 |
-| T13 | 여러 줄 붙여넣기 확인, 제어문자 경고 | 강사님 | NOT TESTED | NOT TESTED | 코드 구현됨, 화면에서 미확인 |
+| T13 | 여러 줄 붙여넣기 확인, 제어문자 경고 | 자동+강사님 | PASS | NOT TESTED | 2026-12-24 앱 화면: 여러 줄과 ESC가 든 글에서 확인 창, 취소와 붙여넣기 |
 | T14 | 연결 끊김 감지 후 Enter 재접속 | 자동 | PASS | NOT TESTED | e2e_05: sshd KILL 즉시 감지, 정지(SIGSTOP)는 keepalive로 59초에 감지. 앱 화면에서 Enter 재접속 확인. 실제 네트워크 단절(랜선·VM 일시정지)은 미확인 |
 | T15 | 특정 탭 장애 시 다른 탭 정상 | 자동 | PASS | NOT TESTED | e2e_05: 1개 정지·1개 종료 상태에서 나머지 10개 1초 내 응답 |
 | T16 | SFTP 업로드 | 자동 | PASS | NOT TESTED | e2e_07 (코어). 화면에서는 다운로드만 확인 |

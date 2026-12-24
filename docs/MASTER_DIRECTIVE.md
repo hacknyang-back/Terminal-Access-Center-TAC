@@ -99,6 +99,8 @@ LATER 항목은 사용자 승인 없이 착수하지 않는다.
 Python, FastAPI, Docker는 쓰지 않는다. 스택은 Phase 00 실측 결과로 확정한다(`DECISIONS.md` D01).
 
 ## 9. 개발 단계 (7단계)
+지금 상태와 다음 할 일은 [`ROADMAP.md`](ROADMAP.md)에 있다.
+
 | Phase | 내용 | 종료 조건 |
 |---|---|---|
 | 00 | Windows 개발 환경, SSH 엔진 검증, **벤치마크** | cold start·idle 메모리·타이핑 지연·1GB 전송을 Xshell/Xftp와 숫자로 비교, 스택 확정 |

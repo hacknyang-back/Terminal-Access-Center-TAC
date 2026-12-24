@@ -342,7 +342,7 @@ export function sessionTarget(s: SessionInfo): Target {
 }
 
 export function fmtSize(n: number): string {
-  if (n < 1024) return `${n} B`;
+  if (n < 1023.5) return `${Math.round(n)} B`; // a speed is seldom a whole number
   const u = ["KB", "MB", "GB", "TB"];
   let v = n / 1024;
   let i = 0;

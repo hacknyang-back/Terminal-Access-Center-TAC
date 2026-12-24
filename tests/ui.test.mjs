@@ -10,7 +10,7 @@ const { SftpView } = await load("SftpView.tsx");
 const { runningIn } = await load("transfers.ts");
 const { ui } = await load("ui.ts");
 const { ImportDialog } = await load("ImportDialog.tsx");
-const { errMsg, hasPassword, parseQuick, plain, withoutPassword } = await load("api.ts");
+const { errMsg, fmtSize, hasPassword, parseQuick, plain, withoutPassword } = await load("api.ts");
 const { refuseForeignDrops } = await load("drops.ts");
 after(stop);
 beforeEach(() => {
@@ -216,6 +216,10 @@ test("what is left on the server is shown, whatever else happened and however it
     await click(byText(v.host, ".xfers-head button", "완료 항목 지우기"));
   }
   await v.unmount();
+});
+
+test("a slow transfer has a speed that people can read", () => {
+  assert.deepEqual([0, 0.5910977632698086, 326.772690789299, 1023.4, 1023.7, 1536, 5e9].map(fmtSize), ["0 B", "1 B", "327 B", "1023 B", "1.0 KB", "1.5 KB", "4.7 GB"]);
 });
 
 test("a double click on one host-key question does not accept the next one", async () => {

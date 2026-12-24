@@ -14,6 +14,9 @@ keys=$1
 groupadd -f tacsecond
 id tacuser >/dev/null 2>&1 || useradd -m -s /bin/bash -G tacsecond tacuser
 echo 'tacuser:Tac!test123' | chpasswd
+# On GitHub's machines every new folder in /home gets an access control list. The tests make their own lists, and need
+# files without one as well.
+setfacl -Rb /home/tacuser
 
 mkdir -p "$keys"
 [ -e "$keys/id_plain" ] || ssh-keygen -q -t ed25519 -N '' -C tac-test -f "$keys/id_plain"

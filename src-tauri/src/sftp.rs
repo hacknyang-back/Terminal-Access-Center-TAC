@@ -30,8 +30,45 @@ pub struct SftpConn {
     seen: PMutex<HashMap<String, String>>,
     /// held (shared) by every running transfer, so `close` can wait until they cleaned up
     busy: Arc<RwLock<()>>,
-    /// set when the tab is closed: running transfers stop
+    consent: Consent,
+}
+
+/// What TAC cannot know or prevent on some servers, the user has to decide. Asked before anything happens, and once in
+/// a tab for each topic.
+struct Consent {
+    events: Channel<PaneEvent>,
+    questions: Arc<ssh::Questions>,
+    /// set when the tab is closed: running transfers stop, and nobody is there to answer
     closing: AtomicBool,
+    /// what the user chose, by topic
+    agreed: tokio::sync::Mutex<HashMap<&'static str, String>>,
+}
+
+impl Consent {
+    fn new(events: Channel<PaneEvent>, questions: Arc<ssh::Questions>) -> Self {
+        Self { events, questions, closing: AtomicBool::new(false), agreed: Default::default() }
+    }
+
+    async fn get(&self, topic: &'static str, path: &str) -> CmdResult<String> {
+        // held while the question is open: two transfers in one tab do not ask the same thing twice
+        let mut agreed = self.agreed.lock().await;
+        if let Some(answer) = agreed.get(topic) {
+            return Ok(answer.clone());
+        }
+        let stop = Stop { cancel: &self.closing, closing: &self.closing };
+        let answer = stop.or(async { self.questions.ask(&self.events, topic, path).await.ok_or_else(cancelled) }).await?;
+        agreed.insert(topic, answer.clone());
+        Ok(answer)
+    }
+
+    /// Before something is written or deleted in a folder that somebody else could exchange at any moment, on a server
+    /// where TAC cannot hold on to it.
+    async fn folder(&self, r: &Remote, folder: &Folder) -> CmdResult<()> {
+        if r.unguarded(folder) {
+            self.get("folder", &folder.path).await?;
+        }
+        Ok(())
+    }
 }
 
 impl SftpConn {
@@ -63,7 +100,9 @@ impl SftpConn {
         if name.is_empty() || name == "." || name == ".." {
             return Err(CmdError::new("BAD_REQUEST", format!("{op}: 이름이 올바르지 않습니다")));
         }
-        Ok((self.folder(op, parent(path)).await?, name))
+        let folder = self.folder(op, parent(path)).await?;
+        self.consent.folder(&self.r, &folder).await?;
+        Ok((folder, name))
     }
 }
 
@@ -213,7 +252,7 @@ async fn open_session(
     on_event: Channel<PaneEvent>,
 ) -> CmdResult<(SftpConn, SftpOpenResult)> {
     let target = ssh::resolve(state, req)?;
-    let ssh::Connected { handle, resolved } = ssh::connect(state, target, Some(on_event), request_id.to_string()).await?;
+    let ssh::Connected { handle, resolved } = ssh::connect(state, target, Some(on_event.clone()), request_id.to_string()).await?;
     let _ = ssh::maybe_save_password(state, &resolved, req);
     let ch = handle
         .channel_open_session()
@@ -247,7 +286,7 @@ async fn open_session(
         Ok(Some(known)) => known.fingerprint,
         _ => format!("{host}:{}", resolved.port),
     };
-    let conn = SftpConn { r, handle, server, lister: Default::default(), seen: Default::default(), busy: Default::default(), closing: AtomicBool::new(false) };
+    let conn = SftpConn { r, handle, server, lister: Default::default(), seen: Default::default(), busy: Default::default(), consent: Consent::new(on_event, state.questions.clone()) };
     Ok((conn, SftpOpenResult { home, start, host: resolved.host, username: resolved.username }))
 }
 
@@ -265,7 +304,7 @@ const CLEANUP_LIMIT: Duration = Duration::from_secs(30);
 
 /// Lets running transfers stop and delete their half-written files while the connection is still up, then closes it.
 async fn shut(c: &SftpConn, finishing: &AtomicUsize) {
-    c.closing.store(true, Ordering::SeqCst);
+    c.consent.closing.store(true, Ordering::SeqCst);
     cleaned_up(&c.busy, finishing).await;
     c.r.close();
 }
@@ -360,14 +399,14 @@ pub async fn remove(state: &AppState, sftp_id: &str, paths: Vec<String>) -> CmdR
     let c = state.sftp.get(sftp_id)?;
     for p in paths {
         let (f, name) = c.check(c.split("삭제", &p).await)?;
-        c.check(remove_entry(&c.r, f, name).await)?;
+        c.check(remove_entry(&c.r, &c.consent, f, name).await)?;
     }
     Ok(())
 }
 
 /// Deletes a file, a link or a folder with everything in it. Links are deleted, never followed: not even one that
 /// somebody puts in the place of a folder after we have seen that it is a folder.
-async fn remove_entry(r: &Remote, folder: Folder, name: &str) -> CmdResult<()> {
+async fn remove_entry(r: &Remote, consent: &Consent, folder: Folder, name: &str) -> CmdResult<()> {
     let md = r.lstat(&folder.join(name)).await.map_err(|e| map_err("삭제", e))?;
     if !md.file_type().is_dir() {
         return r.remove_file(&folder.join(name)).await.map_err(|e| map_err("파일 삭제", e));
@@ -390,6 +429,7 @@ async fn remove_entry(r: &Remote, folder: Folder, name: &str) -> CmdResult<()> {
         };
         let op = format!("삭제 {}", outer.show(&name));
         let inner = Arc::new(r.enter(&outer, &name, md).await.map_err(|e| map_err(&op, e))?);
+        consent.folder(r, &inner).await?;
         stack.push(Step::Remove(outer, name));
         r.still_there(&inner).await.map_err(|e| map_err(&op, e))?;
         let entries = r.list(inner.at()).await.map_err(|e| map_err(&op, e))?;
@@ -609,7 +649,7 @@ pub async fn transfer(
     let busy = (state.sftp.working.clone().read_owned().await, c.busy.clone().read_owned().await);
     let flag = Arc::new(AtomicBool::new(false));
     state.sftp.cancels.lock().insert(transfer_id.clone(), flag.clone());
-    let stop = Stop { cancel: &flag, closing: &c.closing };
+    let stop = Stop { cancel: &flag, closing: &c.consent.closing };
     let upload = direction == "upload";
     let start = Instant::now();
     let mut leftover: Vec<Leftover> = Vec::new();
@@ -632,12 +672,13 @@ pub async fn transfer(
         let mut pr = Progress { ch: &on_event, total, done: 0, start, last_emit: Instant::now(), leftover: &mut leftover };
 
         // 2) run
-        let mut up = Uploads { r: &c.r, server: &c.server, conns: &state.sftp, stop: &stop, folders: HashMap::new(), start: Vec::new(), shell: Shell::Ssh(&c) };
+        let mut up = Uploads { r: &c.r, server: &c.server, conns: &state.sftp, stop: &stop, folders: HashMap::new(), start: Vec::new(), shell: Shell::Ssh(&c), consent: &c.consent };
         if upload {
             for it in &items {
                 let dir = parent(&rjoin(&it.dest_dir, "x")).to_string();
                 if !up.folders.contains_key(&dir) {
                     let f = c.check(stop.or(c.folder("업로드", &it.dest_dir)).await)?;
+                    stop.or(c.consent.folder(&c.r, &f)).await?;
                     up.start.push(dir.clone());
                     up.folders.insert(dir, Arc::new(f));
                 }
@@ -881,6 +922,7 @@ struct Uploads<'a> {
     /// those among them that the user chose
     start: Vec<String>,
     shell: Shell<'a>,
+    consent: &'a Consent,
 }
 
 /// Where an upload really goes.
@@ -935,14 +977,25 @@ impl Shell<'_> {
     }
 }
 
-/// Reads a line such as "-rw-r-----+ 1 user group ...": the character behind the mode is a "+" if there is a list ("."
-/// is only an SELinux label, "@" on macOS hides whether there is a list).
+/// File systems on which `ls` shows every list there is. Others have lists that it does not know: NFSv4 and Windows
+/// shares keep theirs on the other computer, and FUSE can be anything. A new kind that is missing here only costs a
+/// question.
+const PLAIN_LISTS: [&str; 24] = [
+    "bcachefs", "btrfs", "ceph", "ecryptfs", "exfat", "ext2", "ext3", "ext4", "f2fs", "gfs2", "hfsplus", "jfs", "lustre", "msdos", "nfs", "nilfs2",
+    "ocfs2", "overlay", "ramfs", "reiserfs", "tmpfs", "ubifs", "vfat", "xfs",
+];
+
+/// Reads a line such as "-rw-r-----+ ext4": the character behind the mode is a "+" if there is a list ("." is only an
+/// SELinux label, "@" on macOS hides whether there is a list), then comes the file system. Servers whose `df` does not
+/// tell it (BSD, macOS) have an `ls` that knows the lists of all their file systems.
 fn acl_in(line: &str) -> Acl {
     let mode = line.as_bytes();
     if mode.len() < 11 || mode[0] != b'-' || !mode[1..10].iter().all(|c| b"rwxsStT-".contains(c)) {
         return Acl::Unknown;
     }
+    let system = String::from_utf8_lossy(&mode[11..]).trim().to_string();
     match mode[10] {
+        b' ' | b'.' if !system.is_empty() && !PLAIN_LISTS.contains(&&system[..]) => Acl::Unknown,
         b' ' | b'.' => Acl::No,
         b'+' => Acl::Yes,
         _ => Acl::Unknown,
@@ -981,6 +1034,7 @@ impl Uploads<'_> {
         }
         if j.is_dir {
             let f = self.stop.or(self.dir(&op, folder, name, link)).await?;
+            self.stop.or(self.consent.folder(self.r, &f)).await?;
             self.folders.insert(j.dest.clone(), Arc::new(f));
             return Ok(());
         }
@@ -989,6 +1043,7 @@ impl Uploads<'_> {
             return Ok(());
         }
         let to = self.stop.or(real_dest(self.r, folder, name, stat.ok(), link)).await?;
+        self.stop.or(self.consent.folder(self.r, &to.folder)).await?; // a link may have led somewhere else
         self.file(j, to, pr).await?;
         let _ = pr.ch.send(TransferEvent::FileDone { file: j.dest.clone() });
         Ok(())
@@ -1061,24 +1116,29 @@ impl Uploads<'_> {
             // change a mode again.
             let first = if acl == Acl::No { safe_mode(mode, false) } else { 0o600 };
             let file = create_remote(r, &tmp, old.permissions.map(|_| first)).await.map_err(err)?;
-            match acl {
-                // nobody can tell, and writing into the file would take as long as sending it: only if it matters
-                Acl::Unknown if !r.copies && !may_widen(mode) => {}
-                Acl::Unknown if !writable && !may_widen(mode) => {}
+            let acl = match acl {
                 // A folder can have a list that every new file in it gets. The old file has none, so it stays.
-                Acl::No if self.shell.acl(&folder.show(&tmp_name)).await != Acl::Yes => {}
-                _ if writable => {
-                    keep_private(r, &file, &tmp, old, &op).await?;
-                    return Ok((file, How::Into, acl));
-                }
-                _ => {
-                    return Err(CmdError::new(
-                        "NOT_REPLACED",
-                        format!("{op}: 서버가 이 파일에 쓰는 것을 허락하지 않습니다(쓰기 권한이 없거나 실행 중). 새 파일로 바꾸면 권한이 달라질 수 있어 덮어쓰지 않았습니다"),
-                    ));
-                }
+                Acl::No => self.shell.acl(&folder.show(&tmp_name)).await,
+                acl => acl,
+            };
+            let into = match acl {
+                Acl::No => false,
+                Acl::Yes => true,
+                // Nobody can tell. If the server can copy by itself, or a lost list would widen the rights, there is
+                // nothing to think about; otherwise it is twice the time against a list that may be there.
+                Acl::Unknown => writable && r.copies || may_widen(mode) || self.consent.get("acl", &real).await? != "replace",
+            };
+            if !into {
+                return Ok((create_replacement(r, &tmp, file, old, &op).await?, How::Swap, acl));
             }
-            Ok((create_replacement(r, &tmp, file, old, &op).await?, How::Swap, acl))
+            if !writable {
+                return Err(CmdError::new(
+                    "NOT_REPLACED",
+                    format!("{op}: 서버가 이 파일에 쓰는 것을 허락하지 않습니다(쓰기 권한이 없거나 실행 중). 새 파일로 바꾸면 권한이 달라질 수 있어 덮어쓰지 않았습니다"),
+                ));
+            }
+            keep_private(r, &file, &tmp, old, &op).await?;
+            Ok((file, How::Into, acl))
         };
         let asked = Instant::now();
         let (file, how, acl) = stop.or(prepare).await?;
@@ -1747,6 +1807,8 @@ mod other_servers {
         refuses_move: bool,
         /// what goes wrong on the way
         line: Line,
+        /// what the user answers to every question ("": cancels)
+        answer: &'static str,
     }
 
     /// The nth message to or from the server is held up for longer than TAC waits for an answer, or it is the last one
@@ -2079,11 +2141,18 @@ mod other_servers {
     #[test]
     fn what_ls_says_about_access_control_lists() {
         for (line, acl) in [
-            ("-rw-r--r-- 1 u g 3 Dec 24 10:00 f", Acl::No),
-            ("-rwsr-xr-t. 1 u g 3 Dec 24 10:00 f", Acl::No),
-            ("-rw-r-----+ 1 u g 3 Dec 24 10:00 f", Acl::Yes),
-            ("-rw-r-----@ 1 u g 3 Dec 24 10:00 f", Acl::Unknown),
-            ("lrwxrwxrwx 1 u g 3 Dec 24 10:00 f -> g", Acl::Unknown),
+            ("-rw-r--r--  ext4", Acl::No),
+            ("-rwsr-xr-t. xfs", Acl::No),
+            ("-rw-r-----+ ext4", Acl::Yes),
+            ("-rw-r-----+ nfs4", Acl::Yes),
+            ("-rw-r-----@ ", Acl::Unknown),
+            ("lrwxrwxrwx  ext4", Acl::Unknown),
+            ("-rw-r--r--  ", Acl::No), // `df` of another system
+            // `ls` shows no list there, although the file can have one
+            ("-rw-r--r--  nfs4", Acl::Unknown),
+            ("-rwxr-xr-x  cifs", Acl::Unknown),
+            ("-rw-r--r--  fuse.sshfs", Acl::Unknown),
+            ("-rw-r--r--  zfs", Acl::Unknown),
             ("ls: cannot access 'f'", Acl::Unknown),
             ("-rw-r--r--", Acl::Unknown),
             ("", Acl::Unknown),
@@ -2094,6 +2163,27 @@ mod other_servers {
 
     /// Uploads "new" (or a folder) to `dest` on a server that holds `start`. Returns the result and what is there after.
     async fn run(h: Habits, start: &[(&str, Node)], dest: &str, is_dir: bool) -> (CmdResult<()>, HashMap<String, Node>) {
+        let (r, files, _) = run_twice(h, start, dest, is_dir, 1).await;
+        (r, files)
+    }
+
+    /// A tab in which the user answers every question at once. Also returns what was asked, with the path.
+    fn consent(answer: &'static str) -> (Consent, Arc<PMutex<Vec<String>>>) {
+        let (questions, asked) = (Arc::new(ssh::Questions::default()), Arc::new(PMutex::new(Vec::new())));
+        let (q, a) = (questions.clone(), asked.clone());
+        let events = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(ev) = body else { panic!() };
+            let ev: serde_json::Value = serde_json::from_str(&ev).unwrap();
+            assert_eq!(ev["type"], "question");
+            a.lock().push(format!("{} {}", ev["topic"].as_str().unwrap(), ev["path"].as_str().unwrap()));
+            q.answer(ev["requestId"].as_str().unwrap(), answer.into());
+            Ok(())
+        });
+        (Consent::new(events, questions), asked)
+    }
+
+    /// The same, `times` times in one tab. Also returns the questions to the user.
+    async fn run_twice(h: Habits, start: &[(&str, Node)], dest: &str, is_dir: bool, times: usize) -> (CmdResult<()>, HashMap<String, Node>, Vec<String>) {
         let files: Files = Arc::new(PMutex::new(start.iter().map(|(p, n)| (p.to_string(), n.clone())).collect()));
         let (here, there) = line(h.line);
         russh_sftp::server::run(there, Server { files: files.clone(), h, second: None }).await;
@@ -2113,19 +2203,24 @@ mod other_servers {
             (_, None) => Acl::Unknown,
             (_, Some(n)) => if n.acl { Acl::Yes } else { Acl::No },
         }));
+        let (consent, asked) = consent(h.answer);
         let remote = r;
         let r = match remote.folder(&dir).await {
             Ok(f) => {
                 let folders = HashMap::from([(dir.clone(), Arc::new(f))]);
-                Uploads { r: &remote, server: "", conns: &conns, stop: &stop, folders, start: vec![], shell }.job(&j, &mut pr).await
+                let mut up = Uploads { r: &remote, server: "", conns: &conns, stop: &stop, folders, start: vec![], shell, consent: &consent };
+                let mut r = Ok(());
+                for _ in 0..times {
+                    r = r.and(up.job(&j, &mut pr).await);
+                    for l in std::mem::take(pr.leftover) {
+                        let _ = l.remove(&remote).await; // as `transfer` does
+                    }
+                }
+                r
             }
             Err(e) => Err(map_err("", e)),
         };
         assert_eq!(conns.finishing.load(Ordering::SeqCst), 0);
-        assert!(r.is_err() || leftover.is_empty());
-        for l in leftover {
-            let _ = l.remove(&remote).await; // as `transfer` does
-        }
         if trouble {
             tokio::time::sleep(Duration::from_millis(1700)).await; // what the server does late counts as well
         }
@@ -2134,7 +2229,8 @@ mod other_servers {
         if r.is_ok() && !trouble {
             assert!(h.refuses_remove || !files.keys().any(|k| k.ends_with(".tacpart")), "temporary file left: {:?}", files.keys());
         }
-        (r, files)
+        let asked = asked.lock().clone();
+        (r, files, asked)
     }
 
     /// Uploads over /f, which has mode `old` (None: does not exist).
@@ -2223,6 +2319,63 @@ mod other_servers {
         }
     }
 
+    /// Up to 1.3.0 a file got replaced if nobody could tell whether it has a list and the server cannot copy by itself.
+    #[tokio::test]
+    async fn the_user_decides_about_a_list_that_may_be_there() {
+        let start = [("/f", node(FILE | 0o644, ME, "old"))];
+        // a list that nobody told us about; the mock keeps it with the file
+        let hidden = [("/f", Node { acl: true, ..start[0].1.clone() })];
+        let h = Habits { acl: Some(Acl::Unknown), ..Default::default() };
+        let (r, files, asked) = run_twice(Habits { answer: "keep", ..h }, &hidden, "/f", false, 2).await;
+        r.unwrap();
+        assert_eq!(files["/f"], Node { data: "new".into(), ..hidden[0].1.clone() }, "the list is still there");
+        assert_eq!(asked, ["acl /f"], "asked once in a tab");
+        let (r, files, _) = run_twice(Habits { answer: "replace", ..h }, &hidden, "/f", false, 1).await;
+        r.unwrap();
+        assert_eq!(files["/f"], node(FILE | 0o644, ME, "new"));
+        let (r, files, asked) = run_twice(h, &hidden, "/f", false, 2).await;
+        assert_eq!(r.unwrap_err().code, "CANCELLED");
+        assert_eq!(files, HashMap::from([("/f".to_string(), hidden[0].1.clone())]));
+        assert_eq!(asked.len(), 2, "a refusal does not count for the next time");
+        // cannot be written to, and the user wants to keep the list: nothing happens
+        let (r, files, _) = run_twice(Habits { answer: "keep", busy: true, ..h }, &hidden, "/f", false, 1).await;
+        assert_eq!(r.unwrap_err().code, "NOT_REPLACED");
+        assert_eq!(files["/f"], hidden[0].1);
+        // known, or a new file: no question
+        for (h, start) in [(Habits::default(), &start[..]), (h, &[][..])] {
+            let (r, _, asked) = run_twice(h, start, "/f", false, 1).await;
+            r.unwrap();
+            assert!(asked.is_empty(), "{asked:?}");
+        }
+    }
+
+    /// Up to 1.3.0 TAC only looked again whether a folder was still the same one, on servers where it cannot hold on to
+    /// it. Between the look and the next request somebody could still put a link there.
+    #[tokio::test]
+    async fn the_user_decides_about_folders_that_others_can_exchange() {
+        let start = |top: u32, owner| [("/", node(DIR | top, 0, "")), ("/d", node(DIR | 0o755, owner, "")), ("/d/f", node(FILE | 0o644, ME, "old"))];
+        for (what, s, is_dir, exposed) in [
+            ("ours alone", start(0o755, ME), false, false),
+            ("everybody may rename it", start(0o777, ME), false, true),
+            ("only we may rename it", start(0o1777, ME), false, false),
+            ("others own the folder around it, new folder", start(0o777, ME), true, true),
+        ] {
+            let dest = if is_dir { "/d/new" } else { "/d/f" };
+            let (r, files, asked) = run_twice(Habits { answer: "go", ..Default::default() }, &s, dest, is_dir, 2).await;
+            r.unwrap();
+            assert_eq!(asked.len(), exposed as usize, "{what}: {asked:?}");
+            assert!(is_dir || files["/d/f"].data == b"new", "{what}");
+            let (r, files, _) = run_twice(Habits::default(), &s, dest, is_dir, 1).await;
+            assert_eq!(r.map_err(|e| e.code), if exposed { Err("CANCELLED") } else { Ok(()) }, "{what}");
+            assert!(!exposed || is_dir || files.len() == 3 && files["/d/f"].data == b"old", "{what}: {files:?}");
+        }
+        // a link leads there
+        let s = [start(0o777, ME).to_vec(), vec![("/home", node(DIR | 0o755, ME, "")), ("/home/l", node(LINK | 0o777, ME, "/d/f"))]].concat();
+        let (r, files, asked) = run_twice(Habits::default(), &s, "/home/l", false, 1).await;
+        assert_eq!((r.unwrap_err().code, asked), ("CANCELLED", vec!["folder /d".to_string()]));
+        assert_eq!(files["/d/f"].data, b"old");
+    }
+
     /// The mode changes while the upload runs: that counts, not what it was before.
     #[tokio::test]
     async fn a_mode_changed_during_the_upload_is_kept() {
@@ -2242,7 +2395,7 @@ mod other_servers {
         let busy = Habits { busy: true, ..Default::default() };
         assert_eq!(upload(busy, Some(0o775)).await.1, Some(("new".into(), 0o775)));
         let known = Habits { acl: Some(Acl::Yes), ..busy };
-        let busy = Habits { acl: Some(Acl::Unknown), ..busy };
+        let busy = Habits { acl: Some(Acl::Unknown), answer: "replace", ..busy };
         for h in [busy, Habits { refuses_setstat: true, ..busy }] {
             for mode in [0o600, 0o755, 0o444] {
                 let (r, f) = upload(h, Some(mode)).await;

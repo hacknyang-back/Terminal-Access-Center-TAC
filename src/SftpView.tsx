@@ -63,6 +63,10 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
   const connectSeq = useRef(0);
   const targetRef = useRef(props.target); // with the user name typed at connect time, if the session has none
 
+  const failed = (e: unknown) => {
+    if (!lost(e) && errCode(e) !== "CANCELLED") toast(errMsg(e), "error");
+  };
+
   /** true if the server is gone: shows the bar with "reconnect", unless a newer connection (`conn`) is up already */
   const lost = (e: unknown, conn = connectSeq.current) => {
     if (errCode(e) !== "NOT_CONNECTED") return false;
@@ -109,6 +113,7 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
       const onEvent = new Channel<PaneEvent>();
       onEvent.onmessage = async (ev) => {
         if (ev.type === "hostKey") api.hostkeyAnswer(ev.requestId, await ui.askHostKey(ev));
+        else if (ev.type === "question") api.questionAnswer(ev.requestId, await ui.question(ev.topic, ev.path));
       };
       try {
         const r = await api.sftpOpen(sftpId, { ...toRequest(target), ...secrets }, remoteRef.current.path || props.startPath, onEvent);
@@ -241,7 +246,7 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
         loadRemote(p.path);
       }
     } catch (e) {
-      if (!lost(e)) toast(errMsg(e), "error");
+      failed(e);
     }
   };
 
@@ -258,7 +263,7 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
         loadRemote(remote.path);
       }
     } catch (err) {
-      if (!lost(err)) toast(errMsg(err), "error");
+      failed(err);
     }
   };
 
@@ -285,7 +290,7 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
       }
     } catch (err) {
       if (lost(err)) return;
-      toast(errMsg(err), "error");
+      failed(err);
       side === "local" ? loadLocal(local.path) : loadRemote(remote.path);
     }
   };

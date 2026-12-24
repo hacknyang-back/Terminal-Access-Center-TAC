@@ -368,9 +368,15 @@ impl Remote {
         Ok(folder)
     }
 
-    /// For servers where a folder cannot be held: looks once more that no link has come in between.
+    /// Somebody else could exchange this folder while we work in it, and this server gives us no way to prevent that.
+    pub fn unguarded(&self, folder: &Folder) -> bool {
+        folder.exposed && folder.open.is_none()
+    }
+
+    /// For servers where a folder cannot be held: looks once more that no link has come in between. That leaves a gap
+    /// between this look and the next request, so the user is asked before (`Consent::folder` in sftp.rs).
     pub async fn still_there(&self, folder: &Folder) -> SftpResult<()> {
-        if folder.exposed && folder.open.is_none() && self.walk(&folder.path).await?.path != folder.path {
+        if self.unguarded(folder) && self.walk(&folder.path).await?.path != folder.path {
             return Err(changed(&folder.path));
         }
         Ok(())

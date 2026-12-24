@@ -113,15 +113,20 @@ function TextDialog({ d }: { d: Extract<DialogReq, { kind: "text" }> }) {
   );
 }
 
-function HostKeyDialog({ d }: { d: Extract<DialogReq, { kind: "hostkey" }> }) {
-  const ev = d.ev;
-  const changed = ev.status === "changed";
-  // questions can wait in line: the second half of a double click must not accept the next one
-  const [ready, setReady] = useState(false);
+/** Questions can come at any moment or wait in line: the second half of a double click must not answer the next one. */
+function useReady(at: boolean) {
+  const [ready, setReady] = useState(at);
   useEffect(() => {
     const t = setTimeout(() => setReady(true), 600);
     return () => clearTimeout(t);
   }, []);
+  return ready;
+}
+
+function HostKeyDialog({ d }: { d: Extract<DialogReq, { kind: "hostkey" }> }) {
+  const ev = d.ev;
+  const changed = ev.status === "changed";
+  const ready = useReady(false);
   const done = (ok: boolean) => {
     popDialog(d);
     d.resolve(ok);
@@ -168,18 +173,19 @@ function HostKeyDialog({ d }: { d: Extract<DialogReq, { kind: "hostkey" }> }) {
 }
 
 function ConfirmDialog({ d }: { d: Extract<DialogReq, { kind: "confirm" }> }) {
+  const ready = useReady(!d.unexpected);
   const done = (v: string | null) => {
     popDialog(d);
     d.resolve(v);
   };
   return (
-    <Modal title={d.title} onClose={() => done(null)} onSubmit={() => done("ok")} footer={
+    <Modal title={d.title} width={d.unexpected ? 520 : undefined} onClose={() => done(null)} onSubmit={() => ready && done("ok")} footer={
       <>
-        <button type="button" className="btn" onClick={() => done(null)}>취소</button>
+        <button type="button" className="btn" autoFocus={d.unexpected} onClick={() => done(null)}>취소</button>
         {d.extra?.map((x) => (
-          <button key={x.value} type="button" className="btn" onClick={() => done(x.value)}>{x.label}</button>
+          <button key={x.value} type="button" className="btn" disabled={!ready} onClick={() => done(x.value)}>{x.label}</button>
         ))}
-        <button type="submit" autoFocus className={"btn " + (d.danger ? "danger" : "primary")}>{d.okText}</button>
+        <button type="submit" autoFocus={!d.unexpected} disabled={!ready} className={"btn " + (d.danger ? "danger" : "primary")}>{d.okText}</button>
       </>
     }>
       <p className="pre">{d.body}</p>

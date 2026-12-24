@@ -381,3 +381,33 @@ test("the import preview shows the key file of each session", async () => {
   assert.match(byText(v.host, ".import-row", "u@h:22").textContent, /키 \/keys\/id/);
   await v.unmount();
 });
+
+test("what the server cannot tell or prevent is decided by the user, not by TAC", async () => {
+  let events;
+  core.handlers = { sftp_open: (a) => ((events = a.onEvent), { home: "/", start: "/", host: "h", username: "u" }), sftp_list: () => [], local_list: () => [] };
+  const dialogs = await render(h(DialogHost));
+  const target = { host: "h", port: 22, username: "u", auth: "password", label: "x" };
+  const v = await render(h(SftpView, { tabId: "t", target, startPath: null, home: "/", visible: true, onConnected: () => {} }));
+  await settle();
+  const answer = async (topic, button) => {
+    core.calls.length = 0;
+    await act(async () => void events.onmessage({ type: "question", requestId: "q", topic, path: "/srv/a\u202eb" }));
+    assert.ok(dialogs.host.querySelector(".modal-body").textContent.includes("/srv/a\ufffdb"));
+    // it can come while the user is still clicking something else
+    assert.ok([...dialogs.host.querySelectorAll(".modal-foot button")].every((b) => b.textContent === "취소" || b.disabled));
+    assert.equal(document.activeElement.textContent, "취소");
+    await settle(650);
+    await click(byText(dialogs.host, ".modal-foot button", button));
+    await settle();
+    assert.equal(calls("question_answer").length, 1);
+    return calls("question_answer")[0].answer;
+  };
+  assert.equal(await answer("folder", "계속"), "go");
+  assert.equal(await answer("folder", "취소"), "");
+  assert.equal(await answer("acl", "권한 지키며 덮어쓰기"), "keep");
+  assert.equal(await answer("acl", "새 파일로 바꾸기"), "replace");
+  assert.equal(await answer("acl", "취소"), "");
+  assert.equal(await ui.question("something new", "/x"), "", "an unknown question is never answered with yes");
+  await v.unmount();
+  await dialogs.unmount();
+});

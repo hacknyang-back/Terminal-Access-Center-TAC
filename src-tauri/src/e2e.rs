@@ -51,6 +51,7 @@ pub fn state() -> Arc<AppState> {
     Arc::new(AppState {
         store: Arc::new(Store::open(&dir).unwrap()),
         prompts: Arc::new(ssh::HostKeyPrompts::default()),
+        questions: Default::default(),
         creds: ssh::CredCache::default(),
         attempts: ssh::Attempts::default(),
         panes: Arc::new(ssh::Panes::default()),
@@ -105,7 +106,7 @@ impl Sink {
     /// `accept_hostkey`: how the "user" answers host key prompts.
     fn event_channel<T>(&self, st: &Arc<AppState>, accept_hostkey: bool) -> Channel<T> {
         let events = self.events.clone();
-        let prompts = st.prompts.clone();
+        let (prompts, questions) = (st.prompts.clone(), st.questions.clone());
         Channel::new(move |b| {
             if let InvokeResponseBody::Json(s) = b {
                 let v: serde_json::Value = serde_json::from_str(&s).unwrap();
@@ -117,6 +118,9 @@ impl Sink {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                         p.answer(&id, accept_hostkey);
                     });
+                }
+                if v["type"] == "question" {
+                    questions.answer(v["requestId"].as_str().unwrap(), "replace".into()); // "go ahead" for every topic
                 }
                 events.lock().push(v);
             }

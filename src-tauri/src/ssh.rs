@@ -127,6 +127,9 @@ pub enum PaneEvent {
         fingerprint: String,
         old_fingerprint: Option<String>,
     },
+    /// see `Questions`; the user interface has the words for every topic
+    #[serde(rename_all = "camelCase")]
+    Question { request_id: String, topic: &'static str, path: String },
     #[serde(rename_all = "camelCase")]
     Banner { message: String },
     #[serde(rename_all = "camelCase")]
@@ -144,6 +147,35 @@ impl HostKeyPrompts {
         if let Some(tx) = self.pending.lock().remove(request_id) {
             let _ = tx.send(accept);
         }
+    }
+}
+
+/// Other questions to the user in the middle of some work, with more answers than yes and no.
+#[derive(Default)]
+pub struct Questions {
+    pending: PMutex<HashMap<String, oneshot::Sender<String>>>,
+}
+
+impl Questions {
+    pub fn answer(&self, request_id: &str, answer: String) {
+        if let Some(tx) = self.pending.lock().remove(request_id) {
+            let _ = tx.send(answer);
+        }
+    }
+
+    /// `None`: the user does not want any of it, or there is nobody.
+    pub async fn ask(&self, ev: &Channel<PaneEvent>, topic: &'static str, path: &str) -> Option<String> {
+        struct Pending<'a>(&'a Questions, String);
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) {
+                self.0.pending.lock().remove(&self.1);
+            }
+        }
+        let (tx, rx) = oneshot::channel();
+        let q = Pending(self, new_request_id());
+        self.pending.lock().insert(q.1.clone(), tx);
+        ev.send(PaneEvent::Question { request_id: q.1.clone(), topic, path: path.to_string() }).ok()?;
+        tokio::time::timeout(Duration::from_secs(300), rx).await.ok()?.ok().filter(|a| !a.is_empty())
     }
 }
 
@@ -635,8 +667,8 @@ pub fn maybe_save_password(state: &AppState, r: &Resolved, req: &ConnectRequest)
     }
 }
 
-/// Asks the server's `ls -ld` for the first 11 characters that it says about a path ("-rw-r-----+"), in a session next
-/// to whatever else the connection does.
+/// Asks the server's `ls -ld` for the first 11 characters that it says about a path ("-rw-r-----+"), and `df` for the
+/// kind of file system it is on ("ext4"), in a session next to whatever else the connection does.
 ///
 /// The command is always the same, and the paths go to its input: somebody else may have chosen a name in them, and we
 /// do not know which shell the account has, so no quoting is safe (cmd.exe, PowerShell and fish all differ from `sh`).
@@ -645,7 +677,7 @@ pub fn maybe_save_password(state: &AppState, r: &Resolved, req: &ConnectRequest)
 /// A path is only sent once the command has answered to a first number. An account can have a program of its own in place
 /// of every command, and a shell there would run whatever it reads.
 /// BusyBox and Toybox do not show access control lists: there it says nothing.
-const LISTER: &str = r#"/bin/sh -c 'case "$(ls --help 2>&1)" in *[Bb]usy[Bb]ox*|*[Tt]oybox*) exit;; esac; read -r n; echo "TAC $n"; while IFS= read -r n && IFS= read -r p; do a=$(ls -ld -- "$p" 2>/dev/null | head -n 1 | cut -c 1-11); printf "\nTAC %s %s\n" "$n" "$a"; done'"#;
+const LISTER: &str = r#"/bin/sh -c 'case "$(ls --help 2>&1)" in *[Bb]usy[Bb]ox*|*[Tt]oybox*) exit;; esac; read -r n; echo "TAC $n"; while IFS= read -r n && IFS= read -r p; do a=$(ls -ld -- "$p" 2>/dev/null | head -n 1 | cut -c 1-11); t=$(df --output=fstype -- "$p" 2>/dev/null | tail -n 1); printf "\nTAC %s %s %s\n" "$n" "$a" "$t"; done'"#;
 /// The answer may wait behind data of another transfer on a slow link.
 const LISTER_LIMIT: Duration = Duration::from_secs(20);
 
@@ -1047,8 +1079,10 @@ mod lister_tests {
         assert!(lines[0].starts_with("TAC 0 l"));
         for (i, l) in lines[1..6].iter().enumerate() {
             assert!(l.starts_with(&format!("TAC {} -rw", i + 1)) && !l.contains('+'), "{l}");
+            let kind = &l["TAC 1 -rw-r--r-- ".len()..];
+            assert!(!cfg!(target_os = "linux") || kind.trim().chars().all(|c| c.is_ascii_alphanumeric()) && !kind.trim().is_empty(), "{l}");
         }
-        assert_eq!(lines[6], "TAC 6 ");
+        assert_eq!(lines[6].trim(), "TAC 6");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), names.len() + 1, "nothing ran");
         std::fs::remove_dir_all(dir).unwrap();
     }

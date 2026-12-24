@@ -114,6 +114,7 @@ export type PaneEvent =
       fingerprint: string;
       oldFingerprint?: string | null;
     }
+  | { type: "question"; requestId: string; topic: string; path: string }
   | { type: "banner"; message: string }
   | { type: "closed"; reason: string; exitStatus?: number | null };
 
@@ -207,6 +208,8 @@ export const api = {
   sshWrite: (paneId: string, data: string) => invoke<void>("ssh_write", { paneId, data }),
   sshResize: (paneId: string, cols: number, rows: number) => invoke<void>("ssh_resize", { paneId, cols, rows }),
   sshClose: (paneId: string) => invoke<void>("ssh_close", { paneId }),
+  /** "" for "none of it" */
+  questionAnswer: (requestId: string, answer: string) => invoke<void>("question_answer", { requestId, answer }),
   hostkeyAnswer: (requestId: string, accept: boolean) => invoke<void>("hostkey_answer", { requestId, accept }),
 
   sftpOpen: (sftpId: string, req: ConnectRequest, startPath: string | null, onEvent: Channel<PaneEvent>) =>

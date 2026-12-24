@@ -19,6 +19,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 pub struct AppState {
     pub store: Arc<Store>,
     pub prompts: Arc<ssh::HostKeyPrompts>,
+    pub questions: Arc<ssh::Questions>,
     pub creds: ssh::CredCache,
     pub attempts: ssh::Attempts,
     pub panes: Arc<ssh::Panes>,
@@ -275,6 +276,11 @@ fn hostkey_answer(state: State<'_, AppState>, request_id: String, accept: bool) 
     state.prompts.answer(&request_id, accept);
 }
 
+#[tauri::command]
+fn question_answer(state: State<'_, AppState>, request_id: String, answer: String) {
+    state.questions.answer(&request_id, answer);
+}
+
 // ---------------------------------------------------------------- sftp
 
 #[tauri::command]
@@ -511,6 +517,7 @@ pub fn run() {
     let state = AppState {
         store,
         prompts: Arc::new(ssh::HostKeyPrompts::default()),
+        questions: Default::default(),
         creds: ssh::CredCache::default(),
         attempts: ssh::Attempts::default(),
         panes: Arc::new(ssh::Panes::default()),
@@ -576,6 +583,7 @@ pub fn run() {
             ssh_resize,
             ssh_close,
             hostkey_answer,
+            question_answer,
             sftp_open,
             sftp_close,
             sftp_list,

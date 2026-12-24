@@ -89,6 +89,7 @@ Windows에서 직접 확인할 것은 [`TO_VERIFY.md`](TO_VERIFY.md)에 있다. 
 | 다른 컴퓨터의 키 파일을 가져오지 않고, 열기 전에 물음 | FAIL | PASS | NOT TESTED | 단위 시험, 화면 시험 |
 | 워크플로: 커밋 고정, 쓰기 권한 분리 | FAIL | PASS (설정 파일 검사) | — | `tests/workflow.test.mjs`. 태그를 올렸을 때의 publish 작업은 NOT TESTED |
 | `cargo audit`, `npm audit` 취약점 | 0건 | 0건 | — | 2026-12-24 |
+| Windows 빌드와 단위 시험 (GitHub Actions, `v*` 태그 없이) | — | — | PASS (`cargo test --locked`와 `npm run tauri build`. 서버가 필요한 시험은 건너뜀, 화면은 띄우지 않음) | 2026-12-24 [실행 51491585688](https://github.com/hacknyang-back/terminal-access-center-tac/actions/runs/51491585688) |
 | 전체 자동 시험 | — | PASS (화면 52, Rust 69, 건너뛴 것 없음, 1GB 전송 SHA-256 일치 포함) | NOT TESTED | 2026-12-24 한 번 |
 
 자동 테스트 실행: `npm test`, 그리고 `cd src-tauri && TAC_E2E=1 cargo test e2e -- --nocapture --test-threads=1` (환경 변수는 `src/e2e.rs` 상단 참고)

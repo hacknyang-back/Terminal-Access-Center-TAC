@@ -18,7 +18,7 @@
 - 2차 보안 점검에서 찾은 약점 수정: [SECURITY_LESSONS](SECURITY_LESSONS.md), [CHANGELOG](../CHANGELOG.md)
 
 ## 내기 전에 할 것
-1. GitHub Actions에서 Windows 빌드와 단위 시험 확인
+1. ~~GitHub Actions에서 Windows 빌드와 단위 시험 확인~~ (2026-12-24 통과. 코드를 더 바꾸면 다시)
 2. [TO_VERIFY](TO_VERIFY.md)의 0번(업데이트 뒤 세션과 비밀번호가 그대로인지, 붙여넣기, 끌어다 놓기)을 Windows에서 확인
 
 ## 그다음

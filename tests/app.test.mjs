@@ -172,6 +172,33 @@ test('"close other tabs" closes all of them', async () => {
   await v.unmount();
 });
 
+test("a server with EUC-KR: chosen for one tab, it goes along to SFTP, copies and reconnects", async () => {
+  const v = await app({
+    sessions_list: () => ({ sessions: [session("a"), { ...session("bb"), encoding: "euc-kr" }], groups: [] }),
+    // the core decides: what the tab says, or else what the session says
+    ssh_open: ({ req }) => ({ host: req.host, port: 22, username: "u", encoding: (req.encoding ?? (req.sessionId === "bb" ? "euc-kr" : "")) || "utf-8" }),
+  });
+  const status = () => v.host.querySelector(".statusbar").textContent;
+  const terminal = () => v.host.querySelector(".xterm-host");
+  await openTerminal(v, "a");
+  assert.match(status(), /UTF-8/);
+  assert.equal(calls("ssh_open")[0].req.encoding, undefined, "the session decides");
+  await click(terminal(), "contextmenu", { ctrlKey: true });
+  await click(byText(v.host, ".ctx-item", "이 창의 한글을 EUC-KR로 읽기"));
+  await settle();
+  assert.match(status(), /EUC-KR/);
+  assert.equal(calls("ssh_set_encoding")[0].encoding, "euc-kr");
+  await menu(v, tabs(v)[0], "SFTP 열기");
+  assert.equal(calls("sftp_open")[0].req.encoding, "euc-kr");
+  await menu(v, tabs(v).at(-1), "파일 이름을 UTF-8로 읽기");
+  assert.equal(calls("sftp_open").at(-1).req.encoding, "");
+  await menu(v, tabs(v)[0], "다시 연결");
+  assert.equal(calls("ssh_open").at(-1).req.encoding, "euc-kr");
+  await openTerminal(v, "bb");
+  assert.match(status(), /EUC-KR/);
+  await v.unmount();
+});
+
 test("a renamed SFTP tab keeps its name after a reconnect", async () => {
   const v = await app();
   await menu(v, row(v, "a"), "SFTP 열기");

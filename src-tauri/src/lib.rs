@@ -1,3 +1,4 @@
+mod charset;
 #[cfg(test)]
 mod e2e;
 mod import;
@@ -142,6 +143,9 @@ fn validate_session(s: &SessionInput) -> CmdResult<()> {
     if s.auth != "password" && s.auth != "key" {
         return Err(CmdError::new("BAD_REQUEST", "인증 방식이 올바르지 않습니다"));
     }
+    if !["", "euc-kr"].contains(&&s.encoding[..]) {
+        return Err(CmdError::new("BAD_REQUEST", "문자 인코딩이 올바르지 않습니다"));
+    }
     Ok(())
 }
 
@@ -261,7 +265,13 @@ async fn ssh_open(
 
 #[tauri::command]
 async fn ssh_write(state: State<'_, AppState>, pane_id: String, data: String) -> CmdResult<()> {
-    ssh::write_pane(&state, &pane_id, data.as_bytes()).await
+    ssh::write_pane(&state, &pane_id, &data).await
+}
+
+/// Another character set from now on, for a connection that is open.
+#[tauri::command]
+fn ssh_set_encoding(state: State<'_, AppState>, pane_id: String, encoding: String) -> CmdResult<()> {
+    ssh::set_charset(&state, &pane_id, charset::Charset::named(&encoding))
 }
 
 #[tauri::command]
@@ -431,6 +441,8 @@ struct ImportApplyItem {
     auth: String,
     key_path: Option<String>,
     group: String,
+    #[serde(default)]
+    encoding: String,
 }
 
 #[derive(Serialize)]
@@ -469,6 +481,7 @@ fn apply_import(store: &Store, items: Vec<ImportApplyItem>, skip_duplicates: boo
             key_path: it.key_path.filter(|p| !import::is_network_path(p)),
             group: it.group,
             description: String::new(),
+            encoding: it.encoding,
             password: None,
             passphrase: None,
         };
@@ -590,6 +603,7 @@ pub fn run() {
             ssh_open,
             ssh_write,
             ssh_drawn,
+            ssh_set_encoding,
             ssh_resize,
             ssh_close,
             hostkey_answer,
@@ -673,6 +687,7 @@ mod tests {
             key_path: None,
             group: String::new(),
             description: String::new(),
+            encoding: String::new(),
             password: None,
             passphrase: None,
         };
@@ -706,6 +721,7 @@ mod tests {
             auth: "password".into(),
             key_path: None,
             group: String::new(),
+            encoding: String::new(),
         };
         let r = apply_import(&store, vec![item("bad", "10.0.0.2 x"), item("good", "10.0.0.3")], true).unwrap();
         assert_eq!((r.added, r.skipped), (1, 0));

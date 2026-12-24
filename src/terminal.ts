@@ -6,7 +6,7 @@ import { SearchAddon } from "@xterm/addon-search";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { api, Channel, errCode, errMsg, toRequest, type PaneEvent, type Target } from "./api";
+import { api, Channel, errCode, errMsg, toRequest, type Encoding, type PaneEvent, type Target } from "./api";
 import { InputQueue } from "./inputQueue";
 import { getSettings, onSettings, terminalThemes, updateSettings, type Settings } from "./settings";
 import { ui, toast } from "./ui";
@@ -56,6 +56,8 @@ export class PaneController {
   status: PaneStatus = "idle";
   statusText = "";
   cwd: string | null = null;
+  /** how the server writes its text, as the core uses it for this connection */
+  encoding: Encoding = "";
   remoteTitle = "";
   /** restored from the last workspace and still waiting for its first connect */
   pendingRestore = false;
@@ -78,6 +80,7 @@ export class PaneController {
   constructor(id: string, target: Target, hooks: PaneHooks) {
     this.id = id;
     this.target = target;
+    this.encoding = target.encoding ?? "";
     this.hooks = hooks;
     const s = getSettings();
     this.term = new Terminal({
@@ -299,6 +302,15 @@ export class PaneController {
     this.term.focus();
   }
 
+  /** From now on, for this pane and what is opened from it. What is on the screen stays as it is. */
+  setEncoding(encoding: Encoding) {
+    this.target = { ...this.target, encoding };
+    this.encoding = encoding;
+    if (this.status === "connected") api.sshSetEncoding(this.id, encoding).catch((e) => toast(errMsg(e), "error"));
+    this.hooks.onChange();
+    this.focus();
+  }
+
   copySelection() {
     const sel = this.term.getSelection();
     if (sel) writeText(sel).catch(() => {});
@@ -396,6 +408,7 @@ export class PaneController {
       }
       if (closed) return;
       this.lastSize = { cols, rows };
+      this.encoding = r.encoding === "euc-kr" ? "euc-kr" : "";
       this.setStatus("connected", `${r.username}@${r.host}:${r.port}`);
       this.sendResize(this.term.cols, this.term.rows); // the window may have changed while connecting
       if (r.warning) toast(r.warning, "error");

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { open as openFile } from "@tauri-apps/plugin-dialog";
-import { api, errMsg, tildify, untildify, type SessionInfo } from "./api";
+import { api, errMsg, tildify, untildify, type Encoding, type SessionInfo } from "./api";
 import { Modal } from "./Dialogs";
 import { toast } from "./ui";
 
@@ -25,6 +25,7 @@ export function SessionDialog(props: {
   const [dropPassphrase, setDropPassphrase] = useState(false);
   const [group, setGroup] = useState(s?.group ?? props.defaultGroup ?? "");
   const [description, setDescription] = useState(s?.description ?? "");
+  const [encoding, setEncoding] = useState<Encoding>(s?.encoding ?? "");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -54,6 +55,7 @@ export function SessionDialog(props: {
         keyPath: auth === "key" ? untildify(keyPath.trim()) || null : null,
         group: group.trim(),
         description,
+        encoding,
         password: pw,
         passphrase: pp,
       });
@@ -181,6 +183,14 @@ export function SessionDialog(props: {
           <span>메모</span>
           <input value={description} onChange={(e) => setDescription(e.target.value)} />
         </label>
+        <div className="field span2">
+          <span>서버의 문자 인코딩</span>
+          <div className="seg">
+            <button type="button" className={encoding === "" ? "on" : ""} onClick={() => setEncoding("")}>UTF-8 (기본)</button>
+            <button type="button" className={encoding === "euc-kr" ? "on" : ""} onClick={() => setEncoding("euc-kr")}>EUC-KR (CP949)</button>
+          </div>
+          {encoding === "euc-kr" && <div className="hint">한글이 깨져 보이는 오래된 서버에 씁니다. 터미널과 SFTP 파일 이름에 함께 적용됩니다.</div>}
+        </div>
       </div>
     </Modal>
   );

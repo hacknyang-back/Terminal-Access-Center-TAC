@@ -15,6 +15,8 @@ pub struct ImportItem {
     pub auth: String,
     pub key_path: Option<String>,
     pub group: String,
+    /// "" (UTF-8) | "euc-kr"
+    pub encoding: String,
     pub source: String,
     /// Things the user should know about this entry (unsupported directives, password not imported...)
     pub notes: Vec<String>,
@@ -116,6 +118,7 @@ pub fn parse_xsh(text: &str, name: &str, group: &str, source: &str) -> Result<Im
         auth: auth.into(),
         key_path,
         group: group.to_string(),
+        encoding: String::new(),
         source: source.to_string(),
         notes,
     })
@@ -316,6 +319,7 @@ pub fn parse_ssh_config(text: &str, source: &str) -> ImportPreview {
                 auth: if identity.is_some() { "key".into() } else { "password".into() },
                 key_path: identity,
                 group: "OpenSSH".into(),
+                encoding: String::new(),
                 source: source.into(),
                 notes,
             });

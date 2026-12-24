@@ -3,7 +3,7 @@
 //! An SFTP view uses its own SSH connection (not the terminal's), so a large transfer
 //! never delays keystrokes in the terminal tab it was opened from.
 
-use crate::remote::{is_link, rjoin, Folder, OpenFile, Remote, CHANGED, MAX_ENTRIES, NOT_OUR_LINK, TYPE_BITS};
+use crate::remote::{is_link, rjoin, Folder, OpenFile, Remote, CHANGED, MAX_ENTRIES, NOT_IN_CHARSET, NOT_OUR_LINK, TYPE_BITS};
 use crate::ssh::{self, CmdError, CmdResult, ConnectRequest, PaneEvent};
 use crate::AppState;
 use parking_lot::Mutex as PMutex;
@@ -154,6 +154,8 @@ fn map_err(op: &str, e: impl std::fmt::Display) -> CmdError {
         CmdError::new("CHANGED", format!("{op}: {s}"))
     } else if s.contains(NOT_OUR_LINK) {
         CmdError::new("UNSAFE_LINK", format!("{op}: {s}"))
+    } else if s.contains(NOT_IN_CHARSET) {
+        CmdError::new("BAD_NAME", format!("{op}: {NOT_IN_CHARSET}"))
     } else if lower.contains("permission") {
         CmdError::new("PERMISSION_DENIED", format!("{op}: 권한이 없습니다"))
     } else if lower.contains("no such file") || lower.contains("not found") {
@@ -261,7 +263,7 @@ async fn open_session(
     ch.request_subsystem(true, "sftp")
         .await
         .map_err(|e| CmdError::new("CHANNEL_FAILED", format!("SFTP 서브시스템 요청 실패: {e}")))?;
-    let r = Remote::new(ch.into_stream(), REPLY_TIMEOUT_SECS)
+    let r = Remote::new(ch.into_stream(), REPLY_TIMEOUT_SECS, resolved.charset)
         .await
         .map_err(|e| CmdError::new("SFTP_ERROR", format!("SFTP 초기화 실패: {e}")))?;
     let home = r.real_path(".").await.unwrap_or_else(|_| "/".into());
@@ -977,7 +979,7 @@ impl Shell<'_> {
         };
         let path = path.to_string();
         // in a task of its own: if the transfer is cancelled, the answer still has to be taken
-        let line = tokio::spawn(async move { c.lister.lock().await.ask(&c.handle, &path).await }).await;
+        let line = tokio::spawn(async move { c.lister.lock().await.ask(&c.handle, &path, c.r.charset()).await }).await;
         line.ok().flatten().map_or(Acl::Unknown, |l| acl_in(&l))
     }
 }
@@ -1787,13 +1789,16 @@ mod tests {
 #[cfg(test)]
 mod other_servers {
     use super::*;
+    use crate::charset::Charset;
     use futures_util::future::join_all;
     use russh_sftp::extensions::{HardlinkExtension, PosixRenameExtension};
-    use russh_sftp::protocol::{Attrs, Data, File, Handle, Name, Packet, SftpHandle, Status, StatusCode, Version};
+    use russh_sftp::protocol::{Attrs, Data, File, Handle, Name, Packet, SftpHandle, SftpString, Status, StatusCode, Version};
     use tokio::io::DuplexStream;
 
     #[derive(Clone, Copy, Default)]
     struct Habits {
+        /// how it writes file names
+        charset: Charset,
         /// how a missing file is reported (default: "no such file")
         missing: Option<StatusCode>,
         no_lstat: bool,
@@ -1900,6 +1905,12 @@ mod other_servers {
     }
 
     impl Server {
+        /// The server keeps its names in its own character set; the tests look at them as text.
+        fn path(&self, p: SftpString) -> String {
+            let text = self.h.charset.text(&p);
+            assert_eq!(self.h.charset.name(&text).as_deref(), Some(&p[..]), "not in this server's character set: {p:?}");
+            text
+        }
         fn missing(&self) -> StatusCode {
             self.h.missing.unwrap_or(StatusCode::NoSuchFile)
         }
@@ -1975,20 +1986,22 @@ mod other_servers {
             match &request[..] {
                 "posix-rename@openssh.com" => {
                     let p: PosixRenameExtension = russh_sftp::de::from_bytes(&mut data).unwrap();
-                    self.give_name(id, &p.oldpath, &p.newpath, true).map(Packet::Status)
+                    self.give_name(id, &self.path(p.oldpath), &self.path(p.newpath), true).map(Packet::Status)
                 }
                 "hardlink@openssh.com" => {
                     let l: HardlinkExtension = russh_sftp::de::from_bytes(&mut data).unwrap();
+                    let (old, new) = (self.path(l.oldpath), self.path(l.newpath));
                     let mut files = self.files.lock();
-                    let n = files.get(&l.oldpath).cloned().ok_or(StatusCode::NoSuchFile)?;
-                    files.insert(l.newpath.clone(), n);
-                    self.second = Some(l.newpath);
+                    let n = files.get(&old).cloned().ok_or(StatusCode::NoSuchFile)?;
+                    files.insert(new.clone(), n);
+                    self.second = Some(new);
                     ok(id).map(Packet::Status)
                 }
                 _ => Err(StatusCode::OpUnsupported),
             }
         }
-        async fn open(&mut self, id: u32, path: String, flags: OpenFlags, attrs: FileAttributes) -> Result<Handle, StatusCode> {
+        async fn open(&mut self, id: u32, path: SftpString, flags: OpenFlags, attrs: FileAttributes) -> Result<Handle, StatusCode> {
+            let path = self.path(path);
             let mut files = self.files.lock();
             if !flags.contains(OpenFlags::CREATE) {
                 // the target itself, or a folder that is held open
@@ -2038,22 +2051,25 @@ mod other_servers {
         async fn read(&mut self, _: u32, _: SftpHandle, _: u64, _: u32) -> Result<Data, StatusCode> {
             Err(StatusCode::Eof)
         }
-        async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+        async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, StatusCode> {
+            let path = self.path(path);
             self.attrs(id, &path, true)
         }
-        async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+        async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, StatusCode> {
+            let path = self.path(path);
             if self.h.no_lstat {
                 return Err(StatusCode::OpUnsupported);
             }
             self.attrs(id, &path, false)
         }
-        async fn readlink(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
+        async fn readlink(&mut self, id: u32, path: SftpString) -> Result<Name, StatusCode> {
+            let path = self.path(path);
             let mut files = self.files.lock();
             let to = String::from_utf8(files.get(&path).ok_or(StatusCode::NoSuchFile)?.data.clone()).unwrap();
             if self.h.target_vanishes {
                 files.remove(&to);
             }
-            Ok(Name { id, files: vec![File::dummy(to)] })
+            Ok(Name { id, files: vec![File::dummy(self.h.charset.name(&to).unwrap().into_owned())] })
         }
         async fn fstat(&mut self, id: u32, h: SftpHandle) -> Result<Attrs, StatusCode> {
             if self.h.no_fstat {
@@ -2081,30 +2097,33 @@ mod other_servers {
             }
             ok(id)
         }
-        async fn mkdir(&mut self, id: u32, path: String, _: FileAttributes) -> Result<Status, StatusCode> {
+        async fn mkdir(&mut self, id: u32, path: SftpString, _: FileAttributes) -> Result<Status, StatusCode> {
+            let path = self.path(path);
             self.files.lock().insert(path, node(DIR | 0o755, ME, ""));
             ok(id)
         }
-        async fn remove(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+        async fn remove(&mut self, id: u32, path: SftpString) -> Result<Status, StatusCode> {
+            let path = self.path(path);
             if self.h.refuses_remove && path.ends_with(".tacpart") {
                 return Err(StatusCode::PermissionDenied);
             }
             self.files.lock().remove(&path).ok_or(StatusCode::NoSuchFile)?;
             ok(id)
         }
-        async fn rename(&mut self, id: u32, from: String, to: String) -> Result<Status, StatusCode> {
+        async fn rename(&mut self, id: u32, from: SftpString, to: SftpString) -> Result<Status, StatusCode> {
+            let (from, to) = (self.path(from), self.path(to));
             self.give_name(id, &from, &to, false)
         }
     }
 
     /// Sends "." this many hundred times before the one real entry of a folder.
-    struct Dots(usize);
+    struct Dots(usize, &'static [u8]);
     impl russh_sftp::server::Handler for Dots {
         type Error = StatusCode;
         fn unimplemented(&self) -> StatusCode {
             StatusCode::OpUnsupported
         }
-        async fn opendir(&mut self, id: u32, _: String) -> Result<Handle, StatusCode> {
+        async fn opendir(&mut self, id: u32, _: SftpString) -> Result<Handle, StatusCode> {
             Ok(Handle { id, handle: "d".to_string().into() })
         }
         async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, StatusCode> {
@@ -2113,7 +2132,7 @@ mod other_servers {
         async fn readdir(&mut self, id: u32, _: SftpHandle) -> Result<Name, StatusCode> {
             let files = match self.0 {
                 0 => return Err(StatusCode::Eof),
-                1 => vec![File::dummy("real.txt")],
+                1 => vec![File::dummy(self.1)],
                 _ => vec![File::dummy("."); 100],
             };
             self.0 -= 1;
@@ -2121,10 +2140,36 @@ mod other_servers {
         }
     }
     async fn list_dots(n: usize) -> Result<Vec<String>, russh_sftp::client::error::Error> {
+        list_names(n, b"real.txt", Charset::Utf8).await
+    }
+    async fn list_names(n: usize, real: &'static [u8], charset: Charset) -> Result<Vec<String>, russh_sftp::client::error::Error> {
         let (here, there) = tokio::io::duplex(1 << 20);
-        russh_sftp::server::run(there, Dots(n)).await;
-        let r = Remote::new(here, 10).await.unwrap();
+        russh_sftp::server::run(there, Dots(n, real)).await;
+        let r = Remote::new(here, 10, charset).await.unwrap();
         Ok(r.list("/").await?.into_iter().map(|(n, _)| n).collect())
+    }
+
+    /// The mock server checks that every name it gets is in its character set, and keeps it as text.
+    #[tokio::test]
+    async fn file_names_of_a_server_with_euc_kr() {
+        assert_eq!(list_names(1, b"\xc7\xd1\xb1\xdb.txt", Charset::EucKr).await.unwrap(), ["한글.txt"]);
+        // a name that is not EUC-KR is shown as well as it goes
+        assert_eq!(list_names(1, b"\xc7\xff\xffa", Charset::EucKr).await.unwrap(), ["\u{fffd}\u{fffd}a"]);
+        for posix in [true, false] {
+            let h = Habits { charset: Charset::EucKr, posix, links: posix, ..Default::default() };
+            let start = [("/폴더", node(DIR | 0o755, ME, "")), ("/폴더/보고서.txt", node(FILE | 0o640, ME, "old")), ("/링크", node(LINK | 0o777, ME, "/폴더/보고서.txt"))];
+            for dest in ["/폴더/보고서.txt", "/링크"] {
+                let (r, files, _) = run_twice(h, &start, dest, false, 1).await;
+                r.unwrap();
+                assert_eq!((&files["/폴더/보고서.txt"].data[..], files["/폴더/보고서.txt"].mode & 0o777), (&b"new"[..], 0o640), "{dest}");
+                assert_eq!(files.len(), 3);
+            }
+            // EUC-KR has no such character: refused, not written under another name
+            let (r, files, _) = run_twice(h, &start, "/폴더/🐱.txt", false, 1).await;
+            assert_eq!((r.unwrap_err().code, files.len()), ("BAD_NAME", 3));
+            let (r, files, _) = run_twice(h, &start, "/폴더/🐱", true, 1).await;
+            assert_eq!((r.unwrap_err().code, files.len()), ("BAD_NAME", 3));
+        }
     }
 
     /// Up to 1.2.1 each "." took a bit of the stack: a server could end TAC with all its tabs by sending many.
@@ -2141,10 +2186,10 @@ mod other_servers {
         fn unimplemented(&self) -> StatusCode {
             StatusCode::OpUnsupported
         }
-        async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
-            Ok(Attrs { id, attrs: only_mode(if path.ends_with('l') { LINK | 0o777 } else { DIR | 0o755 }) })
+        async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, StatusCode> {
+            Ok(Attrs { id, attrs: only_mode(if path.ends_with(b"l") { LINK | 0o777 } else { DIR | 0o755 }) })
         }
-        async fn readlink(&mut self, id: u32, _: String) -> Result<Name, StatusCode> {
+        async fn readlink(&mut self, id: u32, _: SftpString) -> Result<Name, StatusCode> {
             Ok(Name { id, files: vec![File::dummy("a/".repeat(self.0) + "l")] })
         }
     }
@@ -2155,7 +2200,7 @@ mod other_servers {
         for n in [1500, 100_000] {
             let (here, there) = tokio::io::duplex(1 << 20);
             russh_sftp::server::run(there, LongLinks(n)).await;
-            let e = Remote::new(here, 10).await.unwrap().walk("/l").await.err().unwrap();
+            let e = Remote::new(here, 10, Charset::Utf8).await.unwrap().walk("/l").await.err().unwrap();
             assert!(e.to_string().contains("너무 깁니다"), "{n}: {e}");
         }
     }
@@ -2210,7 +2255,7 @@ mod other_servers {
         let (here, there) = line(h.line);
         russh_sftp::server::run(there, Server { files: files.clone(), h, second: None }).await;
         let trouble = h.line.to_server.or(h.line.to_client).is_some();
-        let r = Remote::new(here, if trouble { 1 } else { 10 }).await.unwrap();
+        let r = Remote::new(here, if trouble { 1 } else { 10 }, h.charset).await.unwrap();
         let src = std::env::temp_dir().join(format!("tac-up-{}", uuid::Uuid::new_v4()));
         std::fs::write(&src, "new").unwrap();
         let j = Job { src: src.to_string_lossy().into(), dest: dest.into(), size: 3, is_dir, overwrite: true };
@@ -2496,7 +2541,7 @@ mod other_servers {
         fn unimplemented(&self) -> StatusCode {
             StatusCode::OpUnsupported
         }
-        async fn open(&mut self, id: u32, _: String, _: OpenFlags, _: FileAttributes) -> Result<Handle, StatusCode> {
+        async fn open(&mut self, id: u32, _: SftpString, _: OpenFlags, _: FileAttributes) -> Result<Handle, StatusCode> {
             Ok(Handle { id, handle: "f".to_string().into() })
         }
         async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, StatusCode> {
@@ -2520,7 +2565,7 @@ mod other_servers {
             let dest = dir.join("f").to_string_lossy().to_string();
             let (here, there) = tokio::io::duplex(1 << 20);
             russh_sftp::server::run(there, Meanwhile(dest.clone())).await;
-            let r = Remote::new(here, 10).await.unwrap();
+            let r = Remote::new(here, 10, Charset::Utf8).await.unwrap();
             let j = Job { src: "/f".into(), dest: dest.clone(), size: 3, is_dir: false, overwrite };
             let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
             let ch = Channel::new(|_| Ok(()));

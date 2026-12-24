@@ -51,6 +51,9 @@ export function errCode(e: unknown): string {
   return "ERROR";
 }
 
+/** How a server writes text: "" is UTF-8. */
+export type Encoding = "" | "euc-kr";
+
 export interface SessionInfo {
   id: string;
   name: string;
@@ -61,6 +64,7 @@ export interface SessionInfo {
   keyPath?: string | null;
   group: string;
   description: string;
+  encoding?: Encoding;
   hasPassword: boolean;
   hasPassphrase: boolean;
 }
@@ -75,6 +79,7 @@ export interface SessionInput {
   keyPath?: string | null;
   group: string;
   description: string;
+  encoding: Encoding;
   password?: string | null;
   passphrase?: string | null;
 }
@@ -87,6 +92,8 @@ export interface Target {
   username: string;
   auth: "password" | "key" | "auto";
   keyPath?: string | null;
+  /** chosen for this tab, in place of what the session says */
+  encoding?: Encoding;
   label: string;
 }
 
@@ -97,6 +104,7 @@ export interface ConnectRequest {
   username: string;
   auth: string;
   keyPath?: string | null;
+  encoding?: Encoding;
   password?: string;
   passphrase?: string;
   savePassword?: boolean;
@@ -162,12 +170,13 @@ export interface ImportItem {
   auth: "password" | "key";
   keyPath?: string | null;
   group: string;
+  encoding: Encoding;
   source: string;
   notes: string[];
 }
 
 export function toRequest(t: Target): ConnectRequest {
-  return { sessionId: t.sessionId, host: t.host, port: t.port, username: t.username, auth: t.auth, keyPath: t.keyPath };
+  return { sessionId: t.sessionId, host: t.host, port: t.port, username: t.username, auth: t.auth, keyPath: t.keyPath, encoding: t.encoding };
 }
 
 export const api = {
@@ -199,7 +208,7 @@ export const api = {
     onData: Channel<ArrayBuffer>,
     onEvent: Channel<PaneEvent>,
   ) =>
-    invoke<{ host: string; port: number; username: string; warning?: string | null }>("ssh_open", {
+    invoke<{ host: string; port: number; username: string; encoding?: "utf-8" | "euc-kr"; warning?: string | null }>("ssh_open", {
       paneId,
       attempt,
       req,
@@ -211,6 +220,7 @@ export const api = {
   sshWrite: (paneId: string, data: string) => invoke<void>("ssh_write", { paneId, data }),
   /** `bytes` of the output of connection `attempt` are on the screen: the core only sends on if there is room */
   sshDrawn: (paneId: string, attempt: number, bytes: number) => invoke<void>("ssh_drawn", { paneId, attempt, bytes }),
+  sshSetEncoding: (paneId: string, encoding: Encoding) => invoke<void>("ssh_set_encoding", { paneId, encoding }),
   sshResize: (paneId: string, cols: number, rows: number) => invoke<void>("ssh_resize", { paneId, cols, rows }),
   sshClose: (paneId: string) => invoke<void>("ssh_close", { paneId }),
   /** "" for "none of it" */

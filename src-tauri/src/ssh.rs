@@ -3,6 +3,7 @@
 //! Every terminal pane owns its own TCP connection and its own tokio task, so a
 //! frozen or dropped server can never block another pane or the UI thread.
 
+use crate::charset::Charset;
 use crate::store::Store;
 use crate::{secret, AppState};
 use parking_lot::Mutex as PMutex;
@@ -11,7 +12,7 @@ use russh::{client, ChannelMsg, Disconnect};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -71,6 +72,8 @@ pub struct ConnectRequest {
     pub passphrase: Option<String>,
     #[serde(default)]
     pub save_password: bool,
+    /// for this connection, in place of what the session says
+    pub encoding: Option<String>,
     /// The user was asked about a key file on another computer and wants it.
     #[serde(default)]
     pub allow_network_key: bool,
@@ -106,6 +109,7 @@ pub struct Resolved {
     pub key_path: Option<String>,
     pub password: Option<String>,
     pub passphrase: Option<String>,
+    pub charset: Charset,
 }
 
 impl Resolved {
@@ -345,6 +349,8 @@ pub fn resolve(state: &AppState, req: &ConnectRequest) -> CmdResult<Resolved> {
         },
         None => None,
     };
+    let encoding = req.encoding.as_deref().or(saved.as_ref().map(|s| &s.encoding[..]));
+    let charset = Charset::named(encoding.unwrap_or_default());
     let mut r = if let Some(s) = saved {
         Resolved {
             session_id: Some(s.id),
@@ -356,6 +362,7 @@ pub fn resolve(state: &AppState, req: &ConnectRequest) -> CmdResult<Resolved> {
             key_path: s.key_path,
             password: None,
             passphrase: None,
+            charset,
         }
     } else {
         if req.host.trim().is_empty() {
@@ -370,6 +377,7 @@ pub fn resolve(state: &AppState, req: &ConnectRequest) -> CmdResult<Resolved> {
             key_path: req.key_path.clone().filter(|k| !k.trim().is_empty()),
             password: None,
             passphrase: None,
+            charset,
         }
     };
     if let Some(key) = r.key_path.as_deref().filter(|_| r.auth != "password") {
@@ -681,7 +689,7 @@ const LISTER: &str = r#"/bin/sh -c 'case "$(ls --help 2>&1)" in *[Bb]usy[Bb]ox*|
 /// The answer may wait behind data of another transfer on a slow link.
 const LISTER_LIMIT: Duration = Duration::from_secs(20);
 
-type Question = (String, String, oneshot::Sender<String>);
+type Question = (String, Vec<u8>, oneshot::Sender<String>);
 
 #[derive(Default)]
 pub enum Lister {
@@ -694,17 +702,18 @@ pub enum Lister {
 
 impl Lister {
     /// `None`: nobody can tell.
-    pub async fn ask(&mut self, handle: &SshHandle, path: &str) -> Option<String> {
+    pub async fn ask(&mut self, handle: &SshHandle, path: &str, charset: Charset) -> Option<String> {
         if path.contains(['\n', '\r', '\0']) {
             return None;
         }
+        let path = charset.name(path)?.into_owned();
         if matches!(self, Lister::NotStarted) {
             *self = Lister::start(handle).await.unwrap_or(Lister::None);
         }
         let work = async {
             let Lister::Running(tx) = self else { return None };
             let (answer, got) = oneshot::channel();
-            tx.send((uuid::Uuid::new_v4().simple().to_string(), path.to_string(), answer)).await.ok()?;
+            tx.send((uuid::Uuid::new_v4().simple().to_string(), path, answer)).await.ok()?;
             got.await.ok()
         };
         let answer = tokio::time::timeout(LISTER_LIMIT, work).await.ok().flatten();
@@ -761,7 +770,7 @@ async fn answer_questions(ch: russh::Channel<client::Msg>, mut questions: tokio:
         tokio::select! {
             q = questions.recv() => {
                 let Some((n, path, answer)) = q else { break };
-                if write.data(format!("{n}\n{path}\n").as_bytes()).await.is_err() {
+                if write.data(&[n.as_bytes(), b"\n", &path, b"\n"].concat()[..]).await.is_err() {
                     break;
                 }
                 open = Some((format!("TAC {n} "), answer));
@@ -796,6 +805,8 @@ pub struct Pane {
     /// number of the connection, given by the user interface: it counts what it has drawn for each of them
     attempt: u32,
     flow: Arc<Flow>,
+    /// the user can change it while the connection is open
+    charset: Arc<PMutex<Charset>>,
 }
 
 /// Output that is on its way to the screen. A server can send faster than a terminal can draw; without a limit
@@ -803,7 +814,7 @@ pub struct Pane {
 /// as it would on a slow line.
 #[derive(Default)]
 struct Flow {
-    undrawn: AtomicUsize,
+    undrawn: PMutex<usize>,
     /// something was drawn, or the tab is closed
     news: tokio::sync::Notify,
     closed: AtomicBool,
@@ -816,7 +827,10 @@ const GO_ON: usize = MOST / 2;
 
 impl Flow {
     fn drawn(&self, bytes: usize) {
-        let _ = self.undrawn.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(bytes)));
+        {
+            let mut n = self.undrawn.lock();
+            *n = n.saturating_sub(bytes);
+        }
         self.news.notify_one();
     }
 
@@ -827,13 +841,17 @@ impl Flow {
         self.news.notify_one();
     }
 
+    fn full(&self) -> bool {
+        *self.undrawn.lock() >= MOST
+    }
+
     /// Waits until there is room again. `false`: the tab is closed.
     async fn room(&self, below: usize) -> bool {
         loop {
             if self.closed.load(Ordering::SeqCst) {
                 return false;
             }
-            if self.undrawn.load(Ordering::SeqCst) < below {
+            if *self.undrawn.lock() < below {
                 return true;
             }
             self.news.notified().await;
@@ -858,6 +876,8 @@ pub struct OpenResult {
     pub host: String,
     pub port: u16,
     pub username: String,
+    /// "utf-8" | "euc-kr"
+    pub encoding: &'static str,
     pub warning: Option<String>,
 }
 
@@ -880,18 +900,19 @@ pub async fn open_pane(
     }
     let request_id = new_request_id();
     let work = open_shell(state, &request_id, &req, cols, rows, on_event.clone());
-    let keep = |(channel, handle, result): (russh::Channel<client::Msg>, SshHandle, OpenResult)| {
+    let keep = |(channel, handle, charset, result): (russh::Channel<client::Msg>, SshHandle, Charset, OpenResult)| {
         let (read, write) = channel.split();
-        let (handle, flow) = (Arc::new(handle), Arc::new(Flow::default()));
-        state.panes.map.lock().insert(pane_id.clone(), Arc::new(Pane { write, handle: handle.clone(), attempt, flow: flow.clone() }));
-        (read, handle, flow, result)
+        let (handle, flow, charset) = (Arc::new(handle), Arc::new(Flow::default()), Arc::new(PMutex::new(charset)));
+        let pane = Arc::new(Pane { write, handle, attempt, flow, charset });
+        state.panes.map.lock().insert(pane_id.clone(), pane.clone());
+        (read, pane, result)
     };
     let opened = state.attempts.run(&pane_id, work, keep).await;
     if opened.is_err() {
         state.prompts.answer(&request_id, false); // a host-key question of a cancelled attempt is void
     }
-    let (read, handle, flow, result) = opened?;
-    pump_output(state.panes_arc(), pane_id, read, handle, flow, on_data, on_event);
+    let (read, pane, result) = opened?;
+    pump_output(state.panes_arc(), pane_id, read, &pane, on_data, on_event);
     Ok(result)
 }
 
@@ -903,7 +924,7 @@ async fn open_shell(
     cols: u32,
     rows: u32,
     on_event: Channel<PaneEvent>,
-) -> CmdResult<(russh::Channel<client::Msg>, SshHandle, OpenResult)> {
+) -> CmdResult<(russh::Channel<client::Msg>, SshHandle, Charset, OpenResult)> {
     let resolved = resolve(state, req)?;
     let Connected { handle, resolved } = connect(state, resolved, Some(on_event), request_id.to_string()).await?;
     let warning = maybe_save_password(state, &resolved, req);
@@ -916,14 +937,18 @@ async fn open_shell(
         .request_pty(true, "xterm-256color", cols.max(2), rows.max(2), 0, 0, &[])
         .await
         .map_err(|e| CmdError::new("CHANNEL_FAILED", format!("PTY 요청 실패: {e}")))?;
-    let _ = channel.set_env(false, "LANG", "en_US.UTF-8").await; // most sshd ignore unless AcceptEnv
+    if resolved.charset == Charset::Utf8 {
+        let _ = channel.set_env(false, "LANG", "en_US.UTF-8").await; // most sshd ignore unless AcceptEnv
+    }
     let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
     channel
         .request_shell(true)
         .await
         .map_err(|e| CmdError::new("CHANNEL_FAILED", format!("셸 실행 실패: {e}")))?;
 
-    Ok((channel, handle, OpenResult { host: resolved.host, port: resolved.port, username: resolved.username, warning }))
+    let charset = resolved.charset;
+    let result = OpenResult { host: resolved.host, port: resolved.port, username: resolved.username, encoding: charset.id(), warning };
+    Ok((channel, handle, charset, result))
 }
 
 /// Forwards everything the shell prints to the UI until the connection ends.
@@ -931,23 +956,26 @@ fn pump_output(
     panes: Arc<Panes>,
     pid: String,
     mut read: russh::ChannelReadHalf,
-    handle: Arc<SshHandle>,
-    flow: Arc<Flow>,
+    pane: &Pane,
     on_data: Channel<InvokeResponseBody>,
     on_event: Channel<PaneEvent>,
 ) {
+    // not the pane itself: it holds the other half of the channel, and that has to go when the pane is closed
+    let (handle, flow, charset) = (pane.handle.clone(), pane.flow.clone(), pane.charset.clone());
     let show = move |data: Vec<u8>, flow: &Flow| {
-        flow.undrawn.fetch_add(data.len(), Ordering::SeqCst);
+        *flow.undrawn.lock() += data.len();
         let _ = on_data.send(InvokeResponseBody::Raw(data));
     };
     tokio::spawn(async move {
         let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+        let mut now = *charset.lock();
+        let mut text = now.stream();
         let mut exit_status = None;
         let mut deadline: Option<tokio::time::Instant> = None;
         let reason;
         loop {
             // `buf` waits as well: that is no more than one part
-            if flow.undrawn.load(Ordering::SeqCst) >= MOST && !flow.room(GO_ON).await || flow.closed.load(Ordering::SeqCst) {
+            if flow.full() && !flow.room(GO_ON).await || flow.closed.load(Ordering::SeqCst) {
                 reason = "세션이 종료되었습니다";
                 break;
             }
@@ -961,10 +989,15 @@ fn pump_output(
                 msg = read.wait() => {
                     match msg {
                         Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                            let wanted = *charset.lock();
+                            if wanted != now {
+                                (now, text) = (wanted, wanted.stream());
+                            }
+                            let data = text.utf8(&data);
                             // Small chunks right after idle (typing echo) go out immediately;
                             // bulk output is coalesced for up to 4 ms to keep the UI smooth.
                             if buf.is_empty() && data.len() < 1024 {
-                                show(data.to_vec(), &flow);
+                                show(data.into_owned(), &flow);
                             } else {
                                 buf.extend_from_slice(&data);
                                 if buf.len() >= 256 * 1024 {
@@ -1008,12 +1041,18 @@ fn pump_output(
     });
 }
 
-pub async fn write_pane(state: &AppState, pane_id: &str, data: &[u8]) -> CmdResult<()> {
+pub async fn write_pane(state: &AppState, pane_id: &str, text: &str) -> CmdResult<()> {
     let pane = state.panes.get(pane_id)?;
+    let bytes = { pane.charset.lock().typed(text) };
     pane.write
-        .data(data)
+        .data(&bytes[..])
         .await
         .map_err(|e| CmdError::new("WRITE_FAILED", format!("전송 실패: {e}")))
+}
+
+pub fn set_charset(state: &AppState, pane_id: &str, charset: Charset) -> CmdResult<()> {
+    *state.panes.get(pane_id)?.charset.lock() = charset;
+    Ok(())
 }
 
 /// The user interface has drawn this much of what connection `attempt` sent.
@@ -1060,6 +1099,7 @@ mod tests {
             key_path: None,
             group: String::new(),
             description: String::new(),
+            encoding: String::new(),
             password: None,
             passphrase: None,
         };
@@ -1076,6 +1116,7 @@ mod tests {
             key_path: None,
             password: None,
             passphrase: None,
+            encoding: None,
             save_password: false,
             allow_network_key: false,
         };
@@ -1107,6 +1148,7 @@ mod tests {
             key_path: Some(key.into()),
             password: None,
             passphrase: None,
+            encoding: None,
             save_password: false,
             allow_network_key: false,
         };
@@ -1131,8 +1173,8 @@ mod flow_tests {
     }
 
     impl Screen {
-        async fn open(st: &Arc<AppState>, server: &TestServer, attempt: u32) -> Self {
-            let req = serde_json::json!({ "host": "127.0.0.1", "port": server.port, "username": "u", "auth": "password", "password": "p" });
+        async fn open(st: &Arc<AppState>, server: &TestServer, attempt: u32, encoding: &str) -> Self {
+            let req = serde_json::json!({ "host": "127.0.0.1", "port": server.port, "username": "u", "auth": "password", "password": "p", "encoding": encoding });
             let shown = Arc::new(PMutex::new(Vec::new()));
             let (out, prompts) = (shown.clone(), st.prompts.clone());
             let on_data = Channel::new(move |b| {
@@ -1166,7 +1208,7 @@ mod flow_tests {
             self.drawn = n;
         }
         async fn typed(&self, s: &str) {
-            write_pane(&self.st, "p", s.as_bytes()).await.unwrap();
+            write_pane(&self.st, "p", s).await.unwrap();
         }
         /// waits until nothing more comes
         async fn quiet(&self) -> usize {
@@ -1188,12 +1230,33 @@ mod flow_tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn korean_on_a_server_with_euc_kr() {
+        let (st, server) = (crate::e2e::state(), testserver::start(0).await);
+        let screen = Screen::open(&st, &server, 1, "euc-kr").await;
+        assert!(server.seen.env.lock().iter().all(|(name, _)| name != "LANG"), "UTF-8 is not what this server speaks");
+        screen.typed("han\r").await;
+        soon("the answer", || screen.end().ends_with("한글\r\n$ ")).await;
+        screen.typed("ls 한글🐱\r").await;
+        soon("what was typed", || server.seen.typed.lock().ends_with(b"ls \xc7\xd1\xb1\xdb?\r")).await;
+        // the user finds out that it was UTF-8 after all, or the other way round
+        soon("the prompt", || screen.end().ends_with("\r\n$ ")).await;
+        set_charset(&st, "p", Charset::Utf8).unwrap();
+        screen.typed("han\r").await;
+        soon("the bytes as they are", || screen.shown.lock().ends_with(b"han\r\n\xc7\xd1\xb1\xdb\r\n$ ")).await;
+        screen.typed("한").await;
+        soon("UTF-8", || server.seen.typed.lock().ends_with("한".as_bytes())).await;
+        close_pane(&st, "p").await;
+        assert_eq!(set_charset(&st, "p", Charset::EucKr).unwrap_err().code, "NOT_CONNECTED");
+        std::fs::remove_dir_all(&st.store.data_dir).ok();
+    }
+
     /// Up to 1.3.0 TAC took everything that the server sent, as fast as it came, and the window had to keep what it
     /// could not draw yet.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn output_without_an_end_waits_for_the_screen() {
         let (st, server) = (crate::e2e::state(), testserver::start(0).await);
-        let mut screen = Screen::open(&st, &server, 1).await;
+        let mut screen = Screen::open(&st, &server, 1, "").await;
         screen.typed("flood\r").await;
         soon("output", || screen.len() > MOST).await;
         let n = screen.quiet().await;
@@ -1213,7 +1276,7 @@ mod flow_tests {
         let s = st.clone();
         tokio::spawn(async move {
             for key in ["\x03", "done"] {
-                write_pane(&s, "p", key.as_bytes()).await.unwrap();
+                write_pane(&s, "p", key).await.unwrap();
             }
         });
         let end = Instant::now() + Duration::from_secs(20);
@@ -1232,7 +1295,7 @@ mod flow_tests {
         screen.typed("flood\r").await;
         soon("output", || screen.len() > screen.drawn + MOST).await;
         screen.quiet().await;
-        let screen = Screen::open(&st, &server, 2).await; // reconnect
+        let screen = Screen::open(&st, &server, 2, "").await; // reconnect
         soon("the old connection goes away", || server.seen.open.load(Ordering::SeqCst) == 1).await;
         screen.typed("flood\r").await;
         soon("output", || screen.len() > MOST).await;

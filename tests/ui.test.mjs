@@ -248,6 +248,23 @@ test("the session form keeps, replaces or deletes the saved passphrase", async (
   assert.equal(await saved((v) => click(byText(v.host, ".seg button", "비밀번호"))), "", "a session without a key keeps none");
 });
 
+test("the session form keeps and changes the character encoding", async () => {
+  const saved = async (encoding, button) => {
+    core.calls.length = 0;
+    core.handlers = { session_save: () => ({ id: "s1" }) };
+    const v = await render(h(SessionDialog, { initial: { ...session, encoding }, groups: [], secretsSupported: true, onClose() {}, onSaved() {} }));
+    if (button) await click(byText(v.host, ".seg button", button));
+    await act(async () => v.host.querySelector(".modal").requestSubmit());
+    await settle();
+    await v.unmount();
+    return calls("session_save")[0].input.encoding;
+  };
+  assert.equal(await saved(undefined), "");
+  assert.equal(await saved("euc-kr"), "euc-kr", "kept");
+  assert.equal(await saved("", "EUC-KR"), "euc-kr");
+  assert.equal(await saved("euc-kr", "UTF-8"), "");
+});
+
 test("a password in the quick connect address is refused, not stored", () => {
   for (const s of ["root:secret@10.0.0.1", "ssh root:se@cret@10.0.0.1 -p 22", ":x@h"]) {
     assert.equal(hasPassword(s), true, s);

@@ -21,6 +21,9 @@ pub struct SessionInfo {
     pub key_path: Option<String>,
     pub group: String,
     pub description: String,
+    /// "" (UTF-8) | "euc-kr"
+    #[serde(default)]
+    pub encoding: String,
     #[serde(default)]
     pub has_password: bool,
     #[serde(default)]
@@ -40,6 +43,8 @@ pub struct SessionInput {
     pub key_path: Option<String>,
     pub group: String,
     pub description: String,
+    #[serde(default)]
+    pub encoding: String,
     /// None = keep existing, Some("") = clear, Some(x) = store x
     pub password: Option<String>,
     pub passphrase: Option<String>,
@@ -95,6 +100,16 @@ impl Store {
         if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 1 && conn.execute_batch("VACUUM").is_ok() {
             let _ = conn.execute_batch("PRAGMA user_version=1");
         }
+        // since 1.4.0. Older versions go on working with the file: they do not look at this column.
+        let known = "SELECT count(*) FROM pragma_table_info('sessions') WHERE name='encoding'";
+        if conn.query_row(known, [], |r| r.get::<_, i64>(0))? == 0 {
+            if let Err(e) = conn.execute_batch("ALTER TABLE sessions ADD COLUMN encoding TEXT NOT NULL DEFAULT ''") {
+                // another TAC that started at the same moment may have been faster
+                if conn.query_row(known, [], |r| r.get::<_, i64>(0))? == 0 {
+                    return Err(e.into());
+                }
+            }
+        }
         scrub(&conn); // also what the last run could not finish
         Ok(Self { conn: Mutex::new(conn), data_dir: data_dir.to_path_buf() })
     }
@@ -103,7 +118,7 @@ impl Store {
         let c = self.conn.lock();
         let mut st = c.prepare(
             "SELECT id,name,host,port,username,auth,key_path,grp,description,
-                    password_blob IS NOT NULL, passphrase_blob IS NOT NULL
+                    password_blob IS NOT NULL, passphrase_blob IS NOT NULL, encoding
              FROM sessions ORDER BY grp COLLATE NOCASE, sort, name COLLATE NOCASE",
         )?;
         let rows = st.query_map([], row_to_info)?;
@@ -114,7 +129,7 @@ impl Store {
         let c = self.conn.lock();
         Ok(c.query_row(
             "SELECT id,name,host,port,username,auth,key_path,grp,description,
-                    password_blob IS NOT NULL, passphrase_blob IS NOT NULL
+                    password_blob IS NOT NULL, passphrase_blob IS NOT NULL, encoding
              FROM sessions WHERE id=?1",
             [id],
             row_to_info,
@@ -165,10 +180,10 @@ impl Store {
         let group = clean_group(&s.group);
         let c = self.conn.lock();
         c.execute(
-            "INSERT INTO sessions (id,name,host,port,username,auth,key_path,grp,description)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+            "INSERT INTO sessions (id,name,host,port,username,auth,key_path,grp,description,encoding)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
              ON CONFLICT(id) DO UPDATE SET name=?2,host=?3,port=?4,username=?5,auth=?6,
-               key_path=?7,grp=?8,description=?9",
+               key_path=?7,grp=?8,description=?9,encoding=?10",
             params![
                 id,
                 s.name.trim(),
@@ -178,7 +193,8 @@ impl Store {
                 s.auth,
                 s.key_path.as_deref().map(str::trim).filter(|x| !x.is_empty()),
                 group,
-                s.description
+                s.description,
+                s.encoding
             ],
         )?;
         let secrets = pw_blob.is_some() || pp_blob.is_some();
@@ -202,8 +218,8 @@ impl Store {
         let c = self.conn.lock();
         // Credentials are copied as DPAPI blobs (same user, same PC) — never decrypted here.
         c.execute(
-            "INSERT INTO sessions (id,name,host,port,username,auth,key_path,grp,description,password_blob,passphrase_blob)
-             SELECT ?2, name || ' (복사본)', host,port,username,auth,key_path,grp,description,password_blob,passphrase_blob
+            "INSERT INTO sessions (id,name,host,port,username,auth,key_path,grp,description,encoding,password_blob,passphrase_blob)
+             SELECT ?2, name || ' (복사본)', host,port,username,auth,key_path,grp,description,encoding,password_blob,passphrase_blob
              FROM sessions WHERE id=?1",
             params![id, new_id],
         )?;
@@ -370,6 +386,7 @@ fn row_to_info(r: &rusqlite::Row) -> rusqlite::Result<SessionInfo> {
         description: r.get(8)?,
         has_password: r.get(9)?,
         has_passphrase: r.get(10)?,
+        encoding: r.get(11)?,
     })
 }
 
@@ -391,6 +408,7 @@ mod tests {
             key_path: None,
             group: "Lab".into(),
             description: String::new(),
+            encoding: "euc-kr".into(),
             password: None,
             passphrase: None,
         };
@@ -400,7 +418,8 @@ mod tests {
         assert!(all[0].has_password);
         assert_eq!(s.list_groups().unwrap(), vec!["Lab".to_string()]);
         let dup = s.duplicate_session(&id).unwrap();
-        assert!(s.get_session(&dup).unwrap().unwrap().name.contains("복사본"));
+        let copy = s.get_session(&dup).unwrap().unwrap();
+        assert!(copy.name.contains("복사본") && copy.encoding == "euc-kr");
         s.rename_group("Lab", "VMware").unwrap();
         assert!(s.list_sessions().unwrap().iter().all(|x| x.group == "VMware"));
         s.delete_group("VMware").unwrap();
@@ -428,6 +447,7 @@ mod tests {
             key_path: None,
             group: group.into(),
             description: String::new(),
+            encoding: "euc-kr".into(),
             password: None,
             passphrase: None,
         };
@@ -502,6 +522,26 @@ mod tests {
         let s = Store::open(&dir).unwrap();
         assert!(!has(&on_disk(&dir), &secret));
         assert_eq!(s.list_sessions().unwrap().len(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The file of 1.3.0 gets the new column, and 1.3.0 can still write to it afterwards.
+    #[test]
+    fn a_database_without_encodings_goes_on_working_in_both_versions() {
+        let (s, dir) = temp_store();
+        add(&s, "korean", "");
+        drop(s);
+        let old = Connection::open(dir.join("tac.db")).unwrap();
+        old.execute_batch("ALTER TABLE sessions DROP COLUMN encoding").unwrap();
+        let insert = "INSERT INTO sessions (id,name,host,port,username,auth,key_path,grp,description) VALUES (?1,?1,'h',22,'u','key','','','')";
+        old.execute(insert, ["before"]).unwrap();
+        for _ in 0..2 {
+            let s = Store::open(&dir).unwrap();
+            assert!(s.list_sessions().unwrap().iter().all(|x| x.encoding.is_empty()));
+        }
+        old.execute(insert, ["after"]).unwrap();
+        assert_eq!(Store::open(&dir).unwrap().list_sessions().unwrap().len(), 3);
+        drop(old);
         std::fs::remove_dir_all(dir).ok();
     }
 

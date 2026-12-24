@@ -70,6 +70,7 @@ fn req_pw(pw: Option<&str>) -> ConnectRequest {
         key_path: None,
         password: pw.map(String::from),
         passphrase: None,
+        encoding: None,
         save_password: false,
         allow_network_key: false,
     }
@@ -157,7 +158,7 @@ async fn open(st: &Arc<AppState>, id: &str, req: ConnectRequest, cols: u32, rows
 }
 
 async fn send(st: &Arc<AppState>, id: &str, s: &str) {
-    ssh::write_pane(st, id, s.as_bytes()).await.unwrap();
+    ssh::write_pane(st, id, s).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -444,7 +445,7 @@ async fn e2e_07_sftp_full() {
             tokio::time::sleep(Duration::from_millis(150)).await;
             let mark = format!("DURING_{i}_X");
             let t = Instant::now();
-            ssh::write_pane(&st2, "t", format!("echo {mark}\r").as_bytes()).await.unwrap();
+            ssh::write_pane(&st2, "t", &format!("echo {mark}\r")).await.unwrap();
             // the echoed command line contains the mark once; the output line a second time
             let end = Instant::now() + Duration::from_secs(5);
             while term2.text().matches(&mark).count() < 2 {
@@ -652,6 +653,7 @@ fn save(st: &Arc<AppState>, username: &str) -> String {
         key_path: None,
         group: String::new(),
         description: String::new(),
+        encoding: String::new(),
         password: None,
         passphrase: None,
     };
@@ -694,7 +696,7 @@ async fn e2e_10_close_while_connecting() {
     let (r, _) = first.await.unwrap();
     assert_eq!(r.err().expect("closed pane must not come alive").code, "CANCELLED");
     assert!(t.elapsed() < Duration::from_millis(400), "close must not wait for the server");
-    assert_eq!(ssh::write_pane(&st, "p", b"x").await.err().unwrap().code, "NOT_CONNECTED");
+    assert_eq!(ssh::write_pane(&st, "p", "x").await.err().unwrap().code, "NOT_CONNECTED");
 
     // reconnect (Ctrl+Shift+R) during a slow attempt
     let st2 = st.clone();

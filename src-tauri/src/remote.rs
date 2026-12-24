@@ -4,13 +4,14 @@
 //! place between two requests, and the second request ends up somewhere else. `Folder` closes that gap where the
 //! server lets us, see `Remote::hold`.
 
+use crate::charset::Charset;
 use futures_util::future::join_all;
 use futures_util::stream::{FuturesOrdered, StreamExt};
 use parking_lot::Mutex;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::{Limits, PendingWrite, SftpResult};
 use russh_sftp::client::{Config, RawSftpSession};
-use russh_sftp::protocol::{Data, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle, StatusCode};
+use russh_sftp::protocol::{Data, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle, SftpString, StatusCode};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -32,6 +33,8 @@ const MAX_PATH: usize = 4096;
 
 pub struct Remote {
     raw: Arc<RawSftpSession>,
+    /// how this server writes file names; everywhere else in TAC they are ordinary text
+    charset: Charset,
     read_len: u32,
     write_len: usize,
     posix_rename: bool,
@@ -50,7 +53,7 @@ pub struct Remote {
 
 impl Remote {
     /// `timeout_secs`: a reply that takes longer counts as an error.
-    pub async fn new<S>(stream: S, timeout_secs: u64) -> SftpResult<Self>
+    pub async fn new<S>(stream: S, timeout_secs: u64, charset: Charset) -> SftpResult<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -71,6 +74,7 @@ impl Remote {
             fsync: has("fsync@openssh.com", "1"),
             hardlink: has("hardlink@openssh.com", "1"),
             raw: Arc::new(raw),
+            charset,
             read_len,
             write_len,
             me: Mutex::new(None),
@@ -83,46 +87,60 @@ impl Remote {
         let _ = self.raw.close_session();
     }
 
+    pub fn charset(&self) -> Charset {
+        self.charset
+    }
+
+    /// A path in the server's own bytes.
+    fn name(&self, path: &str) -> SftpResult<SftpString> {
+        let bytes = self.charset.name(path).ok_or_else(|| SftpError::UnexpectedBehavior(format!("{path}: {NOT_IN_CHARSET}")))?;
+        Ok(SftpString::from(bytes.into_owned()))
+    }
+
+    fn first_name(&self, n: Name) -> SftpResult<String> {
+        n.files.first().map(|f| self.charset.text(f.filename.as_bytes())).ok_or_else(|| SftpError::UnexpectedBehavior("no file".into()))
+    }
+
     // ------------------------------------------------------------ requests by path
 
     pub async fn stat(&self, path: &str) -> SftpResult<FileAttributes> {
-        Ok(self.raw.stat(path).await?.attrs)
+        Ok(self.raw.stat(self.name(path)?).await?.attrs)
     }
     pub async fn lstat(&self, path: &str) -> SftpResult<FileAttributes> {
-        Ok(self.raw.lstat(path).await?.attrs)
+        Ok(self.raw.lstat(self.name(path)?).await?.attrs)
     }
     pub async fn real_path(&self, path: &str) -> SftpResult<String> {
-        first_name(self.raw.realpath(path).await?)
+        self.first_name(self.raw.realpath(self.name(path)?).await?)
     }
     pub async fn read_link(&self, path: &str) -> SftpResult<String> {
-        first_name(self.raw.readlink(path).await?)
+        self.first_name(self.raw.readlink(self.name(path)?).await?)
     }
     pub async fn mkdir(&self, path: &str) -> SftpResult<()> {
-        self.raw.mkdir(path, FileAttributes::empty()).await.map(drop)
+        self.raw.mkdir(self.name(path)?, FileAttributes::empty()).await.map(drop)
     }
     pub async fn remove_dir(&self, path: &str) -> SftpResult<()> {
-        self.raw.rmdir(path).await.map(drop)
+        self.raw.rmdir(self.name(path)?).await.map(drop)
     }
     pub async fn remove_file(&self, path: &str) -> SftpResult<()> {
-        self.raw.remove(path).await.map(drop)
+        self.raw.remove(self.name(path)?).await.map(drop)
     }
     /// Does not replace an existing file (OpenSSH makes sure of that, others mostly do too).
     pub async fn rename(&self, from: &str, to: &str) -> SftpResult<()> {
-        self.raw.rename(from, to).await.map(drop)
+        self.raw.rename(self.name(from)?, self.name(to)?).await.map(drop)
     }
     /// Puts `from` in the place of `to` in one step. `false`: this server cannot do that.
     pub async fn replace(&self, from: &str, to: &str) -> SftpResult<bool> {
         if !self.posix_rename {
             return Ok(false);
         }
-        self.raw.posix_rename(from, to).await.map(|_| true)
+        self.raw.posix_rename(self.name(from)?, self.name(to)?).await.map(|_| true)
     }
     /// Gives a file a second name. `false`: this server, file system or user cannot do that.
     pub async fn link(&self, from: &str, to: &str) -> SftpResult<bool> {
         if !self.hardlink {
             return Ok(false);
         }
-        match self.raw.hardlink(from, to).await {
+        match self.raw.hardlink(self.name(from)?, self.name(to)?).await {
             Ok(_) => Ok(true),
             Err(SftpError::Status(_)) => Ok(false),
             Err(e) => Err(e),
@@ -133,7 +151,7 @@ impl Remote {
         if !self.statvfs {
             return None;
         }
-        let s = self.raw.statvfs(dir).await.ok()?;
+        let s = self.raw.statvfs(self.name(dir).ok()?).await.ok()?;
         s.blocks_avail.checked_mul(s.fragment_size)
     }
 
@@ -141,7 +159,7 @@ impl Remote {
     pub async fn list(&self, path: &str) -> SftpResult<Vec<(String, FileAttributes)>> {
         let dir = {
             let _only = self.opening.lock().await;
-            let (raw, path) = (self.raw.clone(), path.to_string());
+            let (raw, path) = (self.raw.clone(), self.name(path)?);
             opened(self.raw.clone(), async move { raw.opendir(path).await }).await?
         };
         let mut out = Vec::new();
@@ -152,7 +170,7 @@ impl Remote {
                 Ok(n) => {
                     told += n.files.len();
                     bytes += n.files.iter().map(|f| f.filename.len()).sum::<usize>();
-                    out.extend(n.files.into_iter().map(|f| (f.filename.to_string(), f.attrs)).filter(|(n, _)| n != "." && n != ".."));
+                    out.extend(n.files.into_iter().map(|f| (self.charset.text(f.filename.as_bytes()), f.attrs)).filter(|(n, _)| n != "." && n != ".."));
                 }
                 Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => break,
                 Err(e) => return Err(e),
@@ -167,7 +185,7 @@ impl Remote {
 
     pub async fn open(&self, path: &str, flags: OpenFlags, mode: Option<u32>) -> SftpResult<OpenFile> {
         let attrs = FileAttributes { permissions: mode, ..FileAttributes::empty() };
-        let (raw, path) = (self.raw.clone(), path.to_string());
+        let (raw, path) = (self.raw.clone(), self.name(path)?);
         opened(self.raw.clone(), async move { raw.open(path, flags, attrs).await }).await
     }
 
@@ -440,6 +458,8 @@ fn proc_path(n: usize) -> String {
 /// `map_err` in sftp.rs recognises this text.
 pub const NOT_OUR_LINK: &str = "다른 사용자가 만든 링크라서 따라가지 않습니다";
 /// `map_err` in sftp.rs recognises this text too.
+pub const NOT_IN_CHARSET: &str = "이 서버의 문자 인코딩(EUC-KR)으로 적을 수 없는 이름입니다";
+/// `map_err` in sftp.rs recognises this text too.
 pub const CHANGED: &str = "다른 폴더나 링크로 바뀌었습니다";
 pub fn changed(path: &str) -> SftpError {
     SftpError::UnexpectedBehavior(format!("{path}: 작업하는 사이에 {CHANGED}. 새로 고침한 뒤 다시 시도하세요"))
@@ -457,10 +477,6 @@ fn lost<T>(r: &SftpResult<T>) -> SftpResult<()> {
 /// the file.
 fn told_nothing(e: &SftpError) -> bool {
     matches!(e, SftpError::Status(s) if matches!(s.status_code, StatusCode::OpUnsupported | StatusCode::PermissionDenied | StatusCode::Failure))
-}
-
-fn first_name(n: Name) -> SftpResult<String> {
-    n.files.first().map(|f| f.filename.to_string()).ok_or_else(|| SftpError::UnexpectedBehavior("no file".into()))
 }
 
 pub const TYPE_BITS: u32 = 0o170000;

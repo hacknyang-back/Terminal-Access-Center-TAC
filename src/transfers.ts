@@ -1,4 +1,4 @@
-import type { TransferEvent, TransferItem } from "./api";
+import { plain, type TransferEvent, type TransferItem } from "./api";
 
 export interface Transfer {
   id: string;
@@ -14,12 +14,15 @@ export interface Transfer {
   skipped: number;
   /** which files were skipped, and why (shown as a tooltip) */
   notes: string[];
-  /** what the user has to know: files that failed, or that were left on the server. Always shown, and never crowded out by skipped files */
+  /** files that failed. Always shown */
+  failed: string[];
+  /** what the user has to know or do, such as files that were left on the server. Always shown, before the failed ones */
   toKnow: string[];
 }
 
+/** One line for each: a name with a line break in it must not look like two. */
 const add = (list: string[], most: number, file: string, why: string) =>
-  list.length < most ? [...list, `${file}: ${why}`] : list.length === most ? [...list, "… (더 있습니다)"] : list;
+  list.length < most ? [...list, `${plain(file)}: ${plain(why.replace(/\s*[\r\n]\s*/g, " "))}`] : list.length === most ? [...list, "… (더 있습니다)"] : list;
 
 export function applyTransferEvent(t: Transfer, ev: TransferEvent): Transfer {
   switch (ev.type) {
@@ -28,7 +31,7 @@ export function applyTransferEvent(t: Transfer, ev: TransferEvent): Transfer {
     case "skipped":
       return { ...t, skipped: t.skipped + 1, notes: add(t.notes, 20, ev.file, ev.reason) };
     case "failed":
-      return { ...t, toKnow: add(t.toKnow, 200, ev.file, ev.error) };
+      return { ...t, failed: add(t.failed, 200, ev.file, ev.error) };
     case "note":
       return { ...t, toKnow: add(t.toKnow, 200, ev.file, ev.text) };
     case "finished":

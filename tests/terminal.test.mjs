@@ -169,6 +169,7 @@ test("pasted text cannot end the paste itself and go on as typed keys", async ()
 
 test("text that reads differently from what it is gets the warning", async () => {
   assert.equal((await paste("ls \u202egnp.x")).asked.dangerous, true);
+  assert.equal((await paste("rm a\u3164")).asked.dangerous, true, "a character that cannot be seen");
   assert.equal((await paste("echo 안녕 \t é 🐱")).asked, null);
 });
 
@@ -191,6 +192,44 @@ test("a paste shows what a server with EUC-KR will really get", async () => {
   p.term.on.data("한".normalize("NFD"));
   await tick(5);
   assert.equal(calls("ssh_write").at(-1).data, "한");
+  // Hanja that EUC-KR has twice, and other characters of it that NFC would exchange: whatever the server can write stays
+  // what it is, or "rm" would meet another file
+  const decoder = new TextDecoder("euc-kr");
+  let all = "";
+  for (let a = 0x81; a < 0xff; a++) for (let b = 0x41; b < 0xff; b++) all += decoder.decode(new Uint8Array([a, b])).replace(/\ufffd.?/, "");
+  assert.ok(all.length > 8000 && all.includes("\uf9e1") && all.normalize("NFC") !== all, `${all.length}`);
+  core.handlers.paste_preview = ({ text }) => [text, []];
+  assert.ok((await korean(all, true)).got === all);
+  p.term.on.data(all);
+  await tick(5);
+  assert.ok(calls("ssh_write").at(-1).data === all);
+});
+
+test("a paste is shown again if the connection comes up with another encoding meanwhile", async () => {
+  core.handlers.paste_preview = ({ text }) => [text.replaceAll("🐱", "_"), text.includes("🐱") ? ["🐱"] : []];
+  core.handlers.ssh_open = () => ({ host: "h", port: 22, username: "u", encoding: "euc-kr" });
+  const { p } = pane();
+  const shown = [];
+  const off = ui.onDialogs(async (stack) => {
+    const d = stack[0];
+    if (!d) return;
+    shown.push(d.text);
+    ui.popDialog(d);
+    if (shown.length === 1) await p.connect();
+    d.resolve(true);
+  });
+  await p.paste("cd /srv\nrm 보고서🐱\n");
+  off();
+  assert.deepEqual([shown, p.term.pasted], [["cd /srv\nrm 보고서🐱\n", "cd /srv\nrm 보고서_\n"], "cd /srv\nrm 보고서_\n"]);
+});
+
+test("a click that an old program could not understand is not sent as another one", async () => {
+  const { p } = pane();
+  await p.connect();
+  p.term.on.binary("\x1b[M !!");
+  p.term.on.binary("\x1b[M \xa0!");
+  await tick(5);
+  assert.deepEqual(calls("ssh_write").map((c) => c.data), ["\x1b[M !!"]);
 });
 
 test("links made by the server do not open anything", () => {

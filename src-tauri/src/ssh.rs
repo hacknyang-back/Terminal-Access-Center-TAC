@@ -844,7 +844,7 @@ const GO_ON: usize = MOST / 2;
 /// What a message to the user interface costs besides its content. The user interface counts the same (`MESSAGE` in
 /// terminal.ts). Otherwise a server that sends byte by byte could have a million messages waiting.
 const MESSAGE: usize = 1024;
-/// Output that comes in small parts right after each other is put together for this long.
+/// Output that comes in small parts right after each other is put together for this long. (Windows makes about 15 ms of it.)
 const GATHER: Duration = Duration::from_millis(4);
 
 impl Flow {

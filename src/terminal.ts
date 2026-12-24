@@ -6,7 +6,7 @@ import { SearchAddon } from "@xterm/addon-search";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { api, Channel, connectedWith, encodingOf, errCode, errMsg, toRequest, type Encoding, type PaneEvent, type Target } from "./api";
+import { api, Channel, connectedWith, encodingOf, errCode, errMsg, plain, toRequest, type Encoding, type PaneEvent, type Target } from "./api";
 import { InputQueue } from "./inputQueue";
 import { getSettings, onSettings, terminalThemes, updateSettings, type Settings } from "./settings";
 import { ui, toast } from "./ui";
@@ -51,6 +51,12 @@ export function withoutPasteMarks(text: string): string {
   }
   return out.join("");
 }
+
+/**
+ * Korean from macOS comes with its syllables taken apart (NFD): they are put together again. Not the characters that this
+ * would exchange for others: EUC-KR has many Hanja twice, once for each way to read them, and to a server these are different.
+ */
+const composed = (s: string) => s.replace(/[^\u2126\u212b\uf900-\ufaff]+/g, (x) => x.normalize("NFC"));
 
 export class PaneController {
   readonly id: string;
@@ -132,7 +138,11 @@ export class PaneController {
     });
 
     this.term.onData((d) => this.onInput(d));
-    this.term.onBinary((d) => this.onInput(d));
+    // Mouse reports of old programs. Beyond column 95 they are bytes that no text encoding would pass on as they are: a
+    // click that goes missing is better than one in another place.
+    this.term.onBinary((d) => {
+      if ([...d].every((c) => c < "\x80")) this.onInput(d);
+    });
     this.term.onResize(({ cols, rows }) => this.sendResize(cols, rows));
     this.term.onSelectionChange(() => {
       if (getSettings().copyOnSelect && this.term.hasSelection()) {
@@ -282,33 +292,35 @@ export class PaneController {
     await this.paste(text);
   }
 
-  async paste(text: string) {
-    if (!text) return;
-    // anything but TAB / CR / LF below 0x20, plus DEL and C1 controls, is suspicious; so is text that reads differently
-    // from what it is (turned direction)
-    // eslint-disable-next-line no-control-regex
-    const dangerous = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]/.test(text);
+  async paste(copied: string) {
+    if (!copied) return;
+    // control characters other than TAB / CR / LF are suspicious; so is text that reads differently from what it is
+    const visible = copied.replace(/\r/g, "");
+    const dangerous = plain(visible, true) !== visible;
     // The shell takes a paste as text, not as typed keys, until it sees this mark: text must not bring its own.
-    text = withoutPasteMarks(text);
-    let missing: string[] = [];
-    if (this.encoding === "euc-kr") {
-      // text from macOS comes with Korean syllables taken apart (NFD): those are put together again
-      [text, missing] = await api.pastePreview(text.normalize("NFC"), this.encoding);
+    const clean = withoutPasteMarks(copied);
+    for (;;) {
+      const encoding = this.encoding;
+      let text = clean;
+      let missing: string[] = [];
+      if (encoding === "euc-kr") [text, missing] = await api.pastePreview(composed(text), encoding);
+      let end = text.length;
+      while (end > 0 && (text[end - 1] === "\n" || text[end - 1] === "\r")) end--;
+      const line = text.slice(0, end);
+      const multiline = /\r|\n/.test(line);
+      const ask = getSettings().confirmMultilinePaste;
+      // one copied line often ends with a line break, and that would run it right away: Enter stays with the user
+      if (!multiline && ask) text = line;
+      if (!text) return;
+      if (dangerous || missing.length > 0 || (multiline && ask)) {
+        const ok = await ui.confirmPaste(text, dangerous, missing);
+        if (!ok) return this.term.focus();
+      }
+      // connected meanwhile to a server that writes in another way: it would get something else than what was shown
+      if (this.encoding !== encoding) continue;
+      this.term.paste(text); // handles bracketed-paste mode and newline normalisation
+      return this.term.focus();
     }
-    let end = text.length;
-    while (end > 0 && (text[end - 1] === "\n" || text[end - 1] === "\r")) end--;
-    const line = text.slice(0, end);
-    const multiline = /\r|\n/.test(line);
-    const ask = getSettings().confirmMultilinePaste;
-    // one copied line often ends with a line break, and that would run it right away: Enter stays with the user
-    if (!multiline && ask) text = line;
-    if (!text) return;
-    if (dangerous || missing.length > 0 || (multiline && ask)) {
-      const ok = await ui.confirmPaste(text, dangerous, missing);
-      if (!ok) return this.term.focus();
-    }
-    this.term.paste(text); // handles bracketed-paste mode and newline normalisation
-    this.term.focus();
   }
 
   /** From now on, for this pane and what is opened from it. What is on the screen stays as it is. */
@@ -327,7 +339,7 @@ export class PaneController {
 
   private onInput(d: string) {
     if (this.status === "connected") {
-      this.input.push(this.encoding === "euc-kr" ? d.normalize("NFC") : d);
+      this.input.push(this.encoding === "euc-kr" ? composed(d) : d);
     } else if (this.status === "disconnected" && (d === "\r" || d === "\n")) {
       this.connect();
     }

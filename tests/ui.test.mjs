@@ -205,11 +205,14 @@ test("what is left on the server is shown, whatever else happened and however it
     const ch = calls("sftp_transfer").at(-1).onEvent;
     await act(async () => {
       for (let i = 0; i < 100; i++) ch.onmessage({ type: "skipped", file: `/srv/${i}`, reason: "이미 있음" });
+      for (let i = 0; i < 300; i++) ch.onmessage({ type: "failed", file: `/srv/x${i}\n/srv/b: 전송 완료`, error: "권한이\n없습니다" });
       ch.onmessage({ type: "note", file: "/srv/.a.\u202e.tacpart", text: "직접 지우세요" });
       ch.onmessage({ type: "finished", bytes: 0, seconds: 1, ...end });
     });
     await settle();
-    assert.equal(v.host.querySelector(".xfers-list .xfer-notes").textContent, "/srv/.a.\ufffd.tacpart: 직접 지우세요");
+    const lines = v.host.querySelector(".xfers-list .xfer-notes").textContent.split("\n");
+    assert.deepEqual(lines.slice(0, 2), ["/srv/.a.\ufffd.tacpart: 직접 지우세요", "/srv/x0\ufffd/srv/b: 전송 완료: 권한이 없습니다"]);
+    assert.equal(lines.length, 202, "one line for each, and an end");
     await click(byText(v.host, ".xfers-head button", "완료 항목 지우기"));
   }
   await v.unmount();

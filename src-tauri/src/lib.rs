@@ -670,6 +670,24 @@ mod tests {
         std::fs::remove_dir_all(&st.store.data_dir).ok();
     }
 
+    /// What the user chose for the tab, or else what the session says now, or else what it said before it was deleted.
+    #[test]
+    fn who_decides_how_the_server_writes() {
+        let st = e2e::state();
+        let s = serde_json::json!({ "name": "a", "host": "h", "port": 22, "username": "u", "auth": "password", "group": "", "description": "", "encoding": "euc-kr" });
+        let id = st.store.save_session(&serde_json::from_value(s).unwrap(), None, None).unwrap();
+        let of = |id: &str, tab: Option<&str>, before: Option<&str>| {
+            let r = serde_json::json!({ "sessionId": id, "host": "h", "username": "u", "auth": "password", "encoding": tab, "sessionEncoding": before });
+            ssh::resolve(&st, &serde_json::from_value(r).unwrap()).unwrap().charset.id()
+        };
+        assert_eq!(of(&id, None, Some("")), "euc-kr", "edited since the tab was opened");
+        assert_eq!(of(&id, Some(""), None), "utf-8");
+        assert_eq!(of("deleted", None, Some("euc-kr")), "euc-kr");
+        assert_eq!(of("deleted", Some(""), Some("euc-kr")), "utf-8");
+        assert_eq!(of("deleted", None, None), "utf-8");
+        std::fs::remove_dir_all(&st.store.data_dir).ok();
+    }
+
     #[test]
     fn the_window_only_shows_tac() {
         let ok = |u: &str| is_tac(&u.parse().unwrap());

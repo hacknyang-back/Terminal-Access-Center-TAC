@@ -37,7 +37,7 @@ const stubs = {
         this.parser = { registerOscHandler() {} }; this.unicode = {}; this.buffer = { active: { cursorX: 0, cursorY: 0 } };
       }
       loadAddon() {} open() {} focus() {} dispose() {} attachCustomKeyEventHandler() {} hasSelection() { return false; }
-      onTitleChange() {} onBinary() {} onSelectionChange() {}
+      onTitleChange() {} onBinary(f) { this.on.binary = f; } onSelectionChange() {}
       onData(f) { this.on.data = f; } onResize(f) { this.on.resize = f; }
       // like the real one: later, and only then the callback. "stuck": a terminal that cannot keep up
       write(d, done) {

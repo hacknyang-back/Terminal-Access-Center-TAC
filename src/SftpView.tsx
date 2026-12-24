@@ -227,6 +227,7 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
       state: "running",
       skipped: 0,
       notes: [],
+      failed: [],
       toKnow: [],
     };
     runTransfer(t);
@@ -410,14 +411,14 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
                   {t.state === "running" ? (
                     <button className="btn small ghost" onClick={() => api.sftpCancel(t.id)}>취소</button>
                   ) : t.state !== "done" ? (
-                    <button className="btn small ghost" onClick={() => runTransfer({ ...t, id: uid("xfer"), state: "running", bytes: 0, skipped: 0, notes: [], toKnow: [], error: undefined })}>
+                    <button className="btn small ghost" onClick={() => runTransfer({ ...t, id: uid("xfer"), state: "running", bytes: 0, skipped: 0, notes: [], failed: [], toKnow: [], error: undefined })}>
                       재시도
                     </button>
                   ) : (
                     <span />
                   )}
                 </div>
-                {t.toKnow.length > 0 && <div className={"xfer-notes" + (t.state === "failed" ? "" : " muted")}>{plain(tildify(t.toKnow.join("\n")), true)}</div>}
+                {t.toKnow.length + t.failed.length > 0 && <div className={"xfer-notes" + (t.state === "failed" ? "" : " muted")}>{plain(tildify([...t.toKnow, ...t.failed].join("\n")), true)}</div>}
               </Fragment>
             ))}
           </div>

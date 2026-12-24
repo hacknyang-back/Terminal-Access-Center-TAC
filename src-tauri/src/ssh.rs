@@ -565,6 +565,23 @@ enum Proof {
     Password,
 }
 
+/// NEED_PASSPHRASE: the user has to type one, or another one.
+fn open_key(path: &std::path::Path, passphrase: Option<&str>) -> CmdResult<russh::keys::PrivateKey> {
+    use russh::keys::{ssh_key, Error};
+    // PuTTY's own format (.ppk) reports it in a way of its own, with a type that the library does not show
+    let locked = |e: &Error| match e {
+        Error::KeyIsEncrypted => true,
+        Error::SshKey(ssh_key::Error::Ppk(e)) => format!("{e:?}") == "Encrypted",
+        _ => false,
+    };
+    match russh::keys::load_secret_key(path, passphrase) {
+        Ok(k) => Ok(k),
+        Err(e) if locked(&e) => Err(CmdError::new("NEED_PASSPHRASE", format!("키 암호가 필요합니다: {}", path.display()))),
+        Err(e) if passphrase.is_some() => Err(CmdError::new("NEED_PASSPHRASE", format!("키를 열 수 없습니다 (암호가 틀렸을 수 있음): {e}"))),
+        Err(e) => Err(CmdError::new("KEY_ERROR", format!("키 파일을 읽을 수 없습니다: {}: {e}", path.display()))),
+    }
+}
+
 async fn authenticate(handle: &mut SshHandle, r: &mut Resolved) -> CmdResult<Proof> {
     let user = r.username.clone();
 
@@ -585,27 +602,13 @@ async fn authenticate(handle: &mut SshHandle, r: &mut Resolved) -> CmdResult<Pro
     let mut key_err: Option<CmdError> = None;
     for path in &key_paths {
         let explicit = r.auth == "key";
-        let key = match russh::keys::load_secret_key(path, r.passphrase.as_deref()) {
+        let key = match open_key(path, r.passphrase.as_deref()) {
             Ok(k) => k,
-            Err(russh::keys::Error::KeyIsEncrypted) => {
-                if explicit {
-                    return Err(CmdError::new("NEED_PASSPHRASE", format!("키 암호가 필요합니다: {}", path.display())));
-                }
-                continue; // auto mode: silently skip encrypted default keys
+            Err(e) if explicit => {
+                r.passphrase = None; // a wrong one must be re-asked, not cached
+                return Err(e);
             }
-            Err(e) => {
-                if explicit {
-                    let msg = if r.passphrase.is_some() {
-                        format!("키를 열 수 없습니다 (암호가 틀렸을 수 있음): {e}")
-                    } else {
-                        format!("키 파일을 읽을 수 없습니다: {}: {e}", path.display())
-                    };
-                    // wrong passphrase must be re-asked, not cached
-                    r.passphrase = None;
-                    return Err(CmdError::new(if msg.contains("암호") { "NEED_PASSPHRASE" } else { "KEY_ERROR" }, msg));
-                }
-                continue;
-            }
+            Err(_) => continue, // auto mode: silently skip encrypted default keys
         };
         let hash = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
         match handle.authenticate_publickey(user.clone(), PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await {
@@ -1136,6 +1139,45 @@ mod tests {
     }
 
     /// Two sessions on one account with different encrypted keys must not get each other's key passphrase.
+    /// Sessions of PuTTY bring their keys along. (Example keys of the ssh-key library: everybody knows them.)
+    #[test]
+    fn keys_of_putty_are_opened_and_ask_for_their_passphrase() {
+        const PLAIN: &str = "PuTTY-User-Key-File-3: ssh-ed25519\n\
+            Encryption: none\n\
+            Comment: user@example.com\n\
+            Public-Lines: 2\n\
+            AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XF\n\
+            Sqti\n\
+            Private-Lines: 1\n\
+            AAAAILYGwiLRDBba4WxwpNRRc0cuxhfgXGVpINJuVsCPtZHt\n\
+            Private-MAC: 94140d0344fad6aa1bf7b71e9c93db11ccac8a232f8a51e11c024869d608c82d\n";
+        const LOCKED: &str = "PuTTY-User-Key-File-3: ssh-ed25519\n\
+            Encryption: aes256-cbc\n\
+            Comment: user@example.com\n\
+            Public-Lines: 2\n\
+            AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XF\n\
+            Sqti\n\
+            Key-Derivation: Argon2id\n\
+            Argon2-Memory: 8192\n\
+            Argon2-Passes: 34\n\
+            Argon2-Parallelism: 1\n\
+            Argon2-Salt: 63d1d43f7bf7700720496646a2f5ec17\n\
+            Private-Lines: 1\n\
+            DyWtExZ3dxFutnb12tIwXBC6kWdozrvP+r6faHKBGDb4+qEar9XBiC0BmGySMHUi\n\
+            Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n";
+        let path = std::env::temp_dir().join(format!("tac-암호-{}.ppk", uuid::Uuid::new_v4()));
+        let open = |text: &str, passphrase| {
+            std::fs::write(&path, text.replace('\n', "\r\n")).unwrap();
+            open_key(&path, passphrase).map(|k| k.algorithm().to_string()).map_err(|e| e.code)
+        };
+        assert_eq!(open(PLAIN, None).as_deref(), Ok("ssh-ed25519"));
+        assert_eq!(open(LOCKED, None), Err("NEED_PASSPHRASE"));
+        assert_eq!(open(LOCKED, Some("wrong")), Err("NEED_PASSPHRASE"));
+        assert_eq!(open(LOCKED, Some("123")).as_deref(), Ok("ssh-ed25519"));
+        assert_eq!(open("no key", None), Err("KEY_ERROR"), "whatever the name of the file is");
+        std::fs::remove_file(path).ok();
+    }
+
     #[test]
     fn a_passphrase_belongs_to_its_key() {
         let st = crate::e2e::state();

@@ -427,6 +427,7 @@ fn scan(kind: &str, path: &str) -> CmdResult<import::ImportPreview> {
                 .map_err(|e| CmdError::new("NOT_FOUND", format!("config 파일을 읽을 수 없습니다: {e}")))?;
             Ok(import::parse_ssh_config(&import::decode_text(&bytes), path))
         }
+        "putty" => import::scan_putty().ok_or_else(|| CmdError::new("NOT_FOUND", "이 PC의 이 사용자에게 저장된 PuTTY 세션이 없습니다")),
         _ => Err(CmdError::new("BAD_REQUEST", "알 수 없는 형식")),
     }
 }

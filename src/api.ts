@@ -254,7 +254,7 @@ export const api = {
   localRemove: (paths: string[]) => invoke<void>("local_remove", { paths }),
 
   importDefaults: () => invoke<{ xshell: string[]; sshConfig?: string | null }>("import_defaults"),
-  importScan: (kind: "xshell" | "openssh", path: string) =>
+  importScan: (kind: "xshell" | "putty" | "openssh", path: string) =>
     invoke<{ items: ImportItem[]; warnings: string[]; source: string }>("import_scan", { kind, path }),
   importApply: (items: ImportItem[], skipDuplicates: boolean) =>
     invoke<{ added: number; skipped: number; failed: string[] }>("import_apply", { items, skipDuplicates }),

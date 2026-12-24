@@ -4,8 +4,10 @@ import { api, errMsg, plain, tildify, untildify, type ImportItem } from "./api";
 import { Modal } from "./Dialogs";
 import { toast } from "./ui";
 
+type Kind = "xshell" | "putty" | "openssh";
+
 export function ImportDialog(props: { onClose: () => void; onDone: () => void }) {
-  const [kind, setKind] = useState<"xshell" | "openssh">("xshell");
+  const [kind, setKind] = useState<Kind>("xshell");
   const [path, setPath] = useState("");
   const [defaults, setDefaults] = useState<{ xshell: string[]; sshConfig?: string | null }>({ xshell: [] });
   const [items, setItems] = useState<ImportItem[] | null>(null);
@@ -21,11 +23,11 @@ export function ImportDialog(props: { onClose: () => void; onDone: () => void })
     });
   }, []);
 
-  const switchKind = (k: "xshell" | "openssh") => {
+  const switchKind = (k: Kind) => {
     setKind(k);
     setItems(null);
     setError("");
-    setPath(tildify(k === "xshell" ? (defaults.xshell[0] ?? "") : (defaults.sshConfig ?? "")));
+    setPath(tildify({ xshell: defaults.xshell[0], openssh: defaults.sshConfig, putty: "" }[k] ?? ""));
   };
 
   const browse = async () => {
@@ -70,34 +72,39 @@ export function ImportDialog(props: { onClose: () => void; onDone: () => void })
           {items ? (
             <button type="submit" className="btn primary" disabled={checked.size === 0}>{checked.size}개 가져오기</button>
           ) : (
-            <button type="submit" className="btn primary" disabled={!path.trim()}>미리보기</button>
+            <button type="submit" className="btn primary" disabled={kind !== "putty" && !path.trim()}>미리보기</button>
           )}
         </>
       }
     >
       <div className="seg">
         <button type="button" className={kind === "xshell" ? "on" : ""} onClick={() => switchKind("xshell")}>Xshell (.xsh)</button>
+        <button type="button" className={kind === "putty" ? "on" : ""} onClick={() => switchKind("putty")}>PuTTY</button>
         <button type="button" className={kind === "openssh" ? "on" : ""} onClick={() => switchKind("openssh")}>OpenSSH config</button>
       </div>
-      <label className="field">
-        <span>{kind === "xshell" ? "Sessions 폴더" : "config 파일"}</span>
-        <div className="row">
-          <input
-            value={path}
-            onChange={(e) => {
-              setPath(e.target.value);
-              setItems(null);
-            }}
-            placeholder={kind === "xshell" ? "문서\\NetSarang Computer\\7\\Xshell\\Sessions" : "~/.ssh/config"}
-            spellCheck={false}
-          />
-          <button type="button" className="btn" onClick={browse}>찾아보기</button>
-        </div>
-      </label>
+      {kind !== "putty" && (
+        <label className="field">
+          <span>{kind === "xshell" ? "Sessions 폴더" : "config 파일"}</span>
+          <div className="row">
+            <input
+              value={path}
+              onChange={(e) => {
+                setPath(e.target.value);
+                setItems(null);
+              }}
+              placeholder={kind === "xshell" ? "문서\\NetSarang Computer\\7\\Xshell\\Sessions" : "~/.ssh/config"}
+              spellCheck={false}
+            />
+            <button type="button" className="btn" onClick={browse}>찾아보기</button>
+          </div>
+        </label>
+      )}
       <div className="hint">
         {kind === "xshell"
           ? "이름, 호스트, 포트, 사용자, 폴더(그룹)를 가져옵니다. Xshell에 저장된 비밀번호와 키는 가져오지 않으며 첫 접속 때 다시 입력합니다."
-          : "Host, HostName, User, Port, IdentityFile을 가져옵니다. ProxyJump, ProxyCommand, Include, Match는 지원하지 않습니다."}
+          : kind === "putty"
+            ? "이 PC의 PuTTY에 저장된 세션을 읽어 이름, 호스트, 포트, 사용자, 키 파일(.ppk) 위치, 문자 인코딩을 가져옵니다. PuTTY의 설정은 바꾸지 않습니다."
+            : "Host, HostName, User, Port, IdentityFile을 가져옵니다. ProxyJump, ProxyCommand, Include, Match는 지원하지 않습니다."}
       </div>
       {error && <div className="form-error">{error}</div>}
       {items && (

@@ -1,7 +1,8 @@
-//! Import existing sessions from Xshell (.xsh) and OpenSSH config.
+//! Import existing sessions from Xshell (.xsh), PuTTY (registry) and OpenSSH config.
 //!
 //! Encrypted passwords stored by Xshell are deliberately NOT decrypted: the user re-enters them.
 
+use crate::charset::Charset;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -328,9 +329,264 @@ pub fn parse_ssh_config(text: &str, source: &str) -> ImportPreview {
     ImportPreview { items, warnings, source: source.into() }
 }
 
+// ---------------------------------------------------------------- PuTTY
+
+/// PuTTY writes the names of its sessions with "%20" and the like, in the character set of this Windows.
+fn putty_name(key: &str) -> String {
+    let mut out = Vec::with_capacity(key.len());
+    let mut rest = key;
+    while let Some(c) = rest.chars().next() {
+        let code = rest.strip_prefix('%').and_then(|r| r.get(..2)).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+        if let Some(byte) = code.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            out.push(byte);
+            rest = &rest[3..];
+        } else {
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|e| Charset::EucKr.text(e.as_bytes()))
+}
+
+/// One session of PuTTY. `text` and `number` look up its settings (empty / 0 if there is none).
+/// `None`: not a session but PuTTY's template for new ones.
+fn parse_putty(key: &str, text: impl Fn(&str) -> String, number: impl Fn(&str) -> u32) -> Option<Result<ImportItem, String>> {
+    let name = putty_name(key);
+    if name == "Default Settings" {
+        return None;
+    }
+    let protocol = text("Protocol");
+    if !protocol.is_empty() && !protocol.eq_ignore_ascii_case("ssh") {
+        return Some(Err(format!("{name}: {protocol} 프로토콜은 지원하지 않습니다 (SSH만 지원)")));
+    }
+    let mut notes = vec![];
+    // PuTTY takes "user@host" as the host too, and then this user is the one that counts
+    let typed = text("HostName");
+    let (user, host) = match typed.trim().rsplit_once('@') {
+        Some((user, host)) => (user.trim().to_string(), host.trim().to_string()),
+        None => (text("UserName").trim().to_string(), typed.trim().to_string()),
+    };
+    if host.is_empty() {
+        return Some(Err(format!("{name}: 호스트 정보가 없습니다")));
+    }
+    // "user:password@host" does not work in PuTTY, but some people write it down that way
+    let username = user.split(':').next().unwrap_or_default().to_string();
+    if username != user {
+        notes.push("사용자 이름에 비밀번호로 보이는 내용이 붙어 있어 이름만 가져왔습니다".into());
+    }
+    if username.is_empty() {
+        notes.push("사용자 이름이 없어 접속 시 입력이 필요합니다".into());
+    }
+    let mut key_path = Some(text("PublicKeyFile")).filter(|p| !p.trim().is_empty());
+    if let Some(p) = key_path.take_if(|p| is_network_path(p)) {
+        notes.push(format!("다른 컴퓨터에 있는 키 파일은 가져오지 않습니다: {p}. 필요하면 세션 편집에서 직접 지정하세요"));
+    }
+    let set = text("LineCodePage");
+    let mut encoding = String::new();
+    if set.contains("949") || set.to_lowercase().contains("euc-kr") {
+        encoding = "euc-kr".into();
+        notes.push("문자 인코딩: EUC-KR".into());
+    } else if !set.is_empty() && !set.to_lowercase().starts_with("utf-8") {
+        notes.push(format!("문자 집합 \"{set}\" 대신 UTF-8로 가져왔습니다. 한글이 깨지면 세션 편집에서 EUC-KR로 바꾸세요"));
+    }
+    if number("ProxyMethod") != 0 {
+        notes.push("프록시 설정은 지원하지 않습니다 (무시됨)".into());
+    }
+    if !text("PortForwardings").is_empty() {
+        notes.push("포트 포워딩은 지원하지 않습니다 (무시됨)".into());
+    }
+    if !text("RemoteCommand").is_empty() {
+        notes.push("접속할 때 실행하는 명령은 지원하지 않습니다 (무시됨)".into());
+    }
+    Some(Ok(ImportItem {
+        name,
+        host,
+        port: u16::try_from(number("PortNumber")).ok().filter(|p| *p != 0).unwrap_or(22),
+        username,
+        auth: if key_path.is_some() { "key".into() } else { "password".into() },
+        key_path,
+        group: "PuTTY".into(),
+        encoding,
+        source: "PuTTY".into(),
+        notes,
+    }))
+}
+
+/// `None`: there are no sessions of PuTTY on this PC.
+#[cfg(not(windows))]
+pub fn scan_putty() -> Option<ImportPreview> {
+    None
+}
+#[cfg(windows)]
+pub fn scan_putty() -> Option<ImportPreview> {
+    let root = registry::Key::current_user().open(r"Software\SimonTatham\PuTTY\Sessions")?;
+    Some(putty_sessions(&root))
+}
+#[cfg(windows)]
+fn putty_sessions(root: &registry::Key) -> ImportPreview {
+    let (mut items, mut warnings) = (vec![], vec![]);
+    for key in root.names() {
+        let Some(s) = root.open(&key) else {
+            warnings.push(format!("{}: 읽을 수 없습니다", putty_name(&key)));
+            continue;
+        };
+        match parse_putty(&key, |v| s.text(v).unwrap_or_default(), |v| s.number(v).unwrap_or_default()) {
+            Some(Ok(it)) => items.push(it),
+            Some(Err(w)) => warnings.push(w),
+            None => {}
+        }
+    }
+    items.sort_by_key(|i| i.name.to_lowercase());
+    ImportPreview { items, warnings, source: "PuTTY".into() }
+}
+
+/// Reads the registry. There is nothing here that could write to it.
+#[cfg(windows)]
+mod registry {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::*;
+
+    pub struct Key(pub HKEY);
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            unsafe { RegCloseKey(self.0) }; // does nothing for HKEY_CURRENT_USER
+        }
+    }
+
+    pub fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    impl Key {
+        pub fn current_user() -> Key {
+            Key(HKEY_CURRENT_USER)
+        }
+
+        pub fn open(&self, path: &str) -> Option<Key> {
+            let mut key = null_mut();
+            let r = unsafe { RegOpenKeyExW(self.0, wide(path).as_ptr(), 0, KEY_READ, &mut key) };
+            (r == ERROR_SUCCESS).then_some(Key(key))
+        }
+
+        /// the keys below this one
+        pub fn names(&self) -> Vec<String> {
+            let mut out = vec![];
+            loop {
+                let mut name = [0u16; 256]; // Windows allows 255
+                let mut len = name.len() as u32;
+                let r = unsafe { RegEnumKeyExW(self.0, out.len() as u32, name.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut()) };
+                if r != ERROR_SUCCESS {
+                    return out;
+                }
+                out.push(String::from_utf16_lossy(&name[..len as usize]));
+            }
+        }
+
+        pub fn text(&self, value: &str) -> Option<String> {
+            let mut buf = vec![0u16; 4096]; // more than any path or host
+            let mut bytes = (buf.len() * 2) as u32;
+            let r = unsafe { RegGetValueW(self.0, null(), wide(value).as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr().cast(), &mut bytes) };
+            if r != ERROR_SUCCESS {
+                return None;
+            }
+            buf.truncate(bytes as usize / 2);
+            let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..end]))
+        }
+
+        pub fn number(&self, value: &str) -> Option<u32> {
+            let (mut n, mut bytes) = (0u32, 4u32);
+            let r = unsafe { RegGetValueW(self.0, null(), wide(value).as_ptr(), RRF_RT_REG_DWORD, null_mut(), (&mut n as *mut u32).cast(), &mut bytes) };
+            (r == ERROR_SUCCESS).then_some(n)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn putty(key: &str, values: &[(&str, &str)]) -> Option<Result<ImportItem, String>> {
+        let get = |v: &str| values.iter().find(|(k, _)| *k == v).map(|(_, x)| x.to_string()).unwrap_or_default();
+        parse_putty(key, get, |v| get(v).parse().unwrap_or(0))
+    }
+
+    #[test]
+    fn putty_sessions_are_read() {
+        let it = putty(
+            "%EC%9B%B9%20%EC%84%9C%EB%B2%84",
+            &[("HostName", "10.0.0.5"), ("PortNumber", "2222"), ("Protocol", "ssh"), ("UserName", "moon"), ("PublicKeyFile", r"C:\keys\lab.ppk"), ("LineCodePage", "UTF-8")],
+        );
+        let it = it.unwrap().unwrap();
+        assert_eq!((it.name.as_str(), it.host.as_str(), it.port, it.username.as_str()), ("웹 서버", "10.0.0.5", 2222, "moon"));
+        assert_eq!((it.auth.as_str(), it.key_path.as_deref(), it.encoding.as_str()), ("key", Some(r"C:\keys\lab.ppk"), ""));
+        assert!(it.notes.is_empty(), "{:?}", it.notes);
+
+        // the user can be part of the host; the character set of older Korean servers
+        let it = putty("old", &[("HostName", "root@lab@h"), ("UserName", "other"), ("LineCodePage", "CP949"), ("ProxyMethod", "3")]).unwrap().unwrap();
+        assert_eq!((it.host.as_str(), it.username.as_str(), it.port, it.auth.as_str(), it.encoding.as_str()), ("h", "root@lab", 22, "password", "euc-kr"));
+        assert!(it.notes.iter().any(|n| n.contains("프록시")));
+
+        let it = putty("x", &[("HostName", "root:secret@h"), ("LineCodePage", "Win1252 (Western)")]).unwrap().unwrap();
+        assert_eq!((it.username.as_str(), it.encoding.as_str()), ("root", ""));
+        assert!(it.notes.iter().any(|n| n.contains("Win1252")) && !format!("{it:?}").contains("secret"), "{it:?}");
+    }
+
+    #[test]
+    fn what_is_no_ssh_session_of_putty_is_left_out() {
+        assert!(putty("Default%20Settings", &[("HostName", "h")]).is_none());
+        assert!(putty("t", &[("HostName", "h"), ("Protocol", "telnet")]).unwrap().unwrap_err().contains("telnet"));
+        assert!(putty("e", &[("Protocol", "ssh")]).unwrap().unwrap_err().starts_with("e: "));
+        // opening it would log in to that computer
+        let it = putty("n", &[("HostName", "h"), ("PublicKeyFile", r"\\evil\s\id.ppk")]).unwrap().unwrap();
+        assert_eq!((it.key_path, it.auth.as_str()), (None, "password"));
+        assert!(it.notes.iter().any(|n| n.contains("다른 컴퓨터")));
+    }
+
+    #[test]
+    fn names_as_putty_writes_them() {
+        for (key, name) in [("a%20b", "a b"), ("100%25", "100%"), ("%C7%D1%B1%DB", "한글"), ("%2", "%2"), ("%zz", "%zz"), ("%한글", "%한글"), ("%", "%"), ("한%20글", "한 글"), ("%2Ehidden", ".hidden")] {
+            assert_eq!(putty_name(key), name, "{key}");
+        }
+    }
+
+    /// The real functions of Windows, on a registry file of the test: the one of the user is not touched.
+    #[cfg(windows)]
+    #[test]
+    fn putty_sessions_from_a_registry() {
+        use registry::{wide, Key};
+        use windows_sys::Win32::System::Registry::*;
+        let file = std::env::temp_dir().join(format!("tac-test-{}.hiv", uuid::Uuid::new_v4()));
+        let mut root = std::ptr::null_mut();
+        let r = unsafe { RegLoadAppKeyW(wide(&file.to_string_lossy()).as_ptr(), &mut root, KEY_ALL_ACCESS, 0, 0) };
+        assert_eq!(r, 0);
+        let root = Key(root);
+        let set = |key: &str, name: &str, kind: u32, data: &[u8]| {
+            let r = unsafe { RegSetKeyValueW(root.0, wide(key).as_ptr(), wide(name).as_ptr(), kind, data.as_ptr().cast(), data.len() as u32) };
+            assert_eq!(r, 0);
+        };
+        let text = |key: &str, name: &str, v: &str| set(key, name, REG_SZ, &wide(v).iter().flat_map(|u| u.to_le_bytes()).collect::<Vec<_>>());
+        for i in 0..20 {
+            text(&format!("lab%20{i:02}"), "HostName", &format!("10.0.0.{i}"));
+        }
+        text("lab%2007", "UserName", "사용자");
+        set("lab%2007", "PortNumber", REG_DWORD, &2222u32.to_le_bytes());
+        set("lab%2008", "PortNumber", REG_SZ, &wide("22").iter().flat_map(|u| u.to_le_bytes()).collect::<Vec<_>>()); // not a number
+        text("lab%2009", "HostName", &"x".repeat(100_000));
+        text("Default%20Settings", "HostName", "h");
+        let p = putty_sessions(&root);
+        assert_eq!(p.items.len(), 19);
+        let it = p.items.iter().find(|i| i.name == "lab 07").unwrap();
+        assert_eq!((it.host.as_str(), it.port, it.username.as_str()), ("10.0.0.7", 2222, "사용자"));
+        assert_eq!(p.items.iter().find(|i| i.name == "lab 08").unwrap().port, 22);
+        assert_eq!(p.warnings, ["lab 09: 호스트 정보가 없습니다"]);
+        drop(root);
+        for ext in ["", ".LOG1", ".LOG2"] {
+            std::fs::remove_file(format!("{}{ext}", file.display())).ok();
+        }
+    }
 
     #[test]
     fn key_files_on_other_computers_are_not_imported() {

@@ -399,6 +399,28 @@ test("the import preview shows the key file of each session", async () => {
   await v.unmount();
 });
 
+test("sessions of PuTTY are read without a path, and their encoding goes along", async () => {
+  const item = { name: "w", host: "h", port: 22, username: "u", auth: "password", keyPath: null, group: "PuTTY", encoding: "euc-kr", source: "PuTTY", notes: ["문자 인코딩: EUC-KR"] };
+  core.handlers = {
+    import_defaults: () => ({ xshell: [], sshConfig: null }),
+    import_scan: ({ kind }) => ({ items: kind === "putty" ? [item] : [], warnings: ["t: telnet 프로토콜은 지원하지 않습니다"], source: "" }),
+    import_apply: () => ({ added: 1, skipped: 0, failed: [] }),
+  };
+  const v = await render(h(ImportDialog, { onClose() {}, onDone() {} }));
+  await settle();
+  assert.ok(v.host.querySelector(".modal-foot .primary").disabled, "Xshell needs a folder");
+  await click(byText(v.host, ".seg button", "PuTTY"));
+  assert.ok(!v.host.querySelector(".modal .field input"), "nothing to fill in");
+  await act(async () => v.host.querySelector(".modal").requestSubmit());
+  await settle();
+  assert.match(byText(v.host, ".import-row", "u@h:22").textContent, /EUC-KR/);
+  assert.match(v.host.querySelector("details").textContent, /telnet/);
+  await act(async () => v.host.querySelector(".modal").requestSubmit());
+  await settle();
+  assert.equal(calls("import_apply")[0].items[0].encoding, "euc-kr");
+  await v.unmount();
+});
+
 test("what the server cannot tell or prevent is decided by the user, not by TAC", async () => {
   let events;
   core.handlers = { sftp_open: (a) => ((events = a.onEvent), { home: "/", start: "/", host: "h", username: "u" }), sftp_list: () => [], local_list: () => [] };

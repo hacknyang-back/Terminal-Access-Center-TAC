@@ -161,7 +161,7 @@ export function Sidebar(props: {
         },
       },
       "sep",
-      { label: "가져오기 (Xshell / OpenSSH)…", onClick: props.onImport },
+      { label: "가져오기 (Xshell / PuTTY / OpenSSH)…", onClick: props.onImport },
     ]);
   };
 

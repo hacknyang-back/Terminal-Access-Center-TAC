@@ -974,6 +974,13 @@ kbd {
   color: var(--accent);
   font-weight: 600;
 }
+.about {
+  max-height: 96px;
+  overflow: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
 .paste-preview {
   margin: 0;
   max-height: 240px;
@@ -1272,6 +1279,16 @@ kbd {
   height: 26px;
   padding: 0 6px 0 10px;
   font-size: 12px;
+}
+.xfer-notes {
+  max-height: 96px;
+  overflow: auto;
+  margin: 0 10px 6px 36px;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
+  -webkit-user-select: text;
 }
 .xfer-dir {
   color: var(--accent);

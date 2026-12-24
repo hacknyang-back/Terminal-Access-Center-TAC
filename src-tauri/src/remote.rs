@@ -45,6 +45,7 @@ pub struct Remote {
     hardlink: bool,
     /// our user id on the server, once it is known
     me: Mutex<Option<u32>>,
+    can_hold: tokio::sync::OnceCell<bool>,
     /// folders that are held right now, with their numbers on the server
     held: Mutex<HashMap<String, (Weak<OpenFile>, usize)>>,
     /// nobody else opens a folder while a new number is being looked for
@@ -69,7 +70,8 @@ impl Remote {
         }
         Ok(Self {
             posix_rename: has("posix-rename@openssh.com", "1"),
-            copies: has("copy-data", "1"),
+            // OpenSSH has both. Without the second one nobody would notice a full disk after the copy.
+            copies: has("copy-data", "1") && has("fsync@openssh.com", "1"),
             statvfs: has("statvfs@openssh.com", "2"),
             fsync: has("fsync@openssh.com", "1"),
             hardlink: has("hardlink@openssh.com", "1"),
@@ -78,6 +80,7 @@ impl Remote {
             read_len,
             write_len,
             me: Mutex::new(None),
+            can_hold: Default::default(),
             held: Default::default(),
             opening: Default::default(),
         })
@@ -89,6 +92,16 @@ impl Remote {
 
     pub fn charset(&self) -> Charset {
         self.charset
+    }
+
+    /// Can the server put one file in the place of another in one step?
+    pub fn replaces(&self) -> bool {
+        self.posix_rename
+    }
+
+    /// Does the server say whether everything is on its disk? If not, a full disk may only show when a file is closed.
+    pub fn syncs(&self) -> bool {
+        self.fsync
     }
 
     /// A path in the server's own bytes.
@@ -298,7 +311,8 @@ impl Remote {
     }
 
     /// Who we are on the server. Not guessed from the owner of the home folder: that may be somebody else. Linux tells;
-    /// elsewhere the owner of a file that we make in `dir` does.
+    /// elsewhere the owner of a file that we make does. In the home folder if possible: in `dir` nobody has agreed yet
+    /// that anything is written.
     pub async fn whoami(&self, dir: &str) -> Option<u32> {
         let known = *self.me.lock();
         if known.is_some() {
@@ -306,19 +320,27 @@ impl Remote {
         }
         let uid = match self.uid_from_proc().await {
             Some(uid) => Some(uid),
-            None => {
-                let probe = rjoin(dir, &format!(".tac.{}.tacpart", uuid::Uuid::new_v4().simple()));
-                let f = self.open(&probe, OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE, Some(0o600)).await.ok()?;
-                let uid = match f.stat().await {
-                    Ok(md) => md.uid,
-                    Err(_) => self.lstat(&probe).await.ok().and_then(|md| md.uid),
-                };
-                drop(f);
-                let _ = self.remove_file(&probe).await;
-                uid
-            }
+            None => match self.real_path(".").await {
+                Ok(home) if home != dir => match self.uid_from_file(&home).await {
+                    None => self.uid_from_file(dir).await,
+                    uid => uid,
+                },
+                _ => self.uid_from_file(dir).await,
+            },
         };
         *self.me.lock() = uid;
+        uid
+    }
+
+    async fn uid_from_file(&self, dir: &str) -> Option<u32> {
+        let probe = rjoin(dir, &format!(".tac.{}.tacpart", uuid::Uuid::new_v4().simple()));
+        let f = self.open(&probe, OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE, Some(0o600)).await.ok()?;
+        let uid = match f.stat().await {
+            Ok(md) => md.uid,
+            Err(_) => self.lstat(&probe).await.ok().and_then(|md| md.uid),
+        };
+        drop(f);
+        let _ = self.remove_file(&probe).await;
         uid
     }
 
@@ -342,24 +364,29 @@ impl Remote {
 
     async fn folder_at(&self, way: Way) -> SftpResult<Folder> {
         let me = if way.steps.iter().flatten().any(|s| s.uid.is_some_and(|u| u != 0)) { self.whoami(&way.path).await } else { None };
-        let exposed = way.steps.windows(2).any(|w| w[0].as_ref().is_some_and(|a| others_can_swap(a, w[1].as_ref(), me)));
+        let known = way.steps.windows(2).any(|w| w[0].as_ref().is_some_and(|a| others_can_swap(a, w[1].as_ref(), me)));
+        // the last one is not on the way: who may write to it decides about what is in it
+        let unknown = way.steps.split_last().is_some_and(|(_, on_the_way)| on_the_way.iter().any(|s| !s.as_ref().is_some_and(tells_rights)));
         let attrs = way.steps.last().cloned().flatten().unwrap_or_default();
-        self.hold(way.path.clone(), way.path, exposed, attrs).await
+        self.hold(way.path.clone(), way.path, known, unknown, attrs).await
     }
 
     /// The folder `name` in `folder`. `attrs`: what the server says about it (it is not a link).
     pub async fn enter(&self, folder: &Folder, name: &str, attrs: FileAttributes) -> SftpResult<Folder> {
         let me = self.whoami(&folder.at).await;
-        let exposed = folder.exposes(&attrs, me);
-        self.hold(folder.join(name), folder.show(name), exposed, attrs).await
+        let known = folder.exposed && !folder.unknown || others_can_swap(&folder.attrs, Some(&attrs), me);
+        let unknown = folder.unknown || !tells_rights(&folder.attrs);
+        self.hold(folder.join(name), folder.show(name), known, unknown, attrs).await
     }
 
     /// If somebody could exchange the folder: opens it and works with a path that leads to exactly this folder as long
     /// as it stays open, wherever somebody moves it and whatever they put in its place. Linux has such a path for every
     /// open file (`/proc/self/fd/<number>`), and SFTP can use it. Servers without it: see `still_there`.
-    async fn hold(&self, at: String, path: String, exposed: bool, attrs: FileAttributes) -> SftpResult<Folder> {
-        let mut folder = Folder { path, at, open: None, exposed, attrs };
-        if !exposed {
+    ///
+    /// `known`: somebody could. `unknown`: the server does not tell enough to say so.
+    async fn hold(&self, at: String, path: String, known: bool, unknown: bool, attrs: FileAttributes) -> SftpResult<Folder> {
+        let mut folder = Folder { path, at, open: None, exposed: known || unknown, unknown: unknown && !known, attrs };
+        if !folder.exposed {
             return Ok(folder);
         }
         // a transfer may be holding the same one
@@ -384,6 +411,11 @@ impl Remote {
             (folder.at, folder.open) = (proc_path(n), Some(open));
         }
         Ok(folder)
+    }
+
+    /// Can TAC hold on to folders on this server?
+    pub async fn can_hold(&self) -> SftpResult<bool> {
+        self.can_hold.get_or_try_init(|| async { Ok(self.numbers("/").await?.is_some()) }).await.copied()
     }
 
     /// Somebody else could exchange this folder while we work in it, and this server gives us no way to prevent that.
@@ -500,6 +532,11 @@ pub fn others_can_swap(folder: &FileAttributes, entry: Option<&FileAttributes>, 
     !ours(folder.uid) || mode & 0o022 != 0 && !(mode & 0o1000 != 0 && entry.is_some_and(|e| ours(e.uid)))
 }
 
+/// Without the mode nobody can say who may write to a folder.
+fn tells_rights(folder: &FileAttributes) -> bool {
+    folder.permissions.is_some()
+}
+
 /// A folder to work in.
 pub struct Folder {
     /// where it is (for messages), without links
@@ -508,8 +545,10 @@ pub struct Folder {
     at: String,
     /// kept open for `at`
     open: Option<Arc<OpenFile>>,
-    /// somebody else could put another folder or a link in its place
+    /// somebody else could put another folder or a link in its place, as far as we know
     exposed: bool,
+    /// the only reason for `exposed`: this server does not say who may change what
+    pub unknown: bool,
     pub attrs: FileAttributes,
 }
 
@@ -526,7 +565,7 @@ impl Folder {
 
     /// Can somebody else exchange `entry` in this folder, or the folder itself?
     pub fn exposes(&self, entry: &FileAttributes, me: Option<u32>) -> bool {
-        self.exposed || others_can_swap(&self.attrs, Some(entry), me)
+        self.exposed || !tells_rights(&self.attrs) || others_can_swap(&self.attrs, Some(entry), me)
     }
 }
 

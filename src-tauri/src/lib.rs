@@ -274,6 +274,12 @@ fn ssh_set_encoding(state: State<'_, AppState>, pane_id: String, encoding: Strin
     ssh::set_charset(&state, &pane_id, charset::Charset::named(&encoding))
 }
 
+/// What a server with this encoding will get for a pasted text, and which characters it does not have.
+#[tauri::command]
+fn paste_preview(text: String, encoding: String) -> (String, Vec<char>) {
+    charset::Charset::named(&encoding).preview(&text)
+}
+
 #[tauri::command]
 fn ssh_drawn(state: State<'_, AppState>, pane_id: String, attempt: u32, bytes: usize) {
     ssh::drawn(&state, &pane_id, attempt, bytes);
@@ -605,6 +611,7 @@ pub fn run() {
             ssh_write,
             ssh_drawn,
             ssh_set_encoding,
+            paste_preview,
             ssh_resize,
             ssh_close,
             hostkey_answer,

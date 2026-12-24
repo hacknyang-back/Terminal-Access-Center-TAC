@@ -192,7 +192,26 @@ test("the tab knows how many transfers run, and names the files that failed", as
   });
   await settle();
   assert.equal(runningIn("t1"), 0);
-  assert.match(v.host.querySelector(".xfer .err").title, /b\.txt: 권한이 없습니다/);
+  assert.match(v.host.querySelector(".xfer-notes").textContent, /b\.txt: 권한이 없습니다/);
+  await v.unmount();
+});
+
+test("what is left on the server is shown, whatever else happened and however it ended", async () => {
+  core.handlers = { local_list: () => [], sftp_open: () => opened, sftp_list: () => [file("a.txt")], sftp_transfer: () => null };
+  const v = await render(sftp());
+  await settle();
+  for (const end of [{ ok: true, cancelled: false }, { ok: false, cancelled: true }, { ok: false, cancelled: false, error: "x" }]) {
+    await click(byText(v.host, ".file-row", "a.txt"), "dblclick");
+    const ch = calls("sftp_transfer").at(-1).onEvent;
+    await act(async () => {
+      for (let i = 0; i < 100; i++) ch.onmessage({ type: "skipped", file: `/srv/${i}`, reason: "이미 있음" });
+      ch.onmessage({ type: "note", file: "/srv/.a.\u202e.tacpart", text: "직접 지우세요" });
+      ch.onmessage({ type: "finished", bytes: 0, seconds: 1, ...end });
+    });
+    await settle();
+    assert.equal(v.host.querySelector(".xfers-list .xfer-notes").textContent, "/srv/.a.\ufffd.tacpart: 직접 지우세요");
+    await click(byText(v.host, ".xfers-head button", "완료 항목 지우기"));
+  }
   await v.unmount();
 });
 
@@ -293,6 +312,8 @@ test("names cannot hide what they are", () => {
   assert.equal(plain("invoice\u202efdp.exe"), "invoice\ufffdfdp.exe");
   assert.equal(plain("a\nb\x1b\x9b\u2066"), "a\ufffdb\ufffd\ufffd\ufffd");
   assert.equal(plain("한글 파일 é 🐱.txt"), "한글 파일 é 🐱.txt");
+  for (const c of "\u00ad\u115f\u1160\u180e\u2028\u2029\u3164\uffa0") assert.equal(plain(`a${c}b`), "a\ufffdb", c.codePointAt(0).toString(16));
+  assert.equal(plain("👨\u200d👩\u200d👧 می\u200cخواهم"), "👨\u200d👩\u200d👧 می\u200cخواهم", "emoji and Persian words are made with these");
   assert.equal(errMsg({ message: "a\nb\u202e" }), "a\nb\ufffd");
 });
 
@@ -383,6 +404,11 @@ test("the paste warning does not have its finger on the trigger", async () => {
   assert.equal(document.activeElement.textContent, "붙여넣기");
   await press("Escape");
   await a;
+  await act(async () => void (a = ui.confirmPaste("rm a_b_", false, ["🐱", "\u00a0"])));
+  assert.equal(document.activeElement.textContent, "취소", "the command may do something else now");
+  assert.match(v.host.querySelector(".form-error").textContent, /🐱, U\+00A0/);
+  await press("Escape");
+  await a;
   await v.unmount();
 });
 
@@ -431,7 +457,10 @@ test("what the server cannot tell or prevent is decided by the user, not by TAC"
   const answer = async (topic, button) => {
     core.calls.length = 0;
     await act(async () => void events.onmessage({ type: "question", requestId: "q", topic, path: "/srv/a\u202eb" }));
-    assert.ok(dialogs.host.querySelector(".modal-body").textContent.includes("/srv/a\ufffdb"));
+    // the name comes from the server: it is not part of the sentences
+    const [server, path] = [...dialogs.host.querySelectorAll(".about code")].map((e) => e.textContent);
+    assert.deepEqual([server, path], ["u@h:22", "/srv/a\ufffdb"]);
+    assert.ok(!dialogs.host.querySelector("p.pre").textContent.includes("/srv"));
     // it can come while the user is still clicking something else
     assert.ok([...dialogs.host.querySelectorAll(".modal-foot button")].every((b) => b.textContent === "취소" || b.disabled));
     assert.equal(document.activeElement.textContent, "취소");
@@ -443,10 +472,25 @@ test("what the server cannot tell or prevent is decided by the user, not by TAC"
   };
   assert.equal(await answer("folder", "계속"), "go");
   assert.equal(await answer("folder", "취소"), "");
+  assert.equal(await answer("folderUnknown", "계속"), "go");
+  assert.equal(await answer("folderUnknown", "취소"), "");
   assert.equal(await answer("acl", "권한 지키며 덮어쓰기"), "keep");
   assert.equal(await answer("acl", "새 파일로 바꾸기"), "replace");
   assert.equal(await answer("acl", "취소"), "");
-  assert.equal(await ui.question("something new", "/x"), "", "an unknown question is never answered with yes");
+  assert.equal(await ui.question({ requestId: "q", topic: "something new", path: "/x" }, "u@h"), "", "an unknown question is never answered with yes");
+  // cancelled on the server's side: the question goes away, and only this one
+  core.calls.length = 0;
+  await act(async () => {
+    events.onmessage({ type: "question", requestId: "1", topic: "folder", path: "/one" });
+    events.onmessage({ type: "question", requestId: "2", topic: "acl", path: "/two" });
+    events.onmessage({ type: "questionOver", requestId: "1" });
+  });
+  await settle();
+  assert.equal(dialogs.host.querySelectorAll(".about code")[1].textContent, "/two");
+  assert.deepEqual(calls("question_answer"), [{ requestId: "1", answer: "" }]);
+  await act(async () => events.onmessage({ type: "questionOver", requestId: "2" }));
+  await settle();
+  assert.ok(!dialogs.host.querySelector(".modal"));
   await v.unmount();
   await dialogs.unmount();
 });

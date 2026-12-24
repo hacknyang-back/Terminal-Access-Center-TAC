@@ -131,8 +131,8 @@ test("the status bar is refreshed when the terminal size changes", () => {
 // ---------------------------------------------------------------- paste
 
 /** Pastes `text`; `answer` is the user's answer if TAC asks. Returns what reached the terminal and whether TAC asked. */
-async function paste(text, answer = false) {
-  const { p } = pane();
+async function paste(text, answer = false, target = {}) {
+  const { p } = pane(target);
   let asked = null;
   const off = ui.onDialogs((stack) => stack[0] && ((asked = stack[0]), ui.popDialog(stack[0]), stack[0].resolve(answer)));
   await p.paste(text);
@@ -170,6 +170,27 @@ test("pasted text cannot end the paste itself and go on as typed keys", async ()
 test("text that reads differently from what it is gets the warning", async () => {
   assert.equal((await paste("ls \u202egnp.x")).asked.dangerous, true);
   assert.equal((await paste("echo 안녕 \t é 🐱")).asked, null);
+});
+
+test("a paste shows what a server with EUC-KR will really get", async () => {
+  core.handlers.paste_preview = ({ text, encoding }) => {
+    assert.equal(encoding, "euc-kr");
+    return [text.replaceAll("🐱", "_"), text.includes("🐱") ? ["🐱"] : []];
+  };
+  const korean = (text, answer) => paste(text, answer, { sessionEncoding: "euc-kr" });
+  const r = await korean("rm 보고서🐱", true);
+  assert.deepEqual([r.got, r.asked.text, r.asked.missing], ["rm 보고서_", "rm 보고서_", ["🐱"]]);
+  assert.equal((await korean("rm 보고서🐱", false)).got, undefined);
+  // as macOS writes it
+  assert.deepEqual(await korean("rm 한글.txt 漢".normalize("NFD")), { got: "rm 한글.txt 漢", asked: null });
+  assert.deepEqual(await paste("rm 보고서🐱"), { got: "rm 보고서🐱", asked: null });
+  // typed or dropped in some other way
+  const { p } = pane({ encoding: "euc-kr" });
+  core.handlers.ssh_open = () => ({ host: "h", port: 22, username: "u", encoding: "euc-kr" });
+  await p.connect();
+  p.term.on.data("한".normalize("NFD"));
+  await tick(5);
+  assert.equal(calls("ssh_write").at(-1).data, "한");
 });
 
 test("links made by the server do not open anything", () => {
@@ -230,7 +251,7 @@ test("the core hears how much output is on the screen, and only of this connecti
   await tick(5);
   assert.equal(told(), 0, "nothing is drawn yet");
   p.term.stuck.splice(0).forEach((done) => done());
-  assert.ok(told() > (1000 - 128) * 1024 && told() <= 1000 * 1024, `${told()}`);
+  assert.ok(told() > (1000 - 128) * 1024 && told() <= 1010 * 1024, `${told()}`);
   assert.ok(calls("ssh_drawn").every((c) => c.paneId === p.id && c.attempt === out.attempt));
   assert.ok(calls("ssh_drawn").length <= 8, "not one call for every part");
 
@@ -240,6 +261,24 @@ test("the core hears how much output is on the screen, and only of this connecti
   for (let i = 0; i < 400; i++) out.onData.onmessage(part);
   delete document.hidden;
   assert.ok(told() > 31 * 1024 * 1024 && told() < 33 * 1024 * 1024, `${told()}`);
+
+  // many tiny parts cost as much as a few big ones: the core has to hear of them
+  p.term.stuck.splice(0).forEach((done) => done());
+  core.calls.length = 0;
+  for (let i = 0; i < 1000; i++) out.onData.onmessage(new Uint8Array(1).buffer);
+  p.term.stuck.splice(0).forEach((done) => done());
+  assert.ok(told() > 800 * 1024, `${told()}`);
+
+  // a terminal that takes no more throws the output away: that must not stop the server for ever
+  core.calls.length = 0;
+  const write = p.term.write;
+  p.term.write = () => {
+    throw new Error("write data discarded");
+  };
+  for (let i = 0; i < 10; i++) out.onData.onmessage(part);
+  p.term.write = write;
+  assert.ok(told() > 800 * 1024, `${told()}`);
+  for (let i = 0; i < 2; i++) out.onData.onmessage(part);
 
   // what the old connection still had on its way says nothing about the new one
   const [old, done] = [out.attempt, p.term.stuck.splice(0)];

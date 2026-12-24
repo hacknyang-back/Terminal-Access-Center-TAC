@@ -27,20 +27,37 @@ impl Charset {
         }
     }
 
-    /// What the user typed or pasted, for the terminal. A character that the server's text cannot have becomes "?": the
-    /// usual replacement (`&#128049;`) would be a command of its own for a shell.
+    /// What the user typed or pasted, for the terminal. A character that the server's text cannot have becomes "_": the
+    /// usual replacement (`&#128049;`) would be a command of its own for a shell, and "?" there means any character, so
+    /// that a command could meet other files. Before a paste the user sees the same (`preview`).
     pub fn typed(self, text: &str) -> Cow<'_, [u8]> {
         match self {
             Charset::Utf8 => Cow::Borrowed(text.as_bytes()),
             Charset::EucKr => {
                 let mut out = Vec::with_capacity(text.len());
                 euc_kr(text, &mut out, |out| {
-                    out.push(b'?');
+                    out.push(b'_');
                     true
                 });
                 Cow::Owned(out)
             }
         }
+    }
+
+    /// What `typed` makes of a text, and the characters that it has to replace.
+    pub fn preview(self, text: &str) -> (String, Vec<char>) {
+        let mut missing = Vec::new();
+        let mut known = std::collections::HashMap::new();
+        let text = text.chars().map(|c| {
+            if c.is_ascii() || *known.entry(c).or_insert_with(|| self.name(c.encode_utf8(&mut [0; 4])).is_some()) {
+                return c;
+            }
+            if !missing.contains(&c) {
+                missing.push(c);
+            }
+            '_'
+        });
+        (text.collect(), missing)
     }
 
     /// A file name or path. `None`: it cannot be written this way. Not with a replacement: that would be another file.
@@ -131,8 +148,16 @@ mod tests {
     /// "&#128049;" in a shell ends one command and starts the next.
     #[test]
     fn what_the_server_cannot_write_is_not_turned_into_a_command() {
-        assert_eq!(&*K.typed("a🐱b漢\u{fffd}"), &[&b"a?b"[..], &K.typed("漢")[..], &b"?"[..]].concat()[..]);
-        assert!(!K.typed("🐱").contains(&b'&'));
+        assert_eq!(&*K.typed("a🐱b漢\u{fffd}"), &[&b"a_b"[..], &K.typed("漢")[..], &b"_"[..]].concat()[..]);
+        let (shown, missing) = K.preview("rm 똠🐱 a\u{a0}b🐱 漢\r");
+        assert_eq!((&shown[..], &missing[..]), ("rm 똠_ a_b_ 漢\r", &['🐱', '\u{a0}'][..]));
+        assert_eq!(K.typed(&shown), K.typed("rm 똠🐱 a\u{a0}b🐱 漢\r"));
+        assert_eq!(Charset::Utf8.preview("🐱"), ("🐱".to_string(), vec![]));
+        // whatever is typed: nothing that means something to a shell comes out of a character that is not ASCII
+        for c in ('\u{80}'..=char::MAX).step_by(1) {
+            let bytes = K.typed(c.encode_utf8(&mut [0; 4])).into_owned();
+            assert!(bytes == b"_" || bytes.len() == 2 && bytes[0] >= 0x81 && (bytes[1] >= 0x81 || bytes[1].is_ascii_alphabetic()), "{c:?} {bytes:?}");
+        }
         assert_eq!(K.name("a🐱"), None, "another file could have the name with the replacement");
         assert_eq!(K.name("\u{fffd}"), None);
     }
@@ -157,6 +182,10 @@ mod tests {
             }
         }
         assert!(good > 17_000, "{good}");
+        // and the other way round, for what the user types as a name
+        for c in ('\0'..=char::MAX).map(String::from) {
+            assert!(K.name(&c).is_none_or(|bytes| K.text(&bytes) == c), "{c:?}");
+        }
     }
 
     #[test]

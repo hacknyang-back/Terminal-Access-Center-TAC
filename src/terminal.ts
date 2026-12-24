@@ -6,7 +6,7 @@ import { SearchAddon } from "@xterm/addon-search";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { api, Channel, errCode, errMsg, toRequest, type Encoding, type PaneEvent, type Target } from "./api";
+import { api, Channel, connectedWith, encodingOf, errCode, errMsg, toRequest, type Encoding, type PaneEvent, type Target } from "./api";
 import { InputQueue } from "./inputQueue";
 import { getSettings, onSettings, terminalThemes, updateSettings, type Settings } from "./settings";
 import { ui, toast } from "./ui";
@@ -31,6 +31,8 @@ const ACK_STEP = 128 * 1024;
  * must not wait for that, so output is taken on arrival there, up to this much (xterm.js throws data away at 50 MB).
  */
 const HIDDEN_BACKLOG = 32 * 1024 * 1024;
+/** What a message costs besides its content; the core counts the same (`MESSAGE` in ssh.rs). */
+const MESSAGE = 1024;
 
 const DIM = "\x1b[90m";
 const RED = "\x1b[31m";
@@ -76,11 +78,13 @@ export class PaneController {
   private connectSeq = 0;
   private lastSize = { cols: 0, rows: 0 };
   private input = new InputQueue((d) => api.sshWrite(this.id, d));
+  /** output that xterm.js still has to draw, also from an earlier connection */
+  private undrawn = 0;
 
   constructor(id: string, target: Target, hooks: PaneHooks) {
     this.id = id;
     this.target = target;
-    this.encoding = target.encoding ?? "";
+    this.encoding = encodingOf(target);
     this.hooks = hooks;
     const s = getSettings();
     this.term = new Terminal({
@@ -286,6 +290,11 @@ export class PaneController {
     const dangerous = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]/.test(text);
     // The shell takes a paste as text, not as typed keys, until it sees this mark: text must not bring its own.
     text = withoutPasteMarks(text);
+    let missing: string[] = [];
+    if (this.encoding === "euc-kr") {
+      // text from macOS comes with Korean syllables taken apart (NFD): those are put together again
+      [text, missing] = await api.pastePreview(text.normalize("NFC"), this.encoding);
+    }
     let end = text.length;
     while (end > 0 && (text[end - 1] === "\n" || text[end - 1] === "\r")) end--;
     const line = text.slice(0, end);
@@ -294,8 +303,8 @@ export class PaneController {
     // one copied line often ends with a line break, and that would run it right away: Enter stays with the user
     if (!multiline && ask) text = line;
     if (!text) return;
-    if (dangerous || (multiline && ask)) {
-      const ok = await ui.confirmPaste(text, dangerous);
+    if (dangerous || missing.length > 0 || (multiline && ask)) {
+      const ok = await ui.confirmPaste(text, dangerous, missing);
       if (!ok) return this.term.focus();
     }
     this.term.paste(text); // handles bracketed-paste mode and newline normalisation
@@ -318,7 +327,7 @@ export class PaneController {
 
   private onInput(d: string) {
     if (this.status === "connected") {
-      this.input.push(d);
+      this.input.push(this.encoding === "euc-kr" ? d.normalize("NFC") : d);
     } else if (this.status === "disconnected" && (d === "\r" || d === "\n")) {
       this.connect();
     }
@@ -359,7 +368,6 @@ export class PaneController {
       this.term.write(`${DIM}${t.username ? t.username + "@" : ""}${t.host}:${t.port} 에 연결하는 중...${RST}\r\n`);
     }
 
-    let undrawn = 0; // here, not in the core
     let untold = 0;
     const drawn = (bytes: number) => {
       untold += bytes;
@@ -370,13 +378,18 @@ export class PaneController {
     const onData = new Channel<ArrayBuffer>();
     onData.onmessage = (buf) => {
       if (seq !== this.connectSeq) return;
-      const size = buf.byteLength;
-      const early = document.hidden && undrawn < HIDDEN_BACKLOG;
-      undrawn += size;
-      this.term.write(new Uint8Array(buf), () => {
-        undrawn -= size;
+      const size = buf.byteLength + MESSAGE;
+      const early = document.hidden && this.undrawn < HIDDEN_BACKLOG;
+      this.undrawn += size;
+      const done = () => {
+        this.undrawn -= size;
         if (!early) drawn(size);
-      });
+      };
+      try {
+        this.term.write(new Uint8Array(buf), done);
+      } catch {
+        done(); // it has too much already and throws this away; the core must not wait for it
+      }
       if (early) drawn(size);
     };
     let closed = false; // the shell can end before the "opened" answer arrives (nologin, forced command)
@@ -406,9 +419,10 @@ export class PaneController {
         // duplicate, split, reconnect and SFTP use the typed name too
         this.target = { ...t, username: secrets.username, label: t.sessionId ? t.label : `${secrets.username}@${t.host}` };
       }
+      this.target = connectedWith(this.target, r.encoding);
       if (closed) return;
       this.lastSize = { cols, rows };
-      this.encoding = r.encoding === "euc-kr" ? "euc-kr" : "";
+      this.encoding = encodingOf(this.target);
       this.setStatus("connected", `${r.username}@${r.host}:${r.port}`);
       this.sendResize(this.term.cols, this.term.rows); // the window may have changed while connecting
       if (r.warning) toast(r.warning, "error");

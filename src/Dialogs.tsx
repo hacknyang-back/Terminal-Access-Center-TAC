@@ -189,9 +189,20 @@ function ConfirmDialog({ d }: { d: Extract<DialogReq, { kind: "confirm" }> }) {
       </>
     }>
       <p className="pre">{d.body}</p>
+      {d.about && (
+        <div className="kv about">
+          <span>서버</span>
+          <code>{plain(d.about.server)}</code>
+          <span>위치</span>
+          <code>{plain(d.about.path)}</code>
+        </div>
+      )}
     </Modal>
   );
 }
+
+/** A character that can be seen is shown, any other one by its number. */
+const seen = (c: string) => (/^[\p{L}\p{N}\p{P}\p{S}]$/u.test(c) && plain(c) === c ? c : `U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`);
 
 function PasteDialog({ d }: { d: Extract<DialogReq, { kind: "paste" }> }) {
   const lines = d.text.split(/\r\n|\r|\n/);
@@ -199,15 +210,22 @@ function PasteDialog({ d }: { d: Extract<DialogReq, { kind: "paste" }> }) {
     popDialog(d);
     d.resolve(ok);
   };
+  const careful = d.dangerous || d.missing.length > 0;
   const shown = plain(d.text.replace(/\r\n?/g, "\n").replace(/\x1b/g, "␛"), true);
   return (
     <Modal title="붙여넣기 확인" width={560} onClose={() => done(false)} onSubmit={() => done(true)} footer={
       <>
-        <button type="button" className="btn" autoFocus={d.dangerous} onClick={() => done(false)}>취소</button>
-        <button type="submit" autoFocus={!d.dangerous} className={"btn " + (d.dangerous ? "danger" : "primary")}>붙여넣기</button>
+        <button type="button" className="btn" autoFocus={careful} onClick={() => done(false)}>취소</button>
+        <button type="submit" autoFocus={!careful} className={"btn " + (careful ? "danger" : "primary")}>붙여넣기</button>
       </>
     }>
       {d.dangerous && <div className="form-error">제어 문자(ESC 등)가 포함되어 있습니다. 출처를 확인하세요.</div>}
+      {d.missing.length > 0 && (
+        <div className="form-error">
+          이 창의 문자 인코딩(EUC-KR)에 없는 글자가 있어 _로 바꿔 보냅니다: {d.missing.slice(0, 10).map(seen).join(", ")}
+          {d.missing.length > 10 && ` 외 ${d.missing.length - 10}가지`}. 파일 이름이나 명령이 달라질 수 있습니다.
+        </div>
+      )}
       <div className="muted">{lines.length}줄을 터미널에 붙여넣습니다. 줄바꿈마다 명령이 실행될 수 있습니다.</div>
       <pre className="paste-preview">{shown.length > 4000 ? `${shown.slice(0, 4000)}\n… (뒤에 ${shown.length - 4000}자가 더 있습니다)` : shown}</pre>
     </Modal>

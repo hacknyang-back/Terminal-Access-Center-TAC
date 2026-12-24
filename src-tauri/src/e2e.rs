@@ -73,6 +73,7 @@ fn req_pw(pw: Option<&str>) -> ConnectRequest {
         password: pw.map(String::from),
         passphrase: None,
         encoding: None,
+        session_encoding: None,
         save_password: false,
         allow_network_key: false,
     }

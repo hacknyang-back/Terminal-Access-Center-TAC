@@ -1,7 +1,8 @@
 //! A small SSH server inside the tests, for what only shows with a whole connection. It listens on this PC only, and
 //! only while a test runs. The account is u / p.
 //!
-//! Its "shell" knows a few words: `flood` (output without an end, until Ctrl+C), `han` (Korean in EUC-KR), `exit`.
+//! Its "shell" knows a few words: `flood` (output without an end, until Ctrl+C), `drip` (the same byte by byte), `han`
+//! (Korean in EUC-KR), `exit`.
 //! Everything else comes back as it was typed.
 
 use parking_lot::Mutex;
@@ -13,7 +14,7 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub struct Seen {
-    /// bytes of `flood` that the connection took
+    /// bytes of `flood` or `drip` that the connection took
     pub flooded: AtomicUsize,
     /// everything that was typed
     pub typed: Mutex<Vec<u8>>,
@@ -102,11 +103,12 @@ async fn shell(ch: Channel<Msg>, seen: Arc<Seen>) {
                 b'\r' => {
                     let _ = write.data(&b"\r\n"[..]).await;
                     match &std::mem::take(&mut line)[..] {
-                        b"flood" => {
+                        word @ (b"flood" | b"drip") => {
+                            let text = b"\x1b[33m0123456789 abcdefghijklmnopqrstuvwxyz\x1b[0m\r\n".repeat(600);
+                            let part = if word == b"drip" { vec![b'.'] } else { text };
                             let stop = Arc::new(AtomicBool::new(false));
                             let (stopped, write, seen) = (stop.clone(), write.clone(), seen.clone());
                             let task = tokio::spawn(async move {
-                                let part = b"\x1b[33m0123456789 abcdefghijklmnopqrstuvwxyz\x1b[0m\r\n".repeat(600);
                                 while !stopped.load(Ordering::SeqCst) && write.data(&part[..]).await.is_ok() {
                                     seen.flooded.fetch_add(part.len(), Ordering::SeqCst);
                                 }

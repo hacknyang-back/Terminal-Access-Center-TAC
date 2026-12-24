@@ -386,8 +386,10 @@ fn parse_putty(key: &str, text: impl Fn(&str) -> String, number: impl Fn(&str) -
     if set.contains("949") || set.to_lowercase().contains("euc-kr") {
         encoding = "euc-kr".into();
         notes.push("문자 인코딩: EUC-KR".into());
-    } else if !set.is_empty() && !set.to_lowercase().starts_with("utf-8") {
-        notes.push(format!("문자 집합 \"{set}\" 대신 UTF-8로 가져왔습니다. 한글이 깨지면 세션 편집에서 EUC-KR로 바꾸세요"));
+    } else if !set.to_lowercase().starts_with("utf-8") {
+        // empty: older versions of PuTTY take what Windows uses, which is EUC-KR on a Korean PC
+        let what = if set.is_empty() { "문자 집합이 정해져 있지 않아".into() } else { format!("문자 집합 \"{set}\" 대신") };
+        notes.push(format!("{what} UTF-8로 가져왔습니다. 한글이 깨지면 세션 편집에서 EUC-KR로 바꾸세요"));
     }
     if number("ProxyMethod") != 0 {
         notes.push("프록시 설정은 지원하지 않습니다 (무시됨)".into());
@@ -485,7 +487,7 @@ mod registry {
         }
 
         pub fn text(&self, value: &str) -> Option<String> {
-            let mut buf = vec![0u16; 4096]; // more than any path or host
+            let mut buf = vec![0u16; 32 * 1024]; // more than any path, host or list of forwarded ports
             let mut bytes = (buf.len() * 2) as u32;
             let r = unsafe { RegGetValueW(self.0, null(), wide(value).as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr().cast(), &mut bytes) };
             if r != ERROR_SUCCESS {
@@ -531,6 +533,7 @@ mod tests {
 
         let it = putty("x", &[("HostName", "root:secret@h"), ("LineCodePage", "Win1252 (Western)")]).unwrap().unwrap();
         assert_eq!((it.username.as_str(), it.encoding.as_str()), ("root", ""));
+        assert!(putty("y", &[("HostName", "h")]).unwrap().unwrap().notes.iter().any(|n| n.contains("정해져 있지 않아")));
         assert!(it.notes.iter().any(|n| n.contains("Win1252")) && !format!("{it:?}").contains("secret"), "{it:?}");
     }
 

@@ -74,6 +74,8 @@ pub struct ConnectRequest {
     pub save_password: bool,
     /// for this connection, in place of what the session says
     pub encoding: Option<String>,
+    /// what the session said when the tab was opened: it may have been deleted since
+    pub session_encoding: Option<String>,
     /// The user was asked about a key file on another computer and wants it.
     #[serde(default)]
     pub allow_network_key: bool,
@@ -134,6 +136,9 @@ pub enum PaneEvent {
     /// see `Questions`; the user interface has the words for every topic
     #[serde(rename_all = "camelCase")]
     Question { request_id: String, topic: &'static str, path: String },
+    /// nobody waits for the answer any more
+    #[serde(rename_all = "camelCase")]
+    QuestionOver { request_id: String },
     #[serde(rename_all = "camelCase")]
     Banner { message: String },
     #[serde(rename_all = "camelCase")]
@@ -169,14 +174,16 @@ impl Questions {
 
     /// `None`: the user does not want any of it, or there is nobody.
     pub async fn ask(&self, ev: &Channel<PaneEvent>, topic: &'static str, path: &str) -> Option<String> {
-        struct Pending<'a>(&'a Questions, String);
+        struct Pending<'a>(&'a Questions, String, &'a Channel<PaneEvent>);
         impl Drop for Pending<'_> {
             fn drop(&mut self) {
-                self.0.pending.lock().remove(&self.1);
+                if self.0.pending.lock().remove(&self.1).is_some() {
+                    let _ = self.2.send(PaneEvent::QuestionOver { request_id: self.1.clone() });
+                }
             }
         }
         let (tx, rx) = oneshot::channel();
-        let q = Pending(self, new_request_id());
+        let q = Pending(self, new_request_id(), ev);
         self.pending.lock().insert(q.1.clone(), tx);
         ev.send(PaneEvent::Question { request_id: q.1.clone(), topic, path: path.to_string() }).ok()?;
         tokio::time::timeout(Duration::from_secs(300), rx).await.ok()?.ok().filter(|a| !a.is_empty())
@@ -270,6 +277,8 @@ pub struct Client {
     pub reject_reason: Arc<PMutex<Option<String>>>,
     /// true while the host-key question is on screen: that time does not count as a slow server
     waiting_for_user: Arc<AtomicBool>,
+    /// how much text the server may still show before the login
+    banners: usize,
 }
 
 impl client::Handler for Client {
@@ -328,7 +337,9 @@ impl client::Handler for Client {
     }
 
     async fn auth_banner(&mut self, banner: &str, _session: &mut client::Session) -> Result<(), Self::Error> {
-        if let Some(ev) = &self.events {
+        // nobody waits for the screen here, and a server can send these without an end
+        self.banners = self.banners.saturating_sub(banner.len() + MESSAGE);
+        if let Some(ev) = self.events.as_ref().filter(|_| self.banners > 0) {
             let _ = ev.send(PaneEvent::Banner { message: banner.to_string() });
         }
         Ok(())
@@ -349,7 +360,7 @@ pub fn resolve(state: &AppState, req: &ConnectRequest) -> CmdResult<Resolved> {
         },
         None => None,
     };
-    let encoding = req.encoding.as_deref().or(saved.as_ref().map(|s| &s.encoding[..]));
+    let encoding = req.encoding.as_deref().or(saved.as_ref().map(|s| &s.encoding[..])).or(req.session_encoding.as_deref());
     let charset = Charset::named(encoding.unwrap_or_default());
     let mut r = if let Some(s) = saved {
         Resolved {
@@ -496,6 +507,7 @@ pub async fn connect(
         port: r.port,
         reject_reason: reject_reason.clone(),
         waiting_for_user: waiting_for_user.clone(),
+        banners: 256 * 1024,
     };
 
     let addr = (r.host.clone(), r.port);
@@ -688,7 +700,9 @@ pub fn maybe_save_password(state: &AppState, r: &Resolved, req: &ConnectRequest)
 /// A path is only sent once the command has answered to a first number. An account can have a program of its own in place
 /// of every command, and a shell there would run whatever it reads.
 /// BusyBox and Toybox do not show access control lists: there it says nothing.
-const LISTER: &str = r#"/bin/sh -c 'case "$(ls --help 2>&1)" in *[Bb]usy[Bb]ox*|*[Tt]oybox*) exit;; esac; read -r n; echo "TAC $n"; while IFS= read -r n && IFS= read -r p; do a=$(ls -ld -- "$p" 2>/dev/null | head -n 1 | cut -c 1-11); t=$(df --output=fstype -- "$p" 2>/dev/null | tail -n 1); printf "\nTAC %s %s %s\n" "$n" "$a" "$t"; done'"#;
+/// The `df` of old Linux systems (CentOS 6) does not know `--output`. If nothing helps there it says "unknown": no word
+/// at all would mean a system whose `ls` shows every list.
+const LISTER: &str = r#"/bin/sh -c 'case "$(ls --help 2>&1)" in *[Bb]usy[Bb]ox*|*[Tt]oybox*) exit;; esac; s=$(uname -s 2>/dev/null); read -r n; echo "TAC $n"; while IFS= read -r n && IFS= read -r p; do a=$(ls -ld -- "$p" 2>/dev/null | head -n 1 | cut -c 1-11); t=$(df --output=fstype -- "$p" 2>/dev/null | tail -n 1); [ -n "$t" ] || case "$s" in Linux|"") t=$(df -PT -- "$p" 2>/dev/null | tail -n 1 | { read -r x y z; echo "${y:-unknown}"; });; esac; printf "\nTAC %s %s %s\n" "$n" "$a" "$t"; done'"#;
 /// The answer may wait behind data of another transfer on a slow link.
 const LISTER_LIMIT: Duration = Duration::from_secs(20);
 
@@ -827,6 +841,11 @@ struct Flow {
 const MOST: usize = 1024 * 1024;
 /// The user interface tells in steps of 128 KB (`ACK_STEP` in terminal.ts); this has to be more.
 const GO_ON: usize = MOST / 2;
+/// What a message to the user interface costs besides its content. The user interface counts the same (`MESSAGE` in
+/// terminal.ts). Otherwise a server that sends byte by byte could have a million messages waiting.
+const MESSAGE: usize = 1024;
+/// Output that comes in small parts right after each other is put together for this long.
+const GATHER: Duration = Duration::from_millis(4);
 
 impl Flow {
     fn drawn(&self, bytes: usize) {
@@ -966,7 +985,7 @@ fn pump_output(
     // not the pane itself: it holds the other half of the channel, and that has to go when the pane is closed
     let (handle, flow, charset) = (pane.handle.clone(), pane.flow.clone(), pane.charset.clone());
     let show = move |data: Vec<u8>, flow: &Flow| {
-        *flow.undrawn.lock() += data.len();
+        *flow.undrawn.lock() += data.len() + MESSAGE;
         let _ = on_data.send(InvokeResponseBody::Raw(data));
     };
     tokio::spawn(async move {
@@ -975,6 +994,7 @@ fn pump_output(
         let mut text = now.stream();
         let mut exit_status = None;
         let mut deadline: Option<tokio::time::Instant> = None;
+        let mut shown: Option<tokio::time::Instant> = None;
         let reason;
         loop {
             // `buf` waits as well: that is no more than one part
@@ -997,17 +1017,22 @@ fn pump_output(
                                 (now, text) = (wanted, wanted.stream());
                             }
                             let data = text.utf8(&data);
+                            if data.is_empty() {
+                                continue; // nothing at all, or the first half of a character
+                            }
                             // Small chunks right after idle (typing echo) go out immediately;
-                            // bulk output is coalesced for up to 4 ms to keep the UI smooth.
-                            if buf.is_empty() && data.len() < 1024 {
+                            // everything else is put together for a moment to keep the UI smooth.
+                            let now = tokio::time::Instant::now();
+                            if buf.is_empty() && data.len() < 1024 && shown.is_none_or(|at| now - at >= GATHER) {
                                 show(data.into_owned(), &flow);
+                                shown = Some(now);
                             } else {
                                 buf.extend_from_slice(&data);
                                 if buf.len() >= 256 * 1024 {
                                     show(std::mem::take(&mut buf), &flow);
-                                    deadline = None;
+                                    (deadline, shown) = (None, Some(now));
                                 } else if deadline.is_none() {
-                                    deadline = Some(tokio::time::Instant::now() + Duration::from_millis(4));
+                                    deadline = Some(now + GATHER);
                                 }
                             }
                         }
@@ -1024,7 +1049,7 @@ fn pump_output(
                     if !buf.is_empty() {
                         show(std::mem::take(&mut buf), &flow);
                     }
-                    deadline = None;
+                    (deadline, shown) = (None, Some(tokio::time::Instant::now()));
                 }
             }
         }
@@ -1120,6 +1145,7 @@ mod tests {
             password: None,
             passphrase: None,
             encoding: None,
+            session_encoding: None,
             save_password: false,
             allow_network_key: false,
         };
@@ -1191,6 +1217,7 @@ mod tests {
             password: None,
             passphrase: None,
             encoding: None,
+            session_encoding: None,
             save_password: false,
             allow_network_key: false,
         };
@@ -1204,12 +1231,14 @@ mod tests {
 mod flow_tests {
     use super::*;
     use crate::testserver::{self, TestServer};
+    use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
     /// A terminal that draws only what the test lets it draw.
     struct Screen {
         st: Arc<AppState>,
         shown: Arc<PMutex<Vec<u8>>>,
+        messages: Arc<AtomicUsize>,
         drawn: usize,
         attempt: u32,
     }
@@ -1218,10 +1247,14 @@ mod flow_tests {
         async fn open(st: &Arc<AppState>, server: &TestServer, attempt: u32, encoding: &str) -> Self {
             let req = serde_json::json!({ "host": "127.0.0.1", "port": server.port, "username": "u", "auth": "password", "password": "p", "encoding": encoding });
             let shown = Arc::new(PMutex::new(Vec::new()));
-            let (out, prompts) = (shown.clone(), st.prompts.clone());
+            let messages = Arc::new(AtomicUsize::new(0));
+            let (out, count, prompts) = (shown.clone(), messages.clone(), st.prompts.clone());
             let on_data = Channel::new(move |b| {
                 if let InvokeResponseBody::Raw(v) = b {
-                    out.lock().extend_from_slice(&v);
+                    assert!(!v.is_empty());
+                    let mut out = out.lock();
+                    out.extend_from_slice(&v);
+                    count.fetch_add(1, Ordering::SeqCst);
                 }
                 Ok(())
             });
@@ -1235,7 +1268,7 @@ mod flow_tests {
                 Ok(())
             });
             open_pane(st, "p".into(), attempt, serde_json::from_value(req).unwrap(), 80, 24, on_data, on_event).await.unwrap();
-            Self { st: st.clone(), shown, drawn: 0, attempt }
+            Self { st: st.clone(), shown, messages, drawn: 0, attempt }
         }
         fn len(&self) -> usize {
             self.shown.lock().len()
@@ -1245,9 +1278,9 @@ mod flow_tests {
             String::from_utf8_lossy(&shown[shown.len().saturating_sub(100)..]).into_owned()
         }
         fn draw(&mut self) {
-            let n = self.len();
-            drawn(&self.st, "p", self.attempt, n - self.drawn);
-            self.drawn = n;
+            let shown = self.shown.lock();
+            drawn(&self.st, "p", self.attempt, shown.len() - self.drawn + self.messages.swap(0, Ordering::SeqCst) * MESSAGE);
+            self.drawn = shown.len();
         }
         async fn typed(&self, s: &str) {
             write_pane(&self.st, "p", s).await.unwrap();
@@ -1280,7 +1313,7 @@ mod flow_tests {
         screen.typed("han\r").await;
         soon("the answer", || screen.end().ends_with("한글\r\n$ ")).await;
         screen.typed("ls 한글🐱\r").await;
-        soon("what was typed", || server.seen.typed.lock().ends_with(b"ls \xc7\xd1\xb1\xdb?\r")).await;
+        soon("what was typed", || server.seen.typed.lock().ends_with(b"ls \xc7\xd1\xb1\xdb_\r")).await;
         // the user finds out that it was UTF-8 after all, or the other way round
         soon("the prompt", || screen.end().ends_with("\r\n$ ")).await;
         set_charset(&st, "p", Charset::Utf8).unwrap();
@@ -1290,6 +1323,29 @@ mod flow_tests {
         soon("UTF-8", || server.seen.typed.lock().ends_with("한".as_bytes())).await;
         close_pane(&st, "p").await;
         assert_eq!(set_charset(&st, "p", Charset::EucKr).unwrap_err().code, "NOT_CONNECTED");
+        std::fs::remove_dir_all(&st.store.data_dir).ok();
+    }
+
+    /// The limit is about messages as well: each one costs far more than the byte in it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn output_byte_by_byte_waits_for_the_screen_too() {
+        let (st, server) = (crate::e2e::state(), testserver::start(0).await);
+        let mut screen = Screen::open(&st, &server, 1, "").await;
+        screen.typed("drip\r").await;
+        let mut taken = 0;
+        for _ in 0..3 {
+            soon("the server has to wait", || {
+                let before = std::mem::replace(&mut taken, server.seen.flooded.load(Ordering::SeqCst));
+                std::thread::sleep(Duration::from_millis(300));
+                taken > 0 && before == taken
+            })
+            .await;
+            let n = screen.messages.load(Ordering::SeqCst);
+            assert!(n <= MOST / MESSAGE + 1, "{n} messages are waiting to be drawn");
+            screen.draw();
+        }
+        close_pane(&st, "p").await;
+        soon("the connection goes away", || server.seen.open.load(Ordering::SeqCst) == 0).await;
         std::fs::remove_dir_all(&st.store.data_dir).ok();
     }
 
@@ -1381,8 +1437,37 @@ mod lister_tests {
             let kind = &l["TAC 1 -rw-r--r-- ".len()..];
             assert!(!cfg!(target_os = "linux") || kind.trim().chars().all(|c| c.is_ascii_alphanumeric()) && !kind.trim().is_empty(), "{l}");
         }
-        assert_eq!(lines[6].trim(), "TAC 6");
+        assert!(["TAC 6", "TAC 6  unknown"].contains(&lines[6].trim()), "{}", lines[6]);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), names.len() + 1, "nothing ran");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Coreutils before 8.21 (CentOS 6) have a `df` without `--output`. No file system at all must not look like a system
+    /// whose `ls` shows every list.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_old_df_still_tells_the_file_system() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tac-df-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("f"), "").unwrap();
+        let ask = |df: Option<&str>| {
+            if let Some(df) = df {
+                std::fs::write(dir.join("df"), format!("#!/bin/sh\n{df}\n")).unwrap();
+                std::fs::set_permissions(dir.join("df"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+            let mut child = Command::new("sh").arg("-c").arg(LISTER).env("PATH", path).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(format!("hello\n1\n{}\n", dir.join("f").display()).as_bytes()).unwrap();
+            let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+            let line = out.lines().find(|l| l.starts_with("TAC 1 ")).unwrap().to_string();
+            line.rsplit(' ').next().unwrap().to_string()
+        };
+        let real = ask(None);
+        assert!(!real.is_empty() && real != "unknown", "{real}");
+        let old = r#"case "$*" in *--output*) echo "unrecognized option" >&2; exit 1;; esac; PATH=${PATH#*:}; exec df "$@""#;
+        assert_eq!(ask(Some(old)), real);
+        assert_eq!(ask(Some("exit 1")), "unknown");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

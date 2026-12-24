@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, errMsg, hasPassword, parseQuick, plain, sessionTarget, setHome, uid, withoutPassword, type AppInfo, type Encoding, type SessionInfo, type Target } from "./api";
+import { api, encodingOf, errMsg, hasPassword, parseQuick, plain, sessionTarget, setHome, uid, withoutPassword, type AppInfo, type Encoding, type SessionInfo, type Target } from "./api";
 import { ContextMenuHost, showMenu, type MenuItem } from "./ContextMenu";
 import { DialogHost, ToastHost } from "./Dialogs";
 import { Icon } from "./icons";
@@ -414,6 +414,11 @@ export function App() {
     p.focus();
   }, []);
 
+  const setEncoding = useCallback((p: PaneController, encoding: Encoding) => {
+    p.setEncoding(encoding);
+    setTabs((ts) => [...ts]); // persist workspace
+  }, []);
+
   const paneMenu = useCallback(
     (x: number, y: number, p: PaneController) => {
       const tab = tabsRef.current.find((t) => t.kind === "term" && paneIds(t.root).includes(p.id)) as TermTab | undefined;
@@ -432,8 +437,8 @@ export function App() {
         { label: "다시 연결", shortcut: "Ctrl+Shift+R", onClick: () => p.disconnect().then(() => p.connect()) },
         { label: "화면 지우기 (스크롤백 포함)", onClick: () => p.term.clear() },
         p.encoding === "euc-kr"
-          ? { label: "이 창의 한글을 UTF-8로 읽기", disabled: p.status === "connecting", onClick: () => p.setEncoding("") }
-          : { label: "이 창의 한글을 EUC-KR로 읽기", disabled: p.status === "connecting", onClick: () => p.setEncoding("euc-kr") },
+          ? { label: "이 창의 한글을 UTF-8로 읽기", disabled: p.status === "connecting", onClick: () => setEncoding(p, "") }
+          : { label: "이 창의 한글을 EUC-KR로 읽기", disabled: p.status === "connecting", onClick: () => setEncoding(p, "euc-kr") },
         { label: multi ? "이 창 이름 바꾸기" : "탭 이름 바꾸기", onClick: () => (multi ? renamePane(p) : tab && renameTab(tab)) },
         "sep",
         multi
@@ -606,8 +611,6 @@ export function App() {
   const tabTitle = (t: Tab) =>
     t.kind === "home" ? "새 탭" : plain(t.kind === "sftp" ? t.custom ?? t.title : t.custom ?? getPane(t.activePane)?.label ?? "터미널");
 
-  const encodingOf = (t: Target): Encoding => t.encoding ?? sessions.find((s) => s.id === t.sessionId)?.encoding ?? "";
-
   const tabMenu = (e: React.MouseEvent, t: Tab) => {
     e.preventDefault();
     selectTab(t.id);
@@ -714,7 +717,7 @@ export function App() {
           <Icon name="splitV" />
         </button>
         <span className="tb-sep" />
-        <button className="icon-btn" title="세션 가져오기 (Xshell / OpenSSH)" onClick={() => setImportOpen(true)}>
+        <button className="icon-btn" title="세션 가져오기 (Xshell / PuTTY / OpenSSH)" onClick={() => setImportOpen(true)}>
           <Icon name="import" />
         </button>
         <button className="icon-btn" title="설정" onClick={() => setSettingsOpen(true)}>
@@ -1112,7 +1115,7 @@ function HomeView(props: {
           <button className="icon-btn" title="새 세션 (Ctrl+Shift+N)" onClick={props.onNew}>
             <Icon name="plus" />
           </button>
-          <button className="icon-btn" title="세션 가져오기 (Xshell / OpenSSH)" onClick={props.onImport}>
+          <button className="icon-btn" title="세션 가져오기 (Xshell / PuTTY / OpenSSH)" onClick={props.onImport}>
             <Icon name="import" />
           </button>
         </div>

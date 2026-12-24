@@ -213,6 +213,10 @@ test("putting Korean together exchanges no character for another, least of all f
   assert.equal(composed("ls a\u037e \u1fefid\u1fef \u212a"), "ls a\u037e \u1fefid\u1fef \u212a");
   const mac = (s) => s.normalize("NFD");
   assert.equal(composed(mac("한글 파일 똠방각하.txt é が")), "한글 파일 똠방각하.txt é が");
+  const accents = "a" + "\u0301\u0323".repeat(100_000);
+  const start = Date.now();
+  assert.equal(composed(accents).length, accents.length - 1);
+  assert.ok(Date.now() - start < 3000, "an endless row of accents freezes the window");
   assert.equal(composed(mac("한") + "\uf9e1\u037e" + mac("글")), "한\uf9e1\u037e글");
 });
 

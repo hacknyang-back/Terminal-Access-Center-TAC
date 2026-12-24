@@ -60,8 +60,10 @@ export function withoutPasteMarks(text: string): string {
 export function composed(s: string): string {
   let out = "";
   let run = "";
+  let marks = 0; // sorting an endless row of accents would freeze the window; real text has one or two
   for (const c of s) {
-    if (c < "\x80" || c.normalize("NFC") === c) {
+    marks = c >= "\u0300" && /\p{M}/u.test(c) ? marks + 1 : 0;
+    if (marks <= 30 && (c < "\x80" || c.normalize("NFC") === c)) {
       run += c;
     } else {
       out += run.normalize("NFC") + c;

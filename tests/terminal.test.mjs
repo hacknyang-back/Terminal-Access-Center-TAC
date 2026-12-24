@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, beforeEach, test } from "node:test";
 import { core, deferred, load, stop, tick } from "./harness.mjs";
 
-const { PaneController } = await load("terminal.ts");
+const { PaneController, withoutPasteMarks } = await load("terminal.ts");
 const { getSettings, updateSettings } = await load("settings.ts");
 const ui = await load("ui.ts");
 after(stop);
@@ -126,4 +126,94 @@ test("the status bar is refreshed when the terminal size changes", () => {
   const before = log.changes;
   p.term.resizeTo(100, 30);
   assert.equal(log.changes, before + 1);
+});
+
+// ---------------------------------------------------------------- paste
+
+/** Pastes `text`; `answer` is the user's answer if TAC asks. Returns what reached the terminal and whether TAC asked. */
+async function paste(text, answer = false) {
+  const { p } = pane();
+  let asked = null;
+  const off = ui.onDialogs((stack) => stack[0] && ((asked = stack[0]), ui.popDialog(stack[0]), stack[0].resolve(answer)));
+  await p.paste(text);
+  off();
+  return { got: p.term.pasted, asked };
+}
+
+test("one copied line does not run by itself because a line break came with it", async () => {
+  for (const end of ["\n", "\r\n", "\r", "\n\n"]) {
+    const r = await paste("rm -rf build" + end);
+    assert.deepEqual(r, { got: "rm -rf build", asked: null });
+  }
+  assert.equal((await paste("\n")).got, undefined);
+  const many = await paste("a\nb\n", true);
+  assert.equal(many.asked.dangerous, false);
+  assert.equal(many.got, "a\nb\n", "several lines are asked about and then pasted as they are");
+});
+
+test("who switched the question off gets the text as it is", async () => {
+  updateSettings({ confirmMultilinePaste: false });
+  assert.deepEqual(await paste("a\nb\n"), { got: "a\nb\n", asked: null });
+  assert.deepEqual(await paste("a\n"), { got: "a\n", asked: null });
+  updateSettings({ confirmMultilinePaste: true });
+});
+
+test("pasted text cannot end the paste itself and go on as typed keys", async () => {
+  for (const text of ["ls\x1b[201~rm x", "ls\x9b201~rm x", "ls\x1b[20\x1b[201~1~rm x", "\x1b[200~lsrm x"]) {
+    const r = await paste(text, true);
+    assert.equal(r.asked?.dangerous, true);
+    assert.equal(r.got, "lsrm x", JSON.stringify(text));
+    assert.equal((await paste(text, false)).got, undefined);
+  }
+});
+
+test("text that reads differently from what it is gets the warning", async () => {
+  assert.equal((await paste("ls \u202egnp.x")).asked.dangerous, true);
+  assert.equal((await paste("echo 안녕 \t é 🐱")).asked, null);
+});
+
+test("links made by the server do not open anything", () => {
+  const { p } = pane();
+  assert.equal(p.term.options.linkHandler.activate({}, "https://example.com"), undefined);
+});
+
+test("the browser's own paste is asked about like any other", async () => {
+  const { p } = pane();
+  let asked = null;
+  const off = ui.onDialogs((stack) => stack[0] && ((asked = stack[0]), ui.popDialog(stack[0]), stack[0].resolve(false)));
+  const e = new window.Event("paste", { bubbles: true, cancelable: true });
+  e.clipboardData = { getData: () => "a\x1b[201~\rrm -rf x\r" };
+  const inner = p.el.appendChild(document.createElement("textarea"));
+  let reached = false;
+  inner.addEventListener("paste", () => (reached = true));
+  inner.dispatchEvent(e);
+  await tick(5);
+  off();
+  assert.deepEqual([asked?.dangerous, e.defaultPrevented, reached, p.term.pasted], [true, true, false, undefined]);
+});
+
+test("a huge made-up text does not freeze the window", () => {
+  const t = performance.now();
+  const n = 100_000;
+  assert.equal(withoutPasteMarks("\x1b[20".repeat(n) + "1~".repeat(n)), "");
+  assert.equal(withoutPasteMarks("a~b\x1b[200m~"), "a~b\x1b[200m~", "only the marks go");
+  assert.ok(performance.now() - t < 2000);
+});
+
+test("a key file on another computer is asked about before it is opened", async () => {
+  const { p } = pane({ auth: "key", keyPath: "\\\\evil\\s\\id" });
+  core.handlers.ssh_open = ({ req }) => {
+    if (!req.allowNetworkKey) throw { code: "NEED_KEY_OK", message: req.keyPath };
+    return { host: "h", port: 22, username: "u" };
+  };
+  let answer = null;
+  const texts = [];
+  const off = ui.onDialogs((stack) => stack[0] && (texts.push(stack[0].body), ui.popDialog(stack[0]), stack[0].resolve(answer)));
+  await p.connect();
+  assert.equal(p.status, "disconnected");
+  assert.match(texts[0], /evil/);
+  answer = "ok";
+  await p.connect();
+  off();
+  assert.equal(p.status, "connected");
 });

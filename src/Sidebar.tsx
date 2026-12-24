@@ -1,5 +1,5 @@
 import { useMemo, useState, type DragEvent } from "react";
-import { api, errMsg, type SessionInfo } from "./api";
+import { api, errMsg, plain, type SessionInfo } from "./api";
 import { Icon } from "./icons";
 import { showMenu } from "./ContextMenu";
 import { toast, ui } from "./ui";
@@ -95,6 +95,9 @@ export function Sidebar(props: {
       },
       ...(s.hasPassword
         ? [{ label: "저장된 비밀번호 삭제", onClick: () => act(() => api.sessionForgetPassword(s.id)) } as const]
+        : []),
+      ...(s.hasPassphrase
+        ? [{ label: "저장된 키 암호 삭제", onClick: () => act(() => api.sessionForgetPassphrase(s.id)) } as const]
         : []),
       "sep",
       {
@@ -197,8 +200,8 @@ export function Sidebar(props: {
       title={`${s.username ? s.username + "@" : ""}${s.host}:${s.port}${s.description ? "\n" + s.description : ""}`}
     >
       <span className={"dot" + (props.activeSessionIds.has(s.id) ? " on" : "")} />
-      <span className="tree-name">{s.name}</span>
-      <span className="tree-sub">{s.host}</span>
+      <span className="tree-name">{plain(s.name)}</span>
+      <span className="tree-sub">{plain(s.host)}</span>
       {s.auth === "key" && <Icon name="key" size={12} className="tree-flag" />}
     </div>
   );
@@ -225,7 +228,7 @@ export function Sidebar(props: {
         >
           <Icon name="chevron" size={12} className={"chev" + (isCollapsed ? "" : " open")} />
           <Icon name={isCollapsed ? "folder" : "folderOpen"} size={14} className="folder-ico" />
-          <span className="tree-name">{g.name}</span>
+          <span className="tree-name">{plain(g.name)}</span>
           <span className="tree-count">{countSessions(g)}</span>
         </div>
         {!isCollapsed && (

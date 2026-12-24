@@ -71,6 +71,29 @@ pub struct ConnectRequest {
     pub passphrase: Option<String>,
     #[serde(default)]
     pub save_password: bool,
+    /// The user was asked about a key file on another computer and wants it.
+    #[serde(default)]
+    pub allow_network_key: bool,
+}
+
+/// Settings key: key files on other computers that the user agreed to, one per line.
+const NETWORK_KEYS: &str = "networkKeys";
+
+/// Opening such a file makes Windows log in to that computer, so nobody but the user may decide it. Sessions imported
+/// up to 1.2.1 can have a path that the user never saw.
+fn network_key_allowed(state: &AppState, path: &str) -> CmdResult<bool> {
+    Ok(!crate::import::is_network_path(path) || state.store.get_setting(NETWORK_KEYS)?.is_some_and(|s| s.lines().any(|l| l == path)))
+}
+
+pub fn allow_network_key(state: &AppState, path: &str) -> CmdResult<()> {
+    if path.contains(['\n', '\r']) {
+        return Err(CmdError::new("BAD_REQUEST", "키 파일 경로가 올바르지 않습니다"));
+    }
+    if !network_key_allowed(state, path)? {
+        let known = state.store.get_setting(NETWORK_KEYS)?.unwrap_or_default();
+        state.store.set_setting(NETWORK_KEYS, &format!("{known}{path}\n"))?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +165,13 @@ impl CredCache {
         let hit = |k: &str| if username.is_empty() { k.ends_with(&key) } else { k == key };
         self.passwords.lock().retain(|k, _| !hit(k));
         self.passphrases.lock().retain(|(k, _), _| !hit(k));
+    }
+}
+
+#[cfg(test)]
+impl CredCache {
+    pub fn remember_password(&self, account: &str, password: &str) {
+        self.passwords.lock().insert(account.into(), password.into());
     }
 }
 
@@ -310,6 +340,14 @@ pub fn resolve(state: &AppState, req: &ConnectRequest) -> CmdResult<Resolved> {
             passphrase: None,
         }
     };
+    if let Some(key) = r.key_path.as_deref().filter(|_| r.auth != "password") {
+        if req.allow_network_key {
+            allow_network_key(state, key)?;
+        }
+        if !network_key_allowed(state, key)? {
+            return Err(CmdError::new("NEED_KEY_OK", key.to_string()));
+        }
+    }
     if r.username.is_empty() {
         return Err(CmdError::new("NEED_USERNAME", "사용자 이름이 필요합니다"));
     }
@@ -597,6 +635,127 @@ pub fn maybe_save_password(state: &AppState, r: &Resolved, req: &ConnectRequest)
     }
 }
 
+/// Asks the server's `ls -ld` for the first 11 characters that it says about a path ("-rw-r-----+"), in a session next
+/// to whatever else the connection does.
+///
+/// The command is always the same, and the paths go to its input: somebody else may have chosen a name in them, and we
+/// do not know which shell the account has, so no quoting is safe (cmd.exe, PowerShell and fish all differ from `sh`).
+/// Every question has a number that nobody can guess, and only the line with that number is its answer: login scripts
+/// may print something at any time, and a link can lead to a "path" of several lines.
+/// A path is only sent once the command has answered to a first number. An account can have a program of its own in place
+/// of every command, and a shell there would run whatever it reads.
+/// BusyBox and Toybox do not show access control lists: there it says nothing.
+const LISTER: &str = r#"/bin/sh -c 'case "$(ls --help 2>&1)" in *[Bb]usy[Bb]ox*|*[Tt]oybox*) exit;; esac; read -r n; echo "TAC $n"; while IFS= read -r n && IFS= read -r p; do a=$(ls -ld -- "$p" 2>/dev/null | head -n 1 | cut -c 1-11); printf "\nTAC %s %s\n" "$n" "$a"; done'"#;
+/// The answer may wait behind data of another transfer on a slow link.
+const LISTER_LIMIT: Duration = Duration::from_secs(20);
+
+type Question = (String, String, oneshot::Sender<String>);
+
+#[derive(Default)]
+pub enum Lister {
+    #[default]
+    NotStarted,
+    Running(tokio::sync::mpsc::Sender<Question>),
+    /// this account may not run commands, or there is no such `ls`
+    None,
+}
+
+impl Lister {
+    /// `None`: nobody can tell.
+    pub async fn ask(&mut self, handle: &SshHandle, path: &str) -> Option<String> {
+        if path.contains(['\n', '\r', '\0']) {
+            return None;
+        }
+        if matches!(self, Lister::NotStarted) {
+            *self = Lister::start(handle).await.unwrap_or(Lister::None);
+        }
+        let work = async {
+            let Lister::Running(tx) = self else { return None };
+            let (answer, got) = oneshot::channel();
+            tx.send((uuid::Uuid::new_v4().simple().to_string(), path.to_string(), answer)).await.ok()?;
+            got.await.ok()
+        };
+        let answer = tokio::time::timeout(LISTER_LIMIT, work).await.ok().flatten();
+        if answer.is_none() {
+            *self = Lister::None;
+        }
+        answer
+    }
+
+    async fn start(handle: &SshHandle) -> Option<Lister> {
+        let mut ch = tokio::time::timeout(LISTER_LIMIT, handle.channel_open_session()).await.ok()?.ok()?;
+        let hello = async {
+            ch.exec(true, LISTER).await.ok()?;
+            greeted(&mut ch).await
+        };
+        if tokio::time::timeout(LISTER_LIMIT, hello).await.ok().flatten().is_none() {
+            let _ = ch.close().await; // whatever runs there must not go on until the tab is closed
+            return None;
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(answer_questions(ch, rx));
+        Some(Lister::Running(tx))
+    }
+}
+
+/// Waits until the command has shown that it runs.
+async fn greeted(ch: &mut russh::Channel<client::Msg>) -> Option<()> {
+    let n = uuid::Uuid::new_v4().simple().to_string();
+    ch.data(format!("{n}\n").as_bytes()).await.ok()?;
+    let mark = format!("TAC {n}\n");
+    let mut out = Vec::new();
+    loop {
+        match ch.wait().await? {
+            ChannelMsg::Data { data } => out.extend_from_slice(&data),
+            ChannelMsg::Failure | ChannelMsg::Eof | ChannelMsg::Close => return None,
+            _ => {}
+        }
+        if out.windows(mark.len()).any(|w| w == mark.as_bytes()) {
+            return Some(());
+        }
+        if out.len() > 64 * 1024 {
+            out.drain(..out.len() - mark.len());
+        }
+    }
+}
+
+/// Ends when the tab is closed or the command ends. Always reads what the command prints: if nobody did, the whole
+/// connection would stand still after a while.
+async fn answer_questions(ch: russh::Channel<client::Msg>, mut questions: tokio::sync::mpsc::Receiver<Question>) {
+    let (mut read, write) = ch.split();
+    let mut open: Option<(String, oneshot::Sender<String>)> = None;
+    let mut buf = Vec::new();
+    loop {
+        tokio::select! {
+            q = questions.recv() => {
+                let Some((n, path, answer)) = q else { break };
+                if write.data(format!("{n}\n{path}\n").as_bytes()).await.is_err() {
+                    break;
+                }
+                open = Some((format!("TAC {n} "), answer));
+            }
+            msg = read.wait() => match msg {
+                Some(ChannelMsg::Data { data }) => {
+                    buf.extend_from_slice(&data);
+                    while let Some(end) = buf.iter().position(|c| *c == b'\n') {
+                        let line: Vec<u8> = buf.drain(..=end).collect();
+                        let line = String::from_utf8_lossy(&line[..end]);
+                        if let Some((mark, answer)) = open.take_if(|(mark, _)| line.starts_with(mark.as_str())) {
+                            let _ = answer.send(line[mark.len()..].to_string());
+                        }
+                    }
+                    if buf.len() > 64 * 1024 {
+                        buf.clear();
+                    }
+                }
+                None | Some(ChannelMsg::Failure | ChannelMsg::Eof | ChannelMsg::Close) => break,
+                _ => {}
+            },
+        }
+    }
+    let _ = write.close().await;
+}
+
 // ---------------------------------------------------------------- terminal panes
 
 pub struct Pane {
@@ -819,6 +978,7 @@ mod tests {
             password: None,
             passphrase: None,
             save_password: false,
+            allow_network_key: false,
         };
         assert_eq!(resolve(&st, &req).unwrap().password.as_deref(), Some("typed-new"));
         assert!(st.store.get_session(&id).unwrap().unwrap().has_password, "the stored one is left alone");
@@ -849,9 +1009,47 @@ mod tests {
             password: None,
             passphrase: None,
             save_password: false,
+            allow_network_key: false,
         };
         st.creds.passphrases.lock().insert((cache_key("u", "h", 22), Some("a".into())), "for-a".into());
         assert_eq!(resolve(&st, &req("a")).unwrap().passphrase.as_deref(), Some("for-a"));
         assert_eq!(resolve(&st, &req("b")).unwrap().passphrase, None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod lister_tests {
+    use super::LISTER;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    /// The command itself, with the shell of this machine in place of the server's.
+    #[test]
+    fn every_question_gets_its_own_answer_whatever_the_names_are() {
+        let dir = std::env::temp_dir().join(format!("tac-ls-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let names = ["plain", "it's; touch RAN; '", "$(touch RAN)", "back\\slash", " spaces "];
+        for n in names {
+            std::fs::write(dir.join(n), "").unwrap();
+        }
+        // looks like the answers to the next questions
+        std::os::unix::fs::symlink("x\nTAC 1 -rw-rw-rw-+\nTAC 2 -rw-rw-rw-+", dir.join("trap")).unwrap();
+        let mut child = Command::new("sh").arg("-c").arg(LISTER).current_dir(&dir).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut ask = String::from("hello\n0\ntrap\n");
+        for (i, n) in names.iter().chain(&["missing"]).enumerate() {
+            ask += &format!("{}\n{n}\n", i + 1);
+        }
+        child.stdin.take().unwrap().write_all(ask.as_bytes()).unwrap();
+        let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+        let out = out.strip_prefix("TAC hello\n").expect("the greeting comes first");
+        let lines: Vec<_> = out.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), 7, "{out}");
+        assert!(lines[0].starts_with("TAC 0 l"));
+        for (i, l) in lines[1..6].iter().enumerate() {
+            assert!(l.starts_with(&format!("TAC {} -rw", i + 1)) && !l.contains('+'), "{l}");
+        }
+        assert_eq!(lines[6], "TAC 6 ");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), names.len() + 1, "nothing ran");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

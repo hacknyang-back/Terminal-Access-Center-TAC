@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
-import { api, Channel, errCode, errMsg, fmtSize, fmtTime, toRequest, tildify, uid, untildify, type Entry, type PaneEvent, type Target, type TransferEvent } from "./api";
+import { api, Channel, errCode, errMsg, fmtSize, fmtTime, plain, toRequest, tildify, uid, untildify, type Entry, type PaneEvent, type Target, type TransferEvent } from "./api";
 import { Icon } from "./icons";
 import { showMenu } from "./ContextMenu";
 import { applyTransferEvent, setRunning, type Transfer } from "./transfers";
 import { toast, ui } from "./ui";
 
 type Side = "local" | "remote";
+
+/** what is being dragged from one panel to the other. Not taken from the drop itself: other programs can fill that in. */
+let dragged: { side: Side; entries: Entry[] } | null = null;
 
 const isWin = navigator.userAgent.includes("Windows");
 const lsep = isWin ? "\\" : "/";
@@ -98,7 +101,7 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
   );
 
   const connect = useCallback(
-    async (secrets?: { username?: string; password?: string; passphrase?: string; savePassword?: boolean }) => {
+    async (secrets?: { username?: string; password?: string; passphrase?: string; savePassword?: boolean; allowNetworkKey?: boolean }) => {
       const seq = ++connectSeq.current;
       const target = targetRef.current;
       setStatus("connecting");
@@ -117,7 +120,13 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
       } catch (e) {
         if (seq !== connectSeq.current) return; // the tab was closed: ask nothing
         const code = errCode(e);
-        if (code === "NEED_USERNAME") {
+        if (code === "NEED_KEY_OK") {
+          const ok = await ui.allowNetworkKey(errMsg(e));
+          if (seq !== connectSeq.current) return;
+          if (ok) return connect({ ...secrets, allowNetworkKey: true });
+          setStatus("error");
+          return setStatusMsg("다른 컴퓨터에 있는 키 파일이라 열지 않았습니다");
+        } else if (code === "NEED_USERNAME") {
           const u = await ui.askText(`${target.host} 접속 (SFTP)`, "사용자 이름 (login as)");
           if (seq !== connectSeq.current) return;
           if (u) return connect({ ...secrets, username: u.trim() }); // kept only once it worked, so a typo can be corrected
@@ -162,7 +171,7 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
     const ch = new Channel<TransferEvent>();
     ch.onmessage = (ev) => setTransfers((ts) => ts.map((x) => (x.id === t.id ? applyTransferEvent(x, ev) : x)));
     try {
-      await api.sftpTransfer(sftpId, t.id, t.direction, t.items, t.overwrite, ch);
+      await api.sftpTransfer(sftpId, t.id, t.direction, t.items, ch);
     } catch (e) {
       // no "finished" event comes when the transfer could not even start (connection lost)
       setTransfers((ts) => ts.map((x) => (x.id === t.id && x.state === "running" ? { ...x, state: "failed", error: errMsg(e) } : x)));
@@ -181,15 +190,17 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
       toast("로컬 폴더를 먼저 여세요", "error");
       return;
     }
-    const names = new Set(to.entries.map((e) => e.name));
-    const conflicts = entries.filter((e) => names.has(e.name));
+    // the name it gets over there; Windows does not tell "A.txt" from "a.txt"
+    const key = (n: string) => (from === "remote" && isWin ? n.toLowerCase() : n);
+    const names = new Set(to.entries.map((e) => key(e.name)));
+    const conflicts = entries.filter((e) => names.has(key((from === "remote" && e.localName) || e.name)));
     let overwrite = false;
     if (conflicts.length) {
       const r = await ui.confirm({
         title: "같은 이름이 있습니다",
         body: `${conflicts.length}개 항목이 대상 폴더에 이미 있습니다.\n${conflicts
           .slice(0, 8)
-          .map((c) => "• " + c.name)
+          .map((c) => "• " + plain(c.name))
           .join("\n")}${conflicts.length > 8 ? "\n…" : ""}`,
         okText: "덮어쓰기",
         danger: true,
@@ -201,9 +212,8 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
     const t: Transfer = {
       id: uid("xfer"),
       direction: from === "local" ? "upload" : "download",
-      label: entries.length === 1 ? entries[0].name : `${entries[0].name} 외 ${entries.length - 1}개`,
-      items: entries.map((e) => ({ src: e.path, destDir: to.path })),
-      overwrite,
+      label: entries.length === 1 ? plain(entries[0].name) : `${plain(entries[0].name)} 외 ${entries.length - 1}개`,
+      items: entries.map((e) => ({ src: e.path, destDir: to.path, overwrite: overwrite && conflicts.includes(e) })),
       bytes: 0,
       total: 0,
       speed: 0,
@@ -259,7 +269,7 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
       title: side === "local" ? "로컬 파일 삭제" : "서버 파일 삭제",
       body: `${entries.length}개 항목을 삭제합니다${dirs ? ` (폴더 ${dirs}개는 안의 내용까지 모두)` : ""}. 되돌릴 수 없습니다.\n${entries
         .slice(0, 8)
-        .map((e) => "• " + e.name)
+        .map((e) => "• " + plain(e.name))
         .join("\n")}`,
       okText: "삭제",
       danger: true,
@@ -379,15 +389,15 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
             {transfers.map((t) => (
               <div key={t.id} className={"xfer " + t.state}>
                 <span className="xfer-dir">{t.direction === "upload" ? "↑" : "↓"}</span>
-                <span className="xfer-name" title={tildify(t.file || t.label)}>{tildify(t.label)}</span>
+                <span className="xfer-name" title={plain(tildify(t.file || t.label))}>{tildify(t.label)}</span>
                 <div className="bar">
                   <div style={{ width: `${t.total ? Math.min(100, (t.bytes / t.total) * 100) : t.state === "done" ? 100 : 0}%` }} />
                 </div>
-                <span className="xfer-info" title={tildify(t.notes.join("\n"))}>
+                <span className="xfer-info" title={plain(tildify(t.notes.join("\n")), true)}>
                   {t.state === "running" && `${fmtSize(t.bytes)} / ${fmtSize(t.total)} · ${fmtSize(t.speed)}/s`}
                   {t.state === "done" && `완료 · ${fmtSize(t.total)}${t.speed ? ` · ${fmtSize(t.speed)}/s` : ""}${t.skipped ? ` · ${t.skipped}개 건너뜀` : ""}`}
                   {t.state === "cancelled" && "취소됨"}
-                  {t.state === "failed" && <span className="err" title={tildify([t.error, ...t.notes].join("\n"))}>실패: {t.error}</span>}
+                  {t.state === "failed" && <span className="err" title={plain(tildify([t.error, ...t.notes].join("\n")), true)}>실패: {plain(t.error ?? "", true)}</span>}
                 </span>
                 {t.state === "running" ? (
                   <button className="btn small ghost" onClick={() => api.sftpCancel(t.id)}>취소</button>
@@ -540,10 +550,11 @@ function FilePanel(p: {
         onDragLeave={() => setDropOver(false)}
         onDrop={(e: DragEvent) => {
           setDropOver(false);
-          const raw = e.dataTransfer.getData(otherMime);
-          if (!raw) return;
+          const d = dragged;
+          dragged = null;
+          if (!d || d.side === p.side || !e.dataTransfer.types.includes(otherMime)) return;
           e.preventDefault();
-          p.onDropFromOther(JSON.parse(raw) as Entry[]);
+          p.onDropFromOther(d.entries);
         }}
       >
         <div className="file-row header">
@@ -564,14 +575,15 @@ function FilePanel(p: {
             onContextMenu={(e) => menu(e, r)}
             draggable={p.state.path !== "" || p.side === "remote"}
             onDragStart={(e) => {
-              const items = p.state.sel.has(r.path) ? selected : [r];
-              e.dataTransfer.setData(dragMime, JSON.stringify(items));
+              dragged = { side: p.side, entries: p.state.sel.has(r.path) ? selected : [r] };
+              e.dataTransfer.setData(dragMime, "1");
               e.dataTransfer.effectAllowed = "copy";
             }}
+            onDragEnd={() => (dragged = null)}
           >
             <span className="fname">
               <Icon name={r.isDir ? "folder" : r.isLink ? "link" : "file"} size={14} className={r.isDir ? "folder-ico" : "file-ico"} />
-              <span>{r.name}</span>
+              <span>{plain(r.name)}</span>
             </span>
             <span className="num">{r.isDir ? "" : fmtSize(r.size)}</span>
             <span className="num">{fmtTime(r.mtime)}</span>

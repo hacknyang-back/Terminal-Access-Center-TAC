@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { api, errMsg, tildify, untildify, type ImportItem } from "./api";
+import { api, errMsg, plain, tildify, untildify, type ImportItem } from "./api";
 import { Modal } from "./Dialogs";
 import { toast } from "./ui";
 
@@ -127,10 +127,13 @@ export function ImportDialog(props: { onClose: () => void; onDone: () => void })
                     setChecked(n);
                   }}
                 />
-                <span>{it.name}</span>
-                <span className="mono small">{it.username ? it.username + "@" : ""}{it.host}:{it.port}</span>
-                <span>{it.group}</span>
-                <span className="muted small" title={it.notes.join("\n")}>{it.notes.join(" · ")}</span>
+                <span>{plain(it.name)}</span>
+                <span className="mono small" title={it.keyPath ? `키 파일: ${plain(tildify(it.keyPath))}` : undefined}>
+                  {plain(`${it.username ? it.username + "@" : ""}${it.host}:${it.port}`)}
+                  {it.keyPath && ` · 키 ${plain(tildify(it.keyPath))}`}
+                </span>
+                <span>{plain(it.group)}</span>
+                <span className="muted small" title={plain(it.notes.join("\n"), true)}>{plain(it.notes.join(" · "))}</span>
               </label>
             ))}
           </div>
@@ -138,7 +141,7 @@ export function ImportDialog(props: { onClose: () => void; onDone: () => void })
             <details className="hint">
               <summary>건너뛴 항목 {warnings.length}개</summary>
               {warnings.map((w, i) => (
-                <div key={i}>{w}</div>
+                <div key={i}>{plain(w)}</div>
               ))}
             </details>
           )}

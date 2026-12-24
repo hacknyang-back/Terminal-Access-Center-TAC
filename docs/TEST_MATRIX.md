@@ -4,6 +4,7 @@
 검증자: **자동** = Claude Code가 스크립트·빌드로 확인 · **강사님** = 사람이 실제 Windows 앱에서 확인
 
 ## 현재 요약 (2026-12-10)
+- **2026-12-24 추가**: v1.3.0 빌드를 Windows에서 Portable로 켜서 확인한 것은 아래 "v1.3.0 Windows 확인" 표에 있다. 그 표에 없는 Windows 항목은 여전히 확인하지 않았다.
 - **Linux 열**: 클라우드 Ubuntu 24.04에서 실제 OpenSSH 9.6 서버(loopback)를 대상으로 확인한 결과. 코어 로직과 UI 동작의 근거이지, Windows 품질의 근거가 아니다.
 - **Windows 열**: 필수 시나리오(T01~T29)는 전부 NOT TESTED. 강사님 PC(Windows 11 Pro)에서 MSVC 네이티브 빌드, 단위 테스트 5개, 첫 실행(창 표시)만 확인했다. 아래 "Windows 네이티브 빌드 검증" 표 참고.
 - Windows에서는 e2e 테스트를 돌리지 않았다(`TAC_E2E` 미설정 시 e2e 7개는 아무것도 하지 않고 통과로 표시되므로 PASS 근거가 아니다).
@@ -66,6 +67,49 @@
 
 Windows에서 직접 확인할 것은 [`TO_VERIFY.md`](TO_VERIFY.md)에 있다. 전부 NOT RUN이다.
 
+## v1.3.0 변경 확인: 2차 보안 점검 (2026-12-24)
+환경은 위와 같다(Ubuntu 24.04, OpenSSH 9.6 loopback, rustc 1.97.0, Node.js 22.24.0). "1.2.1" 열은 같은 시험을 v1.2.1에 했을 때의 결과다. 약점의 설명은 [`SECURITY_LESSONS.md`](SECURITY_LESSONS.md)에 있다.
+
+| 항목 | 1.2.1 | 1.3.0 (Linux) | Windows | 근거 |
+|---|---|---|---|---|
+| ACL이 있는 파일을 덮어써도 ACL·권한·소유자·하드 링크 유지 (`copy-data`가 있는 서버와 없는 서버) | FAIL | PASS | NOT TESTED | e2e_24 |
+| 읽기 전용 파일의 ACL, 폴더의 기본 ACL, 셸이 실행할 만한 파일 이름 | FAIL | PASS | NOT TESTED | e2e_29, `ssh::lister_tests` |
+| 올리는 동안 바꾼 권한 유지 | FAIL (600으로 바꿔도 644가 됨) | PASS | NOT TESTED | e2e_24 |
+| 올리기·이름 바꾸기·새 폴더 중 폴더를 링크로 바꿔치기 | FAIL (링크 너머 파일을 덮어씀) | PASS (12초 동안 계속 바꿔도 안전) | NOT TESTED | e2e_25 |
+| 폴더 삭제 중 바꿔치기 | FAIL (링크 너머 300개 모두 삭제) | PASS (300개 모두 남음) | NOT TESTED | e2e_26 |
+| 그룹이 쓸 수 있는 폴더에서 평소 작업: 올리는 중 다른 작업, 링크, 실행 중인 프로그램, 취소 뒤 재시도, 폴더 300개 | PASS | PASS | NOT TESTED | e2e_27 |
+| 마지막 쓰기 중 파일이 교체되면 알리고 새 내용을 남김 | FAIL (ACL이 사라짐) | PASS | NOT TESTED | e2e_28 |
+| 내 링크가 가리키는 길에 놓인 남의 링크, 목록을 볼 수 없는 제출용 폴더 | FAIL (남의 링크를 따라감) | PASS | NOT TESTED | e2e_30 |
+| 공유 폴더에서 남의 파일을 덮어쓰지 않음 | — | PASS (흉내 낸 서버) | NOT TESTED | 단위 시험 `other_servers` |
+| 비정상적인 목록과 아주 긴 링크에 꺼지지 않음 | FAIL (스택이 넘쳐 꺼짐) | PASS (흉내 낸 서버) | NOT TESTED | 단위 시험 `other_servers` |
+| 저장된 키 암호만 삭제 | FAIL (기능 없음) | PASS | PASS (삭제까지. 지운 뒤의 접속은 NOT TESTED) | 화면 시험, 단위 시험, Windows 앱 화면 |
+| 지운 비밀이 메모리와 디스크에 남지 않음 | FAIL | PASS (암호문 자리에 넣은 시험 자료) | PASS (앱에서는 진짜 DPAPI 암호문이 `tac.db`에서 사라짐. 메모리는 단위 시험만) | 단위 시험 `store`, `tests`, Windows 앱 화면 |
+| 주소 칸의 비밀번호 거절, 예전에 저장된 것 제거 | FAIL | PASS | NOT TESTED | 화면 시험, 앱 화면 |
+| 한 줄 붙여넣기가 저절로 실행되지 않음, 숨긴 표시 제거, 브라우저 붙여넣기 | FAIL | PASS | NOT TESTED | 화면 시험, 앱 화면 |
+| 확인 창에 보인 파일만 덮어쓰기, 이름 속이기, 바깥에서 끌어다 놓기 | FAIL | PASS | NOT TESTED | 화면 시험, 앱 화면(패널 사이 끌기) |
+| 다른 컴퓨터의 키 파일을 가져오지 않고, 열기 전에 물음 | FAIL | PASS | PASS (가져오기. 열기 전에 묻는 창은 앱에서 NOT TESTED) | 단위 시험, 화면 시험, Windows 앱 화면 |
+| 내려받는 동안 같은 이름으로 생긴 파일을 덮어쓰지 않음 | — (고치기 전 코드에서 FAIL) | NOT TESTED | PASS (단위 시험) | `other_servers::a_file_that_turns_up_during_a_download_is_left_alone` |
+| 워크플로: 커밋 고정, 쓰기 권한 분리 | FAIL | PASS (설정 파일 검사) | — | `tests/workflow.test.mjs`. 태그를 올렸을 때의 publish 작업은 NOT TESTED |
+| `cargo audit`, `npm audit` 취약점 | 0건 | 0건 | — | 2026-12-24 |
+| Windows 빌드와 단위 시험 (GitHub Actions, `v*` 태그 없이) | — | — | PASS (`cargo test --locked`와 `npm run tauri build`. 서버가 필요한 시험은 건너뜀, 화면은 띄우지 않음) | 2026-12-24 [실행 51491585688](https://github.com/hacknyang-back/terminal-access-center-tac/actions/runs/51491585688) |
+| 전체 자동 시험 | — | PASS (화면 52, Rust 69, 건너뛴 것 없음, 1GB 전송 SHA-256 일치 포함) | 화면 52개와 서버가 필요 없는 Rust 40개 PASS. 서버가 필요한 e2e 22개는 NOT TESTED | 2026-12-24 한 번. Linux에서 돌린 것은 내려받기 수정(바로 위)이 들어가기 전의 코드다 |
+
+### v1.3.0 Windows 확인 (2026-12-24, 강사님 PC, 자동)
+환경: Windows 11 Pro 10.0.26300, Node.js 26.15.1, rustc 1.100.1. 앱은 GitHub Actions가 만든 `tac.exe`([실행 51495719588](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/51495719588), 커밋 `faebd29`, SHA-256 `1160697205e634defc04a442fa11f91c1061c7f6ab3d145d4da500ee9a7fcf57`)를 새 폴더에 `portable.flag`와 함께 두고 켰다. 화면은 WebView2 원격 디버깅으로 읽고 눌렀다. 실제 마우스·키보드·클립보드와 서버는 쓰지 않았고, 설치 파일은 실행하지 않았다. 세션은 모두 가짜(192.0.2.x)다.
+
+| 항목 | 결과 | 근거 |
+|---|---|---|
+| `npm ci`, `npm test`, `npm run build` | PASS | 화면 시험 52개. 처음에는 51개였다. git이 워크플로 파일을 CRLF로 풀어 놓아 시험의 정규식이 맞지 않은 것이라, 시험이 줄바꿈을 LF로 바꿔 읽게 고쳤다 |
+| Windows 빌드, `cargo test --locked` | PASS | [실행 51495719588](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/51495719588). "ok" 62개 가운데 e2e 22개는 서버가 없어 건너뛴 것이다 |
+| 새로 고침 없이 세션 목록과 터미널이 보이고 화면 오류가 없음 | PASS | 화면 캡처, 콘솔 오류 0건. 터미널은 아무도 듣지 않는 내 PC의 포트에 연결해 거절 안내가 나오는 것까지 보았다 |
+| 창이 TAC가 아닌 주소로 가지 않음 | PASS | 페이지에서 `location.href`를 바꿔도 그대로. 탐색기에서 실제로 끌어다 놓는 것은 NOT TESTED |
+| 자료가 exe 옆 `data\`에 생김 | PASS | `tac.db`와 WebView2 폴더가 모두 `data` 안. exe 옆에 다른 파일이 생기지 않음. 설치된 TAC의 자료를 건드리지 않으려고 `%APPDATA%`는 열어 보지 않았다 |
+| v1.2.1의 Portable 폴더에서 exe만 바꿔 열기 | PASS | 세션 3개, 그룹 3개, 화면 설정, 저장된 비밀번호(DPAPI로 풀어 같은 값)가 그대로. 호스트 키, 열려 있던 탭, 저장된 비밀번호로 하는 접속은 NOT TESTED |
+| `IdentityFile \\localhost\c$\id`가 든 config 미리보기와 가져오기 | PASS | 키 경로 없이 나오고 참고 칸에 이유가 있음. 칸이 좁아 이유의 앞부분만 보이고 나머지는 마우스를 올리면 나온다. 저장된 세션에도 키 경로가 없음 |
+| 저장된 키 암호만 삭제 | PASS | 우클릭 메뉴로 지운 뒤, 그리고 다시 켠 뒤에도 세션과 나머지가 그대로. 세션 편집에도 항목이 있음 |
+| 새로 저장한 비밀번호와 키 암호가 평문으로 남지 않음 | PASS | `data` 폴더의 파일 191개에서 찾지 못함(UTF-8, UTF-16) |
+| 창을 닫으면 끝남 | PASS | 4번 모두 `tac.exe`와 그 WebView2 프로세스가 남지 않음 |
+
 자동 테스트 실행: `npm test`, 그리고 `cd src-tauri && TAC_E2E=1 cargo test e2e -- --nocapture --test-threads=1` (환경 변수는 `src/e2e.rs` 상단 참고)
 
 ## 필수 시나리오
@@ -84,7 +128,7 @@ Windows에서 직접 확인할 것은 [`TO_VERIFY.md`](TO_VERIFY.md)에 있다. 
 | T11 | UTF-8 한글 출력 | 자동 | PASS | NOT TESTED | e2e_01, 앱 화면 |
 | T11b | **한글 IME 조합 입력** | 강사님 | NOT TESTED | NOT TESTED | 자동화 불가. 조합 중 글자 깨짐·중복 입력 여부 확인 필요 |
 | T12 | 복사·붙여넣기 (선택 복사, 우클릭, Ctrl+Shift+C/V) | 강사님 | NOT TESTED | NOT TESTED | 코드 구현됨, 화면에서 미확인 |
-| T13 | 여러 줄 붙여넣기 확인, 제어문자 경고 | 강사님 | NOT TESTED | NOT TESTED | 코드 구현됨, 화면에서 미확인 |
+| T13 | 여러 줄 붙여넣기 확인, 제어문자 경고 | 자동+강사님 | PASS | NOT TESTED | 2026-12-24 앱 화면: 여러 줄과 ESC가 든 글에서 확인 창, 취소와 붙여넣기 |
 | T14 | 연결 끊김 감지 후 Enter 재접속 | 자동 | PASS | NOT TESTED | e2e_05: sshd KILL 즉시 감지, 정지(SIGSTOP)는 keepalive로 59초에 감지. 앱 화면에서 Enter 재접속 확인. 실제 네트워크 단절(랜선·VM 일시정지)은 미확인 |
 | T15 | 특정 탭 장애 시 다른 탭 정상 | 자동 | PASS | NOT TESTED | e2e_05: 1개 정지·1개 종료 상태에서 나머지 10개 1초 내 응답 |
 | T16 | SFTP 업로드 | 자동 | PASS | NOT TESTED | e2e_07 (코어). 화면에서는 다운로드만 확인 |
@@ -94,13 +138,13 @@ Windows에서 직접 확인할 것은 [`TO_VERIFY.md`](TO_VERIFY.md)에 있다. 
 | T20 | 파일 충돌, 권한 오류 처리 | 자동 | PASS | NOT TESTED | e2e_07: 건너뛰기/덮어쓰기, `/root` 업로드 시 PERMISSION_DENIED. 충돌 대화상자 화면은 미확인 |
 | T21 | 전송 취소, 재시도 | 자동 | PASS | NOT TESTED | e2e_07: 취소 후 반쪽 파일 없음, 재시도 성공. 화면 버튼은 미확인 |
 | T22 | Xshell 세션 가져오기 | 자동+강사님 | NOT TESTED | NOT TESTED | 파서 단위 테스트만 통과(직접 만든 UTF-16 샘플). **실제 Xshell이 만든 .xsh 파일로는 한 번도 확인하지 않음** |
-| T23 | OpenSSH config 가져오기 | 자동 | NOT TESTED | NOT TESTED | 파서 단위 테스트만 통과. 화면 흐름 미확인 |
-| T24 | 인증정보 평문 저장 여부 | 자동 | BLOCKED | NOT TESTED | DPAPI는 Windows 전용. Linux 빌드는 저장 자체를 거부함. Windows에서 저장 후 `tac.db`를 열어 확인 필요 |
+| T23 | OpenSSH config 가져오기 | 자동 | NOT TESTED | PASS | 2026-12-24 v1.3.0 앱 화면: 직접 만든 config를 미리보고 세션 2개를 가져옴 |
+| T24 | 인증정보 평문 저장 여부 | 자동 | BLOCKED | PASS | DPAPI는 Windows 전용. Linux 빌드는 저장 자체를 거부함. 2026-12-24 v1.3.0: 저장 뒤 `data` 폴더 전체에 평문 없음 |
 | T25 | 종료 후 재실행 (작업 공간 복원) | 자동+강사님 | PASS | NOT TESTED | 앱 화면: 재실행 시 분할 배치까지 복원, 비밀번호가 필요한 탭은 Enter 대기 |
 | T26 | DPI 100/125/150%, 창 크기 변경 | 강사님 | NOT TESTED | NOT TESTED | |
 | T27 | 8시간 사용, 메모리 | 강사님 | NOT TESTED | NOT TESTED | |
 | T28 | Windows 설치·제거 | 강사님 | — | NOT TESTED | |
-| T29 | Portable 실행, 다른 PC에서 인증정보 복호화 불가 | 강사님 | — | NOT TESTED | `portable.flag` 로직은 코드 구현됨 |
+| T29 | Portable 실행, 다른 PC에서 인증정보 복호화 불가 | 강사님 | — | NOT TESTED | Portable 실행은 2026-12-24 확인(위 표). 다른 PC에서 풀리지 않는 것은 아직 |
 | T30 | 기존 버전에서 업그레이드 | — | — | — | LATER |
 
 ## 추가 자동 검증 (Linux)

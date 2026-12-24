@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod e2e;
 mod import;
+mod remote;
 mod secret;
 mod sftp;
 mod ssh;
@@ -72,7 +73,11 @@ fn app_info(state: State<'_, AppState>) -> AppInfo {
 fn open_data_dir(state: State<'_, AppState>) -> CmdResult<()> {
     let dir = state.store.data_dir.clone();
     #[cfg(windows)]
-    let r = std::process::Command::new("explorer").arg(&dir).spawn();
+    let r = {
+        // With the name alone, Windows looks in the folder of tac.exe first: a file that somebody put there would run
+        let windows = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
+        std::process::Command::new(windows.join("explorer.exe")).arg(&dir).spawn()
+    };
     #[cfg(target_os = "macos")]
     let r = std::process::Command::new("open").arg(&dir).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -121,6 +126,13 @@ fn validate_session(s: &SessionInput) -> CmdResult<()> {
     if s.host.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(CmdError::new("BAD_REQUEST", "호스트에 공백을 넣을 수 없습니다"));
     }
+    if s.host.contains('@') {
+        // "user:password@host": it would be stored and shown as it is
+        return Err(CmdError::new("BAD_REQUEST", "호스트에는 주소만 적으세요. 사용자 이름과 비밀번호는 따로 입력합니다"));
+    }
+    if [&s.name, &s.username, &s.group].iter().any(|t| t.chars().any(sftp::misleading)) {
+        return Err(CmdError::new("BAD_REQUEST", "이름, 사용자, 그룹에 보이지 않는 문자나 제어 문자가 있습니다"));
+    }
     if s.port == 0 {
         return Err(CmdError::new("BAD_REQUEST", "포트 번호가 올바르지 않습니다"));
     }
@@ -150,7 +162,17 @@ fn session_save(state: State<'_, AppState>, input: SessionInput) -> CmdResult<Sa
     let pw = blob(&input.password);
     let pp = blob(&input.passphrase);
     if pw.is_some() || pp.is_some() {
+        if let Some(id) = &input.id {
+            forget_typed(&state, id)?; // the account as it was until now
+        }
         state.creds.forget(input.username.trim(), input.host.trim(), input.port);
+    }
+    let before = match &input.id {
+        Some(id) => state.store.get_session(id)?.and_then(|s| s.key_path),
+        None => None,
+    };
+    if let Some(key) = input.key_path.as_ref().filter(|k| before.as_ref() != Some(k)) {
+        ssh::allow_network_key(&state, key)?; // typed or picked in the form just now
     }
     let id = state.store.save_session(&input, pw, pp)?;
     Ok(SaveResult { id, warning })
@@ -158,6 +180,7 @@ fn session_save(state: State<'_, AppState>, input: SessionInput) -> CmdResult<Sa
 
 #[tauri::command]
 fn session_delete(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    forget_typed(&state, &id)?;
     Ok(state.store.delete_session(&id)?)
 }
 
@@ -173,7 +196,22 @@ fn session_move(state: State<'_, AppState>, id: String, group: String) -> CmdRes
 
 #[tauri::command]
 fn session_forget_password(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    forget_typed(&state, &id)?;
     Ok(state.store.clear_password(&id)?)
+}
+
+#[tauri::command]
+fn session_forget_passphrase(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    forget_typed(&state, &id)?;
+    Ok(state.store.clear_passphrase(&id)?)
+}
+
+/// TAC remembers what worked until it ends. After "delete the saved password" it must not go on using that.
+fn forget_typed(state: &AppState, id: &str) -> CmdResult<()> {
+    if let Some(s) = state.store.get_session(id)? {
+        state.creds.forget(&s.username, &s.host, s.port);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -283,13 +321,12 @@ async fn sftp_transfer(
     transfer_id: String,
     direction: String,
     items: Vec<sftp::TransferItem>,
-    overwrite: bool,
     on_event: Channel<sftp::TransferEvent>,
 ) -> CmdResult<()> {
     if direction != "upload" && direction != "download" {
         return Err(CmdError::new("BAD_REQUEST", "잘못된 전송 방향"));
     }
-    sftp::transfer(&state, sftp_id, transfer_id, direction, items, overwrite, on_event).await
+    sftp::transfer(&state, sftp_id, transfer_id, direction, items, on_event).await
 }
 
 #[tauri::command]
@@ -348,8 +385,12 @@ fn import_defaults() -> ImportDefaults {
 
 #[tauri::command]
 async fn import_scan(kind: String, path: String) -> CmdResult<import::ImportPreview> {
-    let p = PathBuf::from(&path);
-    match kind.as_str() {
+    tauri::async_runtime::spawn_blocking(move || scan(&kind, &path)).await.map_err(|e| CmdError::new("ERROR", e.to_string()))?
+}
+
+fn scan(kind: &str, path: &str) -> CmdResult<import::ImportPreview> {
+    let p = PathBuf::from(path);
+    match kind {
         "xshell" => {
             if !p.is_dir() {
                 return Err(CmdError::new("NOT_FOUND", "Xshell 세션 폴더를 찾을 수 없습니다"));
@@ -359,7 +400,7 @@ async fn import_scan(kind: String, path: String) -> CmdResult<import::ImportPrev
         "openssh" => {
             let bytes = std::fs::read(&p)
                 .map_err(|e| CmdError::new("NOT_FOUND", format!("config 파일을 읽을 수 없습니다: {e}")))?;
-            Ok(import::parse_ssh_config(&import::decode_text(&bytes), &path))
+            Ok(import::parse_ssh_config(&import::decode_text(&bytes), path))
         }
         _ => Err(CmdError::new("BAD_REQUEST", "알 수 없는 형식")),
     }
@@ -410,7 +451,7 @@ fn apply_import(store: &Store, items: Vec<ImportApplyItem>, skip_duplicates: boo
             port: it.port,
             username: it.username,
             auth: it.auth,
-            key_path: it.key_path,
+            key_path: it.key_path.filter(|p| !import::is_network_path(p)),
             group: it.group,
             description: String::new(),
             password: None,
@@ -452,6 +493,17 @@ fn quit_after_cleanup(window: tauri::WebviewWindow) {
     });
 }
 
+/// Pages the window may go to: TAC's own (tauri://localhost, on Windows http://tauri.localhost) and, while developing,
+/// the one from `npm run dev`.
+fn is_tac(url: &tauri::Url) -> bool {
+    match (url.scheme(), url.host_str(), url.port()) {
+        ("tauri", Some("localhost"), None) => true,
+        ("http" | "https", Some("tauri.localhost"), None) => true,
+        ("http", Some("localhost"), Some(1420)) => cfg!(debug_assertions),
+        _ => false,
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let (dir, portable) = data_dir();
@@ -476,6 +528,10 @@ pub fn run() {
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(720.0, 420.0)
                 .visible(true)
+                // the window shows TAC and nothing else, whatever is dropped on it or clicked in it
+                .general_autofill_enabled(false) // WebView2 would remember what is typed into the fields
+                .on_navigation(is_tac)
+                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                 // HTML5 drag & drop is used for tabs and SFTP panels
                 .disable_drag_drop_handler();
             if portable {
@@ -509,6 +565,7 @@ pub fn run() {
             session_duplicate,
             session_move,
             session_forget_password,
+            session_forget_passphrase,
             group_create,
             group_rename,
             group_delete,
@@ -543,6 +600,81 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sessions_with_a_password_in_the_address_or_hidden_characters_are_refused() {
+        let ok = |host: &str, name: &str, user: &str| {
+            let s = serde_json::json!({ "name": name, "host": host, "port": 22, "username": user, "auth": "password", "group": "", "description": "" });
+            validate_session(&serde_json::from_value(s).unwrap()).is_ok()
+        };
+        assert!(ok("10.0.0.1", "웹 서버 é 🐱", "root") && ok("fe80::1", "", ""));
+        assert!(!ok("root:secret@10.0.0.1", "", "") && !ok("root@10.0.0.1", "", ""));
+        assert!(!ok("h", "a\u{202e}b", "root") && !ok("h", "a", "ro\u{1b}[2Jot"));
+    }
+
+    /// 1.2.1 imported such paths without a word.
+    #[test]
+    fn a_key_file_on_another_computer_is_only_opened_when_the_user_agrees() {
+        let st = e2e::state();
+        let req = |path: &str, ok: bool| {
+            let r = serde_json::json!({ "host": "h", "username": "u", "auth": "key", "keyPath": path, "allowNetworkKey": ok });
+            ssh::resolve(&st, &serde_json::from_value(r).unwrap()).map(drop).map_err(|e| e.code)
+        };
+        let evil = r"\\evil\s\id";
+        assert_eq!(req("/home/u/id", false), Ok(()));
+        assert_eq!(req(evil, false), Err("NEED_KEY_OK"));
+        assert_eq!(req(evil, true), Ok(()));
+        assert_eq!(req(evil, false), Ok(()), "asked once");
+        assert_eq!(req(r"\\evil\s\id2", false), Err("NEED_KEY_OK"));
+        assert_eq!(req("\\\\evil\\s\\i\rd", true), Err("BAD_REQUEST"), "could not be remembered");
+        std::fs::remove_dir_all(&st.store.data_dir).ok();
+    }
+
+    #[test]
+    fn the_window_only_shows_tac() {
+        let ok = |u: &str| is_tac(&u.parse().unwrap());
+        for u in ["tauri://localhost/", "http://tauri.localhost/index.html", "https://tauri.localhost/"] {
+            assert!(ok(u), "{u}");
+        }
+        for u in ["file:///C:/Users/x/page.html", "https://example.com/", "http://tauri.localhost.evil.com/", "http://tauri.localhost:8080/", "data:text/html,x", "about:blank"] {
+            assert!(!ok(u), "{u}");
+        }
+    }
+
+    /// "Delete the saved password" also ends the use of the one that was typed.
+    #[test]
+    fn deleted_passwords_are_not_used_any_more() {
+        let st = e2e::state();
+        let mut input = SessionInput {
+            id: None,
+            name: "s".into(),
+            host: "Host".into(),
+            port: 22,
+            username: "u".into(),
+            auth: "password".into(),
+            key_path: None,
+            group: String::new(),
+            description: String::new(),
+            password: None,
+            passphrase: None,
+        };
+        let id = st.store.save_session(&input, None, None).unwrap();
+        let req = || serde_json::from_value::<ConnectRequest>(serde_json::json!({ "sessionId": id })).unwrap();
+        st.creds.remember_password("u@host:22", "typed");
+        assert_eq!(ssh::resolve(&st, &req()).unwrap().password.as_deref(), Some("typed"));
+        forget_typed(&st, &id).unwrap();
+        assert_eq!(ssh::resolve(&st, &req()).unwrap().password, None);
+        // the session goes to another server: what belongs to the old account is forgotten under the old name
+        st.creds.remember_password("u@host:22", "typed");
+        input.id = Some(id.clone());
+        input.host = "other".into();
+        forget_typed(&st, &id).unwrap();
+        st.store.save_session(&input, Some(None), None).unwrap();
+        input.host = "Host".into();
+        st.store.save_session(&input, None, None).unwrap();
+        assert_eq!(ssh::resolve(&st, &req()).unwrap().password, None);
+        std::fs::remove_dir_all(&st.store.data_dir).ok();
+    }
 
     #[test]
     fn one_bad_entry_does_not_stop_the_import() {

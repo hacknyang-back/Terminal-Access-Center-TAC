@@ -28,6 +28,20 @@ const DIM = "\x1b[90m";
 const RED = "\x1b[31m";
 const RST = "\x1b[0m";
 
+/** Taking a mark out can put another one together from the rest, so the end is looked at after every character. */
+export function withoutPasteMarks(text: string): string {
+  if (!text.includes("~")) return text;
+  const out: string[] = [];
+  for (const c of text) {
+    out.push(c);
+    if (c !== "~") continue;
+    const tail = out.slice(-6).join("");
+    const mark = tail.match(/(?:\x1b\[|\x9b)20[01]~$/); // eslint-disable-line no-control-regex
+    if (mark) out.length -= mark[0].length;
+  }
+  return out.join("");
+}
+
 export class PaneController {
   readonly id: string;
   target: Target;
@@ -69,6 +83,8 @@ export class PaneController {
       macOptionIsMeta: true,
       rightClickSelectsWord: false,
       minimumContrastRatio: 1,
+      // OSC 8: the server chooses both the text and the address of such a link. TAC does not open any.
+      linkHandler: { activate() {} },
       // OSC 52 is not enabled (no clipboard addon): remote output can never change the clipboard.
     });
     this.term.loadAddon(this.fit);
@@ -112,6 +128,17 @@ export class PaneController {
     this.term.attachCustomKeyEventHandler((e) => this.keyHandler(e));
     this.term.textarea?.addEventListener("focus", () => this.hooks.onFocus(this));
 
+    // The browser's own paste (a clipboard manager, a key TAC does not know) would go to xterm.js without the questions
+    // that TAC asks.
+    this.el.addEventListener(
+      "paste",
+      (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.paste(e.clipboardData?.getData("text/plain") ?? "");
+      },
+      true,
+    );
     this.el.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       if (getSettings().rightClickPaste && !e.ctrlKey && !e.shiftKey) {
@@ -242,13 +269,23 @@ export class PaneController {
 
   async paste(text: string) {
     if (!text) return;
-    // anything but TAB / CR / LF below 0x20, plus DEL and C1 controls, is suspicious
+    // anything but TAB / CR / LF below 0x20, plus DEL and C1 controls, is suspicious; so is text that reads differently
+    // from what it is (turned direction)
     // eslint-disable-next-line no-control-regex
-    const dangerous = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]/.test(text);
-    const multiline = /\r|\n/.test(text.replace(/[\r\n]+$/, ""));
-    if (dangerous || (multiline && getSettings().confirmMultilinePaste)) {
+    const dangerous = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]/.test(text);
+    // The shell takes a paste as text, not as typed keys, until it sees this mark: text must not bring its own.
+    text = withoutPasteMarks(text);
+    let end = text.length;
+    while (end > 0 && (text[end - 1] === "\n" || text[end - 1] === "\r")) end--;
+    const line = text.slice(0, end);
+    const multiline = /\r|\n/.test(line);
+    const ask = getSettings().confirmMultilinePaste;
+    // one copied line often ends with a line break, and that would run it right away: Enter stays with the user
+    if (!multiline && ask) text = line;
+    if (!text) return;
+    if (dangerous || (multiline && ask)) {
       const ok = await ui.confirmPaste(text, dangerous);
-      if (!ok) return;
+      if (!ok) return this.term.focus();
     }
     this.term.paste(text); // handles bracketed-paste mode and newline normalisation
     this.term.focus();
@@ -288,7 +325,7 @@ export class PaneController {
   }
 
   /** Connect (or reconnect). Prompts for missing credentials. */
-  async connect(secrets?: { password?: string; passphrase?: string; savePassword?: boolean; username?: string }): Promise<void> {
+  async connect(secrets?: { password?: string; passphrase?: string; savePassword?: boolean; username?: string; allowNetworkKey?: boolean }): Promise<void> {
     if (this.disposed || this.status === "connecting") return;
     this.pendingRestore = false;
     const seq = ++this.connectSeq;
@@ -350,7 +387,14 @@ export class PaneController {
       const code = errCode(e);
       const msg = errMsg(e);
       this.status = "idle";
-      if (code === "NEED_USERNAME") {
+      if (code === "NEED_KEY_OK") {
+        const ok = await ui.allowNetworkKey(msg);
+        if (seq !== this.connectSeq) return;
+        if (ok) return this.connect({ ...secrets, allowNetworkKey: true });
+        this.line("다른 컴퓨터에 있는 키 파일이라 열지 않았습니다", RED);
+        this.line("Enter 키를 누르면 다시 연결합니다.");
+        return this.setStatus("disconnected", "연결 안 됨");
+      } else if (code === "NEED_USERNAME") {
         const u = await ui.askText(`${t.host} 접속`, "사용자 이름 (login as)");
         if (seq !== this.connectSeq) return;
         if (u) return this.connect({ ...secrets, username: u.trim() });

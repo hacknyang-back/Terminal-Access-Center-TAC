@@ -65,6 +65,7 @@ impl Store {
         let conn = Connection::open(data_dir.join("tac.db"))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA secure_delete=ON;
              PRAGMA foreign_keys=ON;
              CREATE TABLE IF NOT EXISTS groups (name TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS sessions (
@@ -90,6 +91,11 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
+        // Up to 1.2.1, deleted secrets stayed in unused parts of the file: write it anew once.
+        if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 1 && conn.execute_batch("VACUUM").is_ok() {
+            let _ = conn.execute_batch("PRAGMA user_version=1");
+        }
+        scrub(&conn); // also what the last run could not finish
         Ok(Self { conn: Mutex::new(conn), data_dir: data_dir.to_path_buf() })
     }
 
@@ -128,12 +134,23 @@ impl Store {
     }
 
     pub fn clear_password(&self, id: &str) -> anyhow::Result<()> {
-        self.conn.lock().execute("UPDATE sessions SET password_blob=NULL WHERE id=?1", [id])?;
+        let c = self.conn.lock();
+        c.execute("UPDATE sessions SET password_blob=NULL WHERE id=?1", [id])?;
+        scrub(&c);
+        Ok(())
+    }
+
+    pub fn clear_passphrase(&self, id: &str) -> anyhow::Result<()> {
+        let c = self.conn.lock();
+        c.execute("UPDATE sessions SET passphrase_blob=NULL WHERE id=?1", [id])?;
+        scrub(&c);
         Ok(())
     }
 
     pub fn set_password_blob(&self, id: &str, blob: Option<Vec<u8>>) -> anyhow::Result<()> {
-        self.conn.lock().execute("UPDATE sessions SET password_blob=?2 WHERE id=?1", params![id, blob])?;
+        let c = self.conn.lock();
+        c.execute("UPDATE sessions SET password_blob=?2 WHERE id=?1", params![id, blob])?;
+        scrub(&c);
         Ok(())
     }
 
@@ -164,11 +181,15 @@ impl Store {
                 s.description
             ],
         )?;
+        let secrets = pw_blob.is_some() || pp_blob.is_some();
         if let Some(b) = pw_blob {
             c.execute("UPDATE sessions SET password_blob=?2 WHERE id=?1", params![id, b])?;
         }
         if let Some(b) = pp_blob {
             c.execute("UPDATE sessions SET passphrase_blob=?2 WHERE id=?1", params![id, b])?;
+        }
+        if secrets {
+            scrub(&c);
         }
         if !group.is_empty() {
             c.execute("INSERT OR IGNORE INTO groups(name) VALUES (?1)", [group])?;
@@ -190,7 +211,9 @@ impl Store {
     }
 
     pub fn delete_session(&self, id: &str) -> anyhow::Result<()> {
-        self.conn.lock().execute("DELETE FROM sessions WHERE id=?1", [id])?;
+        let c = self.conn.lock();
+        c.execute("DELETE FROM sessions WHERE id=?1", [id])?;
+        scrub(&c);
         Ok(())
     }
 
@@ -323,6 +346,12 @@ impl Store {
     }
 }
 
+/// Removes old versions of what was just changed from the write-ahead log. `secure_delete` takes care of the database
+/// file. If it fails (another TAC is reading), the next start does it.
+fn scrub(c: &Connection) {
+    let _ = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+}
+
 /// "/Lab//VM/ " and "Lab/VM" are the same place in the tree, so they are stored the same way.
 fn clean_group(path: &str) -> String {
     path.split('/').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/")
@@ -407,6 +436,73 @@ mod tests {
 
     fn group_of(s: &Store, name: &str) -> String {
         s.list_sessions().unwrap().into_iter().find(|x| x.name == name).unwrap().group
+    }
+
+    /// Everything TAC has on the disk, to look for bytes that should be gone.
+    fn on_disk(dir: &Path) -> Vec<u8> {
+        std::fs::read_dir(dir).unwrap().flat_map(|e| std::fs::read(e.unwrap().path()).unwrap()).collect()
+    }
+    fn has(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn deleted_secrets_are_gone_from_the_disk() {
+        let (s, dir) = temp_store();
+        let secret = |n: u8| [b"SECRET-BLOB-".as_slice(), &[b'0' + n; 200]].concat();
+        for (n, name) in ["a", "b", "c", "d"].iter().enumerate() {
+            add(&s, name, "");
+            let id = s.list_sessions().unwrap().into_iter().find(|x| x.name == *name).unwrap().id;
+            s.set_password_blob(&id, Some(secret(n as u8))).unwrap();
+        }
+        assert!(has(&on_disk(&dir), &secret(0)), "the test looks in the right place");
+        let id = |name: &str| s.list_sessions().unwrap().into_iter().find(|x| x.name == name).unwrap().id;
+        s.clear_password(&id("a")).unwrap();
+        s.delete_session(&id("b")).unwrap();
+        s.set_password_blob(&id("c"), Some(vec![1])).unwrap();
+        let disk = on_disk(&dir);
+        for n in 0..3 {
+            assert!(!has(&disk, &secret(n)), "secret {n} is still on the disk");
+        }
+        assert!(has(&disk, &secret(3)));
+
+        // left in the log by a run that ended too early
+        {
+            let c = Connection::open(dir.join("tac.db")).unwrap();
+            c.execute_batch("PRAGMA wal_autocheckpoint=0").unwrap();
+            c.execute("UPDATE sessions SET description=?1 WHERE name='c'", [String::from_utf8(secret(4)).unwrap()]).unwrap();
+            c.execute("UPDATE sessions SET description='' WHERE name='c'", []).unwrap();
+            assert!(has(&on_disk(&dir), &secret(4)));
+            Store::open(&dir).unwrap();
+            assert!(!has(&on_disk(&dir), &secret(4)));
+        }
+
+        // one passphrase goes, the password stays
+        s.conn.lock().execute("UPDATE sessions SET passphrase_blob=?1", [secret(5)]).unwrap();
+        s.clear_passphrase(&id("d")).unwrap();
+        assert_eq!(s.get_secret_blobs(&id("d")).unwrap(), (Some(secret(3)), None));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn secrets_deleted_by_an_older_version_are_removed_once() {
+        let dir = std::env::temp_dir().join(format!("tac-test-{}", uuid::Uuid::new_v4()));
+        let secret = [b"OLD-SECRET-".as_slice(), &[b'x'; 300]].concat();
+        drop(Store::open(&dir).unwrap());
+        {
+            let c = Connection::open(dir.join("tac.db")).unwrap();
+            c.execute_batch("PRAGMA secure_delete=OFF; PRAGMA user_version=0").unwrap();
+            for id in ["a", "b"] {
+                c.execute("INSERT INTO sessions (id,name,host,password_blob) VALUES (?1,?1,'h',?2)", params![id, secret]).unwrap();
+            }
+            c.execute("DELETE FROM sessions WHERE id='a'", []).unwrap();
+            c.execute("UPDATE sessions SET password_blob=NULL", []).unwrap();
+        }
+        assert!(has(&on_disk(&dir), &secret), "this is what 1.2.1 left behind");
+        let s = Store::open(&dir).unwrap();
+        assert!(!has(&on_disk(&dir), &secret));
+        assert_eq!(s.list_sessions().unwrap().len(), 1);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

@@ -13,9 +13,9 @@
 Xshell·Xftp 없이 TAC 하나로 매일 하는 서버 작업을 하는 것이 목표입니다.
 기능 수가 아니라 매일 쓰는 기능의 완성도를 기준으로 만듭니다. 설치 파일은 약 4.7MB입니다.
 
-> **현재 버전: v1.2.1 (보안 업데이트)**
-> 보안 결함 5건과 전송·접속·입력 결함을 고쳤습니다. v1.2.0 이하를 쓰고 있다면 업데이트하세요. 바뀐 내용: [`CHANGELOG.md`](CHANGELOG.md)
-> 시험은 Linux에서 했고, Windows에서 직접 해 봐야 아는 항목은 아직 확인하지 않았습니다. 무엇이 남았는지는 [`docs/TO_VERIFY.md`](docs/TO_VERIFY.md)에 적어 둡니다.
+> **현재 버전: v1.3.0 (보안 업데이트)**
+> 보안 약점 17개를 고쳤습니다. v1.2.1 이하를 쓰고 있다면 업데이트하세요. 바뀐 내용: [`CHANGELOG.md`](CHANGELOG.md)
+> 서버가 필요한 시험은 Linux에서 했고, Windows에서는 Portable 실행과 v1.2.1 자료 그대로 열기까지 확인했습니다. 무엇이 남았는지는 [`docs/TO_VERIFY.md`](docs/TO_VERIFY.md)에 적어 둡니다.
 
 ## 화면
 
@@ -37,7 +37,7 @@ Xshell·Xftp 없이 TAC 하나로 매일 하는 서버 작업을 하는 것이 �
 - **테마**: 블랙(기본) / Dracula
 - **SFTP**: 로컬·원격 2단 보기, 폴더째 전송, 충돌 시 건너뛰기/덮어쓰기, 취소·재시도
 - **인증**: 비밀번호, SSH 키(ed25519, RSA, 암호가 걸린 키)
-- **보안**: 비밀번호는 Windows DPAPI로만 저장, 호스트 키가 바뀌면 접속 차단, 서버 파일을 덮어써도 권한 유지
+- **보안**: 비밀번호는 Windows DPAPI로만 저장, 호스트 키가 바뀌면 접속 차단, 서버 파일을 덮어써도 권한과 ACL 유지
 - **가져오기**: Xshell 세션(.xsh), OpenSSH config
 - **하지 않는 것**: 회원가입, 클라우드 계정, 텔레메트리, 로컬 리스닝 포트
 
@@ -57,6 +57,7 @@ WebView2 Runtime이 필요합니다(Windows 11은 기본 포함). 코드 서명�
 ## 문서
 - 규칙: [`CLAUDE.md`](CLAUDE.md) · 지시문 최종본: [`docs/MASTER_DIRECTIVE.md`](docs/MASTER_DIRECTIVE.md)
 - 요구사항: [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) · 테스트 현황: [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md) · 결정 기록: [`docs/DECISIONS.md`](docs/DECISIONS.md)
+- 보안 점검 기록(학습용): [`docs/SECURITY_LESSONS.md`](docs/SECURITY_LESSONS.md) · 로드맵: [`docs/ROADMAP.md`](docs/ROADMAP.md)
 - 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 직접 확인할 항목: [`docs/TO_VERIFY.md`](docs/TO_VERIFY.md)
 
 ## Windows에서 빌드
@@ -86,6 +87,7 @@ tests/               화면 쪽 시험 (npm test)
 src-tauri/src/
   ssh.rs             연결·인증·호스트 키·터미널 패널
   sftp.rs            SFTP 파일 관리·전송
+  remote.rs          SFTP 요청, 바꿔치기할 수 없게 폴더 붙잡기
   store.rs           SQLite (세션, 그룹, 호스트 키, 설정)
   secret.rs          Windows DPAPI
   import.rs          Xshell .xsh / OpenSSH config 가져오기

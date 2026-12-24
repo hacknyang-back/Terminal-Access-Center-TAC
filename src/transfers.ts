@@ -1,11 +1,10 @@
-import type { TransferEvent } from "./api";
+import type { TransferEvent, TransferItem } from "./api";
 
 export interface Transfer {
   id: string;
   direction: "upload" | "download";
   label: string;
-  items: { src: string; destDir: string }[];
-  overwrite: boolean;
+  items: TransferItem[];
   bytes: number;
   total: number;
   speed: number;

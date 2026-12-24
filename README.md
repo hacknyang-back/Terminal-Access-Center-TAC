@@ -15,7 +15,7 @@ Xshell·Xftp 없이 TAC 하나로 매일 하는 서버 작업을 하는 것이 �
 
 > **현재 버전: v1.3.0 (보안 업데이트)**
 > 보안 약점 17개를 고쳤습니다. v1.2.1 이하를 쓰고 있다면 업데이트하세요. 바뀐 내용: [`CHANGELOG.md`](CHANGELOG.md)
-> 시험은 Linux에서 했고, Windows에서 직접 해 봐야 아는 항목은 아직 확인하지 않았습니다. 무엇이 남았는지는 [`docs/TO_VERIFY.md`](docs/TO_VERIFY.md)에 적어 둡니다.
+> 서버가 필요한 시험은 Linux에서 했고, Windows에서는 Portable 실행과 v1.2.1 자료 그대로 열기까지 확인했습니다. 무엇이 남았는지는 [`docs/TO_VERIFY.md`](docs/TO_VERIFY.md)에 적어 둡니다.
 
 ## 화면
 

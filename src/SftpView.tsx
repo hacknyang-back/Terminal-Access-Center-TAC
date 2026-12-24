@@ -418,7 +418,11 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
                     <span />
                   )}
                 </div>
-                {t.toKnow.length + t.failed.length > 0 && <div className={"xfer-notes" + (t.state === "failed" ? "" : " muted")}>{plain(tildify([...t.toKnow, ...t.failed].join("\n")), true)}</div>}
+                {t.toKnow.length + t.failed.length > 0 && (
+                  <div className={"xfer-notes" + (t.state === "failed" ? "" : " muted")}>
+                    {[...t.toKnow, ...t.failed].map((line, i) => <div key={i}>{plain(tildify(line))}</div>)}
+                  </div>
+                )}
               </Fragment>
             ))}
           </div>

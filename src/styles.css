@@ -1290,6 +1290,11 @@ kbd {
   user-select: text;
   -webkit-user-select: text;
 }
+/* a line that goes on is set in: a long name cannot look like a note of its own */
+.xfer-notes > div {
+  padding-left: 14px;
+  text-indent: -14px;
+}
 .xfer-dir {
   color: var(--accent);
   font-weight: 700;

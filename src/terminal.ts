@@ -53,10 +53,23 @@ export function withoutPasteMarks(text: string): string {
 }
 
 /**
- * Korean from macOS comes with its syllables taken apart (NFD): they are put together again. Not the characters that this
- * would exchange for others: EUC-KR has many Hanja twice, once for each way to read them, and to a server these are different.
+ * Korean from macOS comes with its syllables taken apart (NFD): they are put together again. But no character is exchanged
+ * for another one, as NFC does it: EUC-KR has many Hanja twice, once for each way to read them, and to a server these are
+ * different. And a Greek question mark would become ";", which ends a command.
  */
-const composed = (s: string) => s.replace(/[^\u2126\u212b\uf900-\ufaff]+/g, (x) => x.normalize("NFC"));
+export function composed(s: string): string {
+  let out = "";
+  let run = "";
+  for (const c of s) {
+    if (c < "\x80" || c.normalize("NFC") === c) {
+      run += c;
+    } else {
+      out += run.normalize("NFC") + c;
+      run = "";
+    }
+  }
+  return out + run.normalize("NFC");
+}
 
 export class PaneController {
   readonly id: string;

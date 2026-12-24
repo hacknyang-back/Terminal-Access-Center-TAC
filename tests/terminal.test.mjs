@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, beforeEach, test } from "node:test";
 import { core, deferred, load, stop, tick } from "./harness.mjs";
 
-const { PaneController, withoutPasteMarks } = await load("terminal.ts");
+const { PaneController, composed, withoutPasteMarks } = await load("terminal.ts");
 const { getSettings, updateSettings } = await load("settings.ts");
 const ui = await load("ui.ts");
 after(stop);
@@ -203,6 +203,17 @@ test("a paste shows what a server with EUC-KR will really get", async () => {
   p.term.on.data(all);
   await tick(5);
   assert.ok(calls("ssh_write").at(-1).data === all);
+});
+
+test("putting Korean together exchanges no character for another, least of all for one that a shell acts on", () => {
+  for (let i = 0x80; i <= 0x10ffff; i++) {
+    const c = String.fromCodePoint(i);
+    if (composed(c) !== c) assert.fail(`U+${i.toString(16)}`);
+  }
+  assert.equal(composed("ls a\u037e \u1fefid\u1fef \u212a"), "ls a\u037e \u1fefid\u1fef \u212a");
+  const mac = (s) => s.normalize("NFD");
+  assert.equal(composed(mac("한글 파일 똠방각하.txt é が")), "한글 파일 똠방각하.txt é が");
+  assert.equal(composed(mac("한") + "\uf9e1\u037e" + mac("글")), "한\uf9e1\u037e글");
 });
 
 test("a paste is shown again if the connection comes up with another encoding meanwhile", async () => {

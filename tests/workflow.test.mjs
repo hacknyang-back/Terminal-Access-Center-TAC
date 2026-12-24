@@ -4,7 +4,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const dir = new URL("../.github/workflows/", import.meta.url);
-const files = readdirSync(dir).map((name) => ({ name, text: readFileSync(new URL(name, dir), "utf8") }));
+// git on Windows checks files out with CRLF
+const files = readdirSync(dir).map((name) => ({ name, text: readFileSync(new URL(name, dir), "utf8").replaceAll("\r\n", "\n") }));
 
 test("every action is pinned to a commit", () => {
   const uses = files.flatMap((f) => [...f.text.matchAll(/^[ -]*uses:\s*(.*)$/gm)].map((m) => m[1]));

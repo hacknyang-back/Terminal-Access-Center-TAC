@@ -1557,6 +1557,10 @@ async fn download_file(r: &Remote, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'
         .await;
     drop(dst);
     drop(src); // closes the remote handle without waiting for the reply
+    // a long download leaves time for another program to save a file under this name, and nobody was asked about that one
+    if res.is_ok() && !j.overwrite && Path::new(&j.dest).symlink_metadata().is_ok() {
+        res = Err(CmdError::new("EXISTS", format!("{op}: 내려받는 사이에 같은 이름이 생겼습니다")));
+    }
     if res.is_ok() {
         // replaces an existing file in one step: if it fails, the old file is still there
         res = tokio::fs::rename(&tmp, &j.dest).await.map_err(|e| map_err(&format!("저장 {}", j.dest), e));
@@ -2097,6 +2101,51 @@ mod other_servers {
         let (r, files) = run(Habits { target_vanishes: true, ..Default::default() }, &start, "/f", false).await;
         r.unwrap();
         assert_eq!(files["/real"], node(FILE | 0o644, ME, "new"), "mode and group of the old target were used");
+    }
+
+    /// Sends "new", and just before that another program saves a file under the same name on this PC.
+    struct Meanwhile(String);
+    impl russh_sftp::server::Handler for Meanwhile {
+        type Error = StatusCode;
+        fn unimplemented(&self) -> StatusCode {
+            StatusCode::OpUnsupported
+        }
+        async fn open(&mut self, id: u32, _: String, _: OpenFlags, _: FileAttributes) -> Result<Handle, StatusCode> {
+            Ok(Handle { id, handle: "f".to_string().into() })
+        }
+        async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, StatusCode> {
+            ok(id)
+        }
+        async fn read(&mut self, id: u32, _: SftpHandle, offset: u64, _: u32) -> Result<Data, StatusCode> {
+            if offset > 0 {
+                return Err(StatusCode::Eof);
+            }
+            std::fs::write(&self.0, "theirs").unwrap();
+            Ok(Data { id, data: b"new".to_vec() })
+        }
+    }
+
+    /// A file that turns up while a download runs was in no question to the user: it must not be replaced.
+    #[tokio::test]
+    async fn a_file_that_turns_up_during_a_download_is_left_alone() {
+        for (overwrite, code, content) in [(false, Err("EXISTS"), "theirs"), (true, Ok(()), "new")] {
+            let dir = std::env::temp_dir().join(format!("tac-down-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let dest = dir.join("f").to_string_lossy().to_string();
+            let (here, there) = tokio::io::duplex(1 << 20);
+            russh_sftp::server::run(there, Meanwhile(dest.clone())).await;
+            let r = Remote::new(here, 10).await.unwrap();
+            let j = Job { src: "/f".into(), dest: dest.clone(), size: 3, is_dir: false, overwrite };
+            let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
+            let ch = Channel::new(|_| Ok(()));
+            let mut leftover = None;
+            let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover };
+            let got = download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await;
+            assert_eq!(got.map_err(|e| e.code), code);
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), content);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "temporary file left");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]

@@ -103,7 +103,7 @@ impl Sink {
         Channel::new(move |b| {
             if let InvokeResponseBody::Raw(v) = b {
                 out.lock().extend_from_slice(&v);
-                ssh::drawn(&st, &id, 0, v.len());
+                ssh::drawn(&st, &id, 0, v.len() + ssh::MESSAGE);
             }
             Ok(())
         })
@@ -1356,7 +1356,8 @@ async fn e2e_25_folder_swapped_for_a_link_during_upload() {
     }
     sh(&format!("rm {www}; mv {www}.away {www}"));
 
-    // swapped while the data is on its way: a new file arrives in the folder that was meant, wherever that is now
+    // Swapped while the data is on its way: a new file arrives in the folder that was meant, wherever that is now. An
+    // old file stays as it is, because `ls` cannot be asked about its list any more.
     let (slow, _) = slow_link(Duration::ZERO, 1_000_000, 1_000_000).await;
     let rq = ConnectRequest { username: env("TAC_E2E_ADMIN", "root"), ..on_port(req_key("id_plain", None), slow) };
     open_sftp(&st, "slow", rq).await.unwrap();
@@ -1369,8 +1370,13 @@ async fn e2e_25_folder_swapped_for_a_link_during_upload() {
         sh(&format!("mv {www} {www}.away; ln -s {secret} {www}"));
         let r = up.await.unwrap();
         assert_eq!(sh(&format!("cat {secret}/f; ls -A {secret} | wc -l")), "precious\n1");
-        r.unwrap();
-        assert_eq!(sh(&format!("stat -c %s {www}.away/{f}")), "1500000");
+        if f == "f" {
+            assert_eq!(r.unwrap_err().code, "CHANGED");
+            assert_eq!(sh(&format!("cat {www}.away/f; ls -A {www}.away")), "old\nf", "the old file, and nothing else");
+        } else {
+            r.unwrap();
+            assert_eq!(sh(&format!("stat -c %s {www}.away/g; ls -A {www}.away")), "1500000\nf\ng");
+        }
         sh(&format!("rm {www}; mv {www}.away {www}"));
     }
     assert_eq!(sh(&format!("stat -c %U {www}/f")), who, "their file is still theirs");
@@ -1422,7 +1428,7 @@ async fn e2e_26_folder_swapped_for_a_link_during_delete() {
                 let count = |f: &str| std::fs::read_dir(format!("{d}/{f}")).map(|r| r.count()).unwrap_or(0);
                 if let Some(begun) = ["a", "b", "c", "d"].into_iter().find(|f| count(f) < 301) {
                     for f in ["a", "b", "c", "d"].into_iter().filter(|f| *f != begun) {
-                        std::fs::rename(format!("{d}/{f}"), format!("{d}/../{f}")).unwrap();
+                        std::fs::rename(format!("{d}/{f}"), format!("{d}/../was-{f}")).unwrap();
                         std::os::unix::fs::symlink(&to, format!("{d}/{f}")).unwrap();
                     }
                     return;
@@ -1656,8 +1662,8 @@ async fn e2e_31_a_server_with_euc_kr() {
     assert!(term.wait_for("READY_2", 5).await);
     send(&st, "t", "가나다 한글🐱\r\x04").await;
     send(&st, "t", "stty echo; cat typed; echo HEX_$(od -An -v -tx1 typed | tr -d ' \\n')_\r").await;
-    assert!(term.wait_for("HEX_b0a1b3aab4d920c7d1b1db3f0a_", 5).await, "{}", term.text());
-    assert!(term.text().contains("가나다 한글?"), "{}", term.text());
+    assert!(term.wait_for("HEX_b0a1b3aab4d920c7d1b1db5f0a_", 5).await, "{}", term.text());
+    assert!(term.text().contains("가나다 한글_"), "{}", term.text());
 
     // back again, renamed, refused, deleted
     let back = l.join("back");
@@ -1681,10 +1687,13 @@ async fn e2e_32_endless_output_waits_for_the_screen() {
     }
     let st = state();
     let sink = Sink::default();
-    let out = sink.out.clone();
+    let messages = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (out, count) = (sink.out.clone(), messages.clone());
     let still = Channel::new(move |b| {
         if let InvokeResponseBody::Raw(v) = b {
-            out.lock().extend_from_slice(&v);
+            let mut out = out.lock();
+            out.extend_from_slice(&v);
+            count.fetch_add(1, Ordering::SeqCst);
         }
         Ok(())
     });
@@ -1694,7 +1703,8 @@ async fn e2e_32_endless_output_waits_for_the_screen() {
     let n = sink.out.lock().len();
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(sink.out.lock().len(), n, "still reading");
-    assert!((1024 * 1024..2 * 1024 * 1024).contains(&n), "{n}");
+    // every message counts a little more than what is in it
+    assert!((512 * 1024..2 * 1024 * 1024).contains(&n), "{n}");
     // the other tabs do not notice
     let (r, other) = open(&st, "o", req_pw(None), 80, 24).await;
     r.unwrap();
@@ -1703,8 +1713,9 @@ async fn e2e_32_endless_output_waits_for_the_screen() {
     // the screen goes on, and Ctrl+C gets through
     let mut drawn = 0;
     let mut draw = || {
-        let n = sink.out.lock().len();
-        ssh::drawn(&st, "t", 0, n - drawn);
+        let out = sink.out.lock();
+        let n = out.len();
+        ssh::drawn(&st, "t", 0, n - drawn + messages.swap(0, Ordering::SeqCst) * ssh::MESSAGE);
         drawn = n;
         n
     };

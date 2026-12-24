@@ -1176,6 +1176,12 @@ impl Uploads<'_> {
         let tmp = folder.join(&tmp_name);
 
         *pr.leftover = vec![Leftover { folder: folder.clone(), name: tmp_name.clone() }]; // deleted unless we get to the end
+        let refused = AtomicBool::new(false);
+        let create = async |mode| {
+            let file = create_remote(r, &tmp, mode).await;
+            refused.store(matches!(file, Err(SftpError::Status(_))), Ordering::SeqCst);
+            file.map_err(err)
+        };
         let prepare = async {
             if let Some(old) = &to.old {
                 if old.permissions.is_some_and(|p| !matches!(p & TYPE_BITS, 0 | 0o100000)) {
@@ -1185,7 +1191,7 @@ impl Uploads<'_> {
             }
             r.still_there(folder).await.map_err(err)?;
             let Some(old) = &to.old else {
-                return Ok((create_remote(r, &tmp, None).await.map_err(err)?, How::New, Acl::No));
+                return Ok((create(None).await?, How::New, Acl::No));
             };
             // Can we write into the existing file? Only asked: it is closed again, because Linux does not start a
             // program while somebody has it open for writing.
@@ -1212,7 +1218,7 @@ impl Uploads<'_> {
             // From the start nobody may open it who may not read the old one. Not simply private: some servers never
             // change a mode again.
             let first = if acl == Acl::No { safe_mode(mode, false) } else { 0o600 };
-            let file = create_remote(r, &tmp, old.permissions.map(|_| first)).await.map_err(err)?;
+            let file = create(old.permissions.map(|_| first)).await?;
             let (acl, into) = if acl == Acl::No {
                 // A folder can have a list that every new file in it gets. The old file has none, so it stays.
                 let acl = self.shell.acl(&folder.show(&tmp_name)).await;
@@ -1233,7 +1239,11 @@ impl Uploads<'_> {
             Ok((file, How::Into, acl))
         };
         let asked = Instant::now();
-        let (file, how, acl) = stop.or(prepare).await?;
+        let prepared = stop.or(prepare).await;
+        if refused.load(Ordering::SeqCst) {
+            pr.leftover.clear(); // there is no temporary file that could be left
+        }
+        let (file, how, acl) = prepared?;
         stop.or(async { r.still_there(folder).await.map_err(err) }).await?; // nothing has been sent so far
         let again = how == How::Into && !r.copies;
         if again {
@@ -1361,6 +1371,9 @@ impl Uploads<'_> {
             Ok((linked.map_err(err)?, now, old))
         };
         let (linked, now, old) = stop.or(look).await?;
+        if !linked {
+            pr.leftover.retain(|l| l.name != second);
+        }
         // No second name (Linux does not allow it for files of others that we may not write to): then the last moment to
         // ask about a list is now, and what comes between this answer and the next request is lost.
         if r.replaces() && !linked && acl == Acl::No {
@@ -1990,6 +2003,8 @@ mod other_servers {
         loses_part: bool,
         /// nobody may look at a temporary file
         hides_part: bool,
+        /// nor make one
+        refuses_part: bool,
         /// somebody else makes the target while the upload runs
         target_appears: bool,
         /// it cannot say why, but closing a file never works
@@ -2324,6 +2339,9 @@ mod other_servers {
                 }
                 return self.handle(id, &path);
             }
+            if self.h.refuses_part {
+                return Err(StatusCode::PermissionDenied);
+            }
             assert!(flags.contains(OpenFlags::EXCLUDE), "a new file must really be new");
             if files.contains_key(&path) {
                 return Err(StatusCode::Failure);
@@ -2614,7 +2632,11 @@ mod other_servers {
         let told = Log::default();
         russh_sftp::server::run(there, server(&files, h, &Log::default())).await;
         let trouble = h.line.to_server.or(h.line.to_client).is_some();
+        // hundreds of these start at once, and with trouble each has only a second
+        static STARTING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+        let starting = STARTING.acquire().await.unwrap();
         let r = Remote::new(here, if trouble { 1 } else { 10 }, h.charset).await.unwrap();
+        drop(starting);
         let src = std::env::temp_dir().join(format!("tac-up-{}", uuid::Uuid::new_v4()));
         std::fs::write(&src, "new").unwrap();
         let j = Job { src: src.to_string_lossy().into(), dest: dest.into(), size: 3, is_dir, overwrite: true };
@@ -3171,6 +3193,21 @@ mod other_servers {
                 assert_eq!(files["/f"].data, b"new", "{what}");
                 let left: HashSet<_> = files.keys().filter(|p| *p != "/f").map(|p| format!("note {p}")).collect();
                 assert_eq!(told.into_iter().collect::<HashSet<_>>(), left, "{what}");
+            }
+        }
+    }
+
+    /// And there is nothing to say about one that was never made.
+    #[tokio::test]
+    async fn the_user_does_not_hear_about_names_that_never_were() {
+        for (what, h) in swaps() {
+            for refuses_part in [true, false] {
+                let h = Habits { refuses_part, hides_part: true, refuses_remove: true, ..h };
+                for start in [&[("/f", node(FILE | 0o644, ME, "old"))][..], &[]] {
+                    let (r, files, told) = run_twice(h, start, "/f", false, 1).await;
+                    let there = files.keys().filter(|p| *p != "/f").count();
+                    assert!(told.len() == there && r.is_err() >= refuses_part, "{what}: {r:?} {told:?} {files:?}");
+                }
             }
         }
     }

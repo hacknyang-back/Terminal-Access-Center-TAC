@@ -10,12 +10,14 @@
 | Private Key 인증 (OpenSSH/PEM, 암호화된 키 포함) | MUST |
 | PTY 할당, 창 크기 변경 반영 (xterm-256color) | MUST |
 | ANSI/UTF-8/한글 출력, 스크롤백, 터미널 내 검색 | MUST |
+| EUC-KR(CP949) 서버: 출력, 입력, SFTP 파일 이름 | v1.4.0 (승인 2026-12-25) |
 | 마우스 선택, 클립보드 복사·붙여넣기 | MUST |
 | 글꼴·글자 크기 변경 (Ctrl+마우스 휠) | MUST |
 | 연결 종료 감지, Keepalive, 끊긴 탭에서 Enter로 재접속 | MUST |
 | vim, nano, top, htop, less, man, sudo, tmux, Ctrl+C/D/Z, Tab, 방향키·F키 정상 동작 | MUST |
 | IPv6 | LATER |
 | Keyboard-interactive 인증 | LATER |
+| 시리얼(COM) 연결 | LATER |
 
 ## 2. 세션 관리
 | 항목 | 구분 |
@@ -70,6 +72,7 @@
 |---|---|
 | Xshell `.xsh` (이름, 호스트, 포트, 사용자, 폴더→그룹). 암호화된 비밀번호는 가져오지 않고 재입력 안내 | MUST |
 | OpenSSH config (Host, HostName, User, Port, IdentityFile). ProxyJump/ProxyCommand/Include/Match는 "미지원"으로 명시 | MUST |
+| PuTTY 세션(레지스트리, 읽기만) | v1.4.0 (승인 2026-12-25) |
 | 가져오기 전 미리보기, 중복 처리 선택 | MUST |
 
 ## 7. 보안

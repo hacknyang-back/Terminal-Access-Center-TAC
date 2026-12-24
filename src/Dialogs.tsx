@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { onDialogs, onToasts, popDialog, type DialogReq, type Toast } from "./ui";
 import { Icon } from "./icons";
+import { plain } from "./api";
 
 // open modals, oldest first: Esc only closes the one on top
 const openModals: symbol[] = [];
@@ -192,17 +193,17 @@ function PasteDialog({ d }: { d: Extract<DialogReq, { kind: "paste" }> }) {
     popDialog(d);
     d.resolve(ok);
   };
-  const shown = d.text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, (c) => (c === "\x1b" ? "␛" : "�"));
+  const shown = plain(d.text.replace(/\r\n?/g, "\n").replace(/\x1b/g, "␛"), true);
   return (
     <Modal title="붙여넣기 확인" width={560} onClose={() => done(false)} onSubmit={() => done(true)} footer={
       <>
-        <button type="button" className="btn" onClick={() => done(false)}>취소</button>
-        <button type="submit" autoFocus className={"btn " + (d.dangerous ? "danger" : "primary")}>붙여넣기</button>
+        <button type="button" className="btn" autoFocus={d.dangerous} onClick={() => done(false)}>취소</button>
+        <button type="submit" autoFocus={!d.dangerous} className={"btn " + (d.dangerous ? "danger" : "primary")}>붙여넣기</button>
       </>
     }>
       {d.dangerous && <div className="form-error">제어 문자(ESC 등)가 포함되어 있습니다. 출처를 확인하세요.</div>}
       <div className="muted">{lines.length}줄을 터미널에 붙여넣습니다. 줄바꿈마다 명령이 실행될 수 있습니다.</div>
-      <pre className="paste-preview">{shown.length > 4000 ? shown.slice(0, 4000) + "\n…" : shown}</pre>
+      <pre className="paste-preview">{shown.length > 4000 ? `${shown.slice(0, 4000)}\n… (뒤에 ${shown.length - 4000}자가 더 있습니다)` : shown}</pre>
     </Modal>
   );
 }

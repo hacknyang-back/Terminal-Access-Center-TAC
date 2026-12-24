@@ -40,6 +40,7 @@ const stubs = {
       onTitleChange() {} onBinary() {} onSelectionChange() {}
       onData(f) { this.on.data = f; } onResize(f) { this.on.resize = f; }
       write(d) { this.written += typeof d === "string" ? d : new TextDecoder().decode(d); }
+      paste(d) { this.pasted = d; }
       resizeTo(cols, rows) { this.cols = cols; this.rows = rows; this.on.resize({ cols, rows }); }
     }`,
   "@xterm/addon-fit": `export class FitAddon { fit() {} }`,
@@ -98,4 +99,17 @@ export async function type(input, text) {
 }
 export const click = (el, name = "click", init = {}) =>
   act(async () => el.dispatchEvent(new window.MouseEvent(name, { bubbles: true, cancelable: true, ...init })));
+/** One drag event; `data` plays the part of the browser's dataTransfer and is shared by the events of one drag. */
+export const drag = async (el, name, data) => {
+  const e = new window.Event(name, { bubbles: true, cancelable: true });
+  e.dataTransfer = data;
+  await act(async () => el.dispatchEvent(e));
+  return e;
+};
+export const dragData = (items = {}) => ({
+  items,
+  get types() { return Object.keys(items); },
+  setData: (k, v) => void (items[k] = v),
+  getData: (k) => items[k] ?? "",
+});
 export const press = (key) => act(async () => document.body.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })));

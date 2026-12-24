@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, beforeEach, test } from "node:test";
-import { act, click, core, createElement as h, deferred, load, press, render, stop, tick, type } from "./harness.mjs";
+import { act, click, core, createElement as h, deferred, drag, dragData, load, press, render, stop, tick, type } from "./harness.mjs";
 
 const { DialogHost, Modal } = await load("Dialogs.tsx");
 const { SessionDialog } = await load("SessionDialog.tsx");
@@ -9,6 +9,9 @@ const { Sidebar } = await load("Sidebar.tsx");
 const { SftpView } = await load("SftpView.tsx");
 const { runningIn } = await load("transfers.ts");
 const { ui } = await load("ui.ts");
+const { ImportDialog } = await load("ImportDialog.tsx");
+const { errMsg, hasPassword, parseQuick, plain, withoutPassword } = await load("api.ts");
+const { refuseForeignDrops } = await load("drops.ts");
 after(stop);
 beforeEach(() => {
   core.calls.length = 0;
@@ -210,5 +213,171 @@ test("a double click on one host-key question does not accept the next one", asy
   await settle(700);
   await click(accept());
   assert.equal(await second, true, "after a moment it can be answered");
+  await v.unmount();
+});
+
+// ---------------------------------------------------------------- saved secrets
+
+test("a saved key passphrase can be deleted without deleting the session", async () => {
+  const v = await render(sidebar({ sessions: [{ ...session, auth: "key", hasPassphrase: true }] }));
+  await click(v.host.querySelector(".session"), "contextmenu");
+  assert.ok(!byText(v.host, ".ctx-item", "저장된 비밀번호 삭제"));
+  await click(byText(v.host, ".ctx-item", "저장된 키 암호 삭제"));
+  await settle();
+  assert.deepEqual(calls("session_forget_passphrase"), [{ id: "s1" }]);
+  assert.equal(calls("session_delete").length, 0);
+  await v.unmount();
+});
+
+test("the session form keeps, replaces or deletes the saved passphrase", async () => {
+  const saved = async (change) => {
+    core.calls.length = 0;
+    core.handlers = { session_save: () => ({ id: "s1" }) };
+    const initial = { ...session, auth: "key", keyPath: "/k", hasPassphrase: true };
+    const v = await render(h(SessionDialog, { initial, groups: [], secretsSupported: true, onClose() {}, onSaved() {} }));
+    await change(v);
+    await act(async () => v.host.querySelector(".modal").requestSubmit());
+    await settle();
+    await v.unmount();
+    return calls("session_save")[0].input.passphrase;
+  };
+  const drop = (v) => byText(v.host, ".check", "저장된 키 암호 삭제").querySelector("input");
+  assert.equal(await saved(async () => {}), undefined, "kept");
+  assert.equal(await saved((v) => click(drop(v))), "", "deleted");
+  assert.equal(await saved((v) => type(v.host.querySelector('input[type="password"]'), "new")), "new");
+  assert.equal(await saved((v) => click(byText(v.host, ".seg button", "비밀번호"))), "", "a session without a key keeps none");
+});
+
+test("a password in the quick connect address is refused, not stored", () => {
+  for (const s of ["root:secret@10.0.0.1", "ssh root:se@cret@10.0.0.1 -p 22", ":x@h"]) {
+    assert.equal(hasPassword(s), true, s);
+    assert.equal(parseQuick(s), null, s);
+  }
+  assert.deepEqual(parseQuick("root@[::1]:2222"), { host: "::1", port: 2222, username: "root" });
+  assert.deepEqual(parseQuick("root@h:2222"), { host: "h", port: 2222, username: "root" });
+  assert.equal(hasPassword("fe80::1"), false);
+  assert.equal(withoutPassword("root:se@cret@h"), "root@h");
+  assert.equal(withoutPassword("root@h"), "root@h");
+});
+
+test("the session form takes no address with a user or password in it", async () => {
+  const v = await render(h(SessionDialog, { groups: [], secretsSupported: false, onClose() {}, onSaved() {} }));
+  await type(v.host.querySelector("input"), "root:secret@10.0.0.1");
+  await act(async () => v.host.querySelector(".modal").requestSubmit());
+  await settle();
+  assert.match(v.host.querySelector(".form-error").textContent, /주소만/);
+  assert.equal(calls("session_save").length, 0);
+  await v.unmount();
+});
+
+// ---------------------------------------------------------------- names and drops from outside
+
+test("names cannot hide what they are", () => {
+  assert.equal(plain("invoice\u202efdp.exe"), "invoice\ufffdfdp.exe");
+  assert.equal(plain("a\nb\x1b\x9b\u2066"), "a\ufffdb\ufffd\ufffd\ufffd");
+  assert.equal(plain("한글 파일 é 🐱.txt"), "한글 파일 é 🐱.txt");
+  assert.equal(errMsg({ message: "a\nb\u202e" }), "a\nb\ufffd");
+});
+
+const both = async (local, remote) => {
+  core.handlers = { local_list: () => local, sftp_open: () => opened, sftp_list: () => remote };
+  const v = await render(sftp());
+  await settle();
+  return v;
+};
+const panel = (v, n) => v.host.querySelectorAll(".panel")[n];
+const all = async (v, n) => {
+  const rows = [...panel(v, n).querySelectorAll(".file-row:not(.header)")];
+  for (const r of rows) await click(r, "click", { ctrlKey: true });
+  return rows;
+};
+
+test("only the files named in the question may be overwritten", async () => {
+  const v = await both([file("a.txt"), file("new\u202e.txt")], [file("a.txt")]);
+  await all(v, 0);
+  await click(panel(v, 0).querySelector(".file-row:not(.header)"), "contextmenu");
+  const menu = await render(h(ContextMenuHost));
+  await click(panel(v, 0).querySelector(".file-row:not(.header)"), "contextmenu");
+  await click(byText(menu.host, ".ctx-item", "업로드"));
+  await settle();
+  const text = v.host.querySelector(".modal").textContent;
+  assert.match(text, /1개 항목/);
+  await act(async () => v.host.querySelector(".modal").requestSubmit());
+  await settle();
+  const items = calls("sftp_transfer")[0].items;
+  assert.deepEqual(items.map((i) => [i.src, i.overwrite]).sort(), [["/srv/a.txt", true], ["/srv/new\u202e.txt", false]]);
+  await menu.unmount();
+  await v.unmount();
+});
+
+test("a download that gets another name on this PC is compared by that name", async () => {
+  const v = await both([file("a_b.txt")], [{ ...file("a:b.txt"), localName: "a_b.txt" }]);
+  await click(byText(panel(v, 1), ".file-row", "a:b.txt"), "dblclick");
+  await settle();
+  assert.match(v.host.querySelector(".modal").textContent, /이미 있습니다/);
+  await press("Escape");
+  await settle();
+  assert.equal(calls("sftp_transfer").length, 0);
+  await v.unmount();
+});
+
+test("a drop only moves what was picked up in the other panel", async () => {
+  const v = await both([], [file("a.txt")]);
+  const table = panel(v, 0).querySelector(".file-table");
+  // another program can offer data under the same name
+  await drag(table, "drop", dragData({ "application/x-tac-remote": JSON.stringify([{ ...file("x"), path: "/etc/shadow" }]) }));
+  await settle();
+  assert.equal(calls("sftp_transfer").length, 0);
+  const data = dragData();
+  await drag(byText(panel(v, 1), ".file-row", "a.txt"), "dragstart", data);
+  await drag(table, "drop", data);
+  await settle();
+  assert.deepEqual(calls("sftp_transfer").map((c) => c.items.map((i) => i.src)), [["/srv/a.txt"]]);
+  await v.unmount();
+});
+
+test("files and links dropped on the window do not replace TAC", async () => {
+  refuseForeignDrops(window);
+  const v = await render(h("div", null, h("input"), h("p", { onDrop: (e) => e.preventDefault() })));
+  const [div, input, p] = ["div", "input", "p"].map((s) => v.host.querySelector(s));
+  const files = dragData({ Files: "" });
+  const text = dragData({ "text/plain": "x" });
+  for (const [el, data, name] of [[div, files, "drop"], [div, files, "dragover"], [div, text, "drop"], [input, files, "drop"]]) {
+    data.dropEffect = "copy";
+    assert.equal((await drag(el, name, data)).defaultPrevented, true);
+    assert.equal(data.dropEffect, "none");
+  }
+  assert.equal((await drag(input, "drop", text)).defaultPrevented, false, "text into a field");
+  files.dropEffect = "copy";
+  await drag(p, "drop", files);
+  assert.equal(files.dropEffect, "copy", "TAC's own drops are left alone");
+  await v.unmount();
+});
+
+test("the paste warning does not have its finger on the trigger", async () => {
+  const v = await render(h(DialogHost));
+  let a;
+  await act(async () => void (a = ui.confirmPaste("ls\u202e\x1b[2J", true)));
+  assert.equal(document.activeElement.textContent, "취소");
+  assert.equal(v.host.querySelector(".paste-preview").textContent, "ls\ufffd␛[2J");
+  await click(document.activeElement);
+  assert.equal(await a, false);
+  await act(async () => void (a = ui.confirmPaste("a\nb", false)));
+  assert.equal(document.activeElement.textContent, "붙여넣기");
+  await press("Escape");
+  await a;
+  await v.unmount();
+});
+
+test("the import preview shows the key file of each session", async () => {
+  core.handlers = {
+    import_defaults: () => ({ xshell: ["/x"], sshConfig: null }),
+    import_scan: () => ({ items: [{ name: "w", host: "h", port: 22, username: "u", auth: "key", keyPath: "/keys/id", group: "", source: "", notes: [] }], warnings: [], source: "" }),
+  };
+  const v = await render(h(ImportDialog, { onClose() {}, onDone() {} }));
+  await settle();
+  await act(async () => v.host.querySelector(".modal").requestSubmit());
+  await settle();
+  assert.match(byText(v.host, ".import-row", "u@h:22").textContent, /키 \/keys\/id/);
   await v.unmount();
 });

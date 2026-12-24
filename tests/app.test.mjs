@@ -220,3 +220,27 @@ test("restored split panes of a session without a user name: one name wakes them
   assert.deepEqual(calls("ssh_open").map((c) => c.req.username), ["", "student", "student"]);
   await v.unmount();
 });
+
+test("a password that 1.2.1 kept in the address of a tab is gone after the start", async () => {
+  const pane = (username) => ({ kind: "pane", target: { host: "h", port: 22, username, auth: "auto", label: `${username}@h` } });
+  const workspace = { tabs: [{ root: pane("root:SECRET") }, { root: pane("bob") }], active: 0 };
+  const v = await app({ settings_get: ({ key }) => (key === "workspace" ? JSON.stringify(workspace) : null) });
+  await settle(500);
+  assert.deepEqual(titles(v), ["root@h", "bob@h"]);
+  assert.doesNotMatch(v.host.innerHTML, /SECRET/);
+  const saved = calls("settings_set").filter((c) => c.key === "workspace").at(-1).value;
+  assert.match(saved, /"username":"root"/);
+  assert.doesNotMatch(saved, /SECRET/);
+  await v.unmount();
+});
+
+test("a password typed into the start page is refused and does not stay there", async () => {
+  const v = await app();
+  const input = v.host.querySelector(".home-search input");
+  await type(input, "root:SECRET@h");
+  await act(async () => input.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+  await settle(20);
+  assert.equal(input.value, "");
+  assert.equal(calls("ssh_open").length, 0);
+  await v.unmount();
+});

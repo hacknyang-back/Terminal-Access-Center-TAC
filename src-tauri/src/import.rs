@@ -198,13 +198,38 @@ fn config_words(line: &str) -> Vec<String> {
     words
 }
 
+/// A path on another computer (`\\server\share`, `//server/share`), also behind `~/`, or one of Windows' special
+/// spellings (`\\?\`, `\\.\`). Only opening such a path makes Windows log in to that computer with the user's account.
+pub fn is_network_path(path: &str) -> bool {
+    let p = path.trim();
+    if p.starts_with(r"\??\") {
+        return true;
+    }
+    let p = p.strip_prefix('~').and_then(|r| r.strip_prefix(['/', '\\'])).unwrap_or(p);
+    let mut c = p.chars();
+    matches!((c.next(), c.next()), (Some('/' | '\\'), Some('/' | '\\')))
+}
+
 /// OpenSSH host pattern: `*` any text, `?` any one character.
 fn wildcard(pat: &[char], text: &[char]) -> bool {
-    match pat.split_first() {
-        None => text.is_empty(),
-        Some(('*', rest)) => (0..=text.len()).any(|i| wildcard(rest, &text[i..])),
-        Some((p, rest)) => text.split_first().is_some_and(|(t, more)| (*p == '?' || p == t) && wildcard(rest, more)),
+    let (mut p, mut t) = (0, 0);
+    let mut star = None; // the last `*`, and how much of the text it stands for so far
+    while t < text.len() {
+        if pat.get(p) == Some(&'*') {
+            star = Some((p, t));
+            p += 1;
+        } else if pat.get(p).is_some_and(|c| *c == '?' || *c == text[t]) {
+            p += 1;
+            t += 1;
+        } else if let Some((at, upto)) = star {
+            // does not fit: let that star stand for one more character. Going back to earlier stars is never needed.
+            star = Some((at, upto + 1));
+            (p, t) = (at + 1, upto + 1);
+        } else {
+            return false;
+        }
     }
+    pat[p..].iter().all(|c| *c == '*')
 }
 
 fn host_matches(patterns: &[String], alias: &str) -> bool {
@@ -279,7 +304,10 @@ pub fn parse_ssh_config(text: &str, source: &str) -> ImportPreview {
             if username.is_empty() {
                 notes.push("User가 없어 접속 시 입력이 필요합니다".into());
             }
-            let identity = hits.iter().find_map(|b| b.identity.clone());
+            let mut identity = hits.iter().find_map(|b| b.identity.clone());
+            if let Some(p) = identity.take_if(|p| is_network_path(p)) {
+                notes.push(format!("다른 컴퓨터에 있는 키 파일은 가져오지 않습니다: {p}. 필요하면 세션 편집에서 직접 지정하세요"));
+            }
             items.push(ImportItem {
                 name: pat.clone(),
                 host,
@@ -299,6 +327,30 @@ pub fn parse_ssh_config(text: &str, source: &str) -> ImportPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_files_on_other_computers_are_not_imported() {
+        for p in [r"\\evil\s\id", "//evil/s/id", r"\/evil\s\id", r"~/\\evil\s\id", r"~\//evil/s/id", r"\\?\UNC\evil\s\id", r"\\.\pipe\x", r"\??\UNC\evil\s\id"] {
+            assert!(is_network_path(p), "{p}");
+            let it = parse_ssh_config(&format!("Host a\n IdentityFile \"{p}\"\n"), "x").items.remove(0);
+            assert_eq!((it.key_path, it.auth.as_str()), (None, "password"), "{p}");
+            assert!(it.notes.iter().any(|n| n.contains("다른 컴퓨터")), "{:?}", it.notes);
+        }
+        for p in ["~/.ssh/id", r"C:\keys\id", "/home/u/id", "id", "~", ""] {
+            assert!(!is_network_path(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_full_of_stars_does_not_hang_the_import() {
+        let c = |s: &str| s.chars().collect::<Vec<_>>();
+        let t = std::time::Instant::now();
+        assert!(!wildcard(&c(&format!("{}b", "*a".repeat(30))), &c(&"a".repeat(60))));
+        assert!(t.elapsed() < std::time::Duration::from_millis(100), "{:?}", t.elapsed());
+        for (p, s, hit) in [("*", "", true), ("a*b*c", "aXbXbc", true), ("a*b*c", "aXbX", false), ("?", "", false), ("web-??", "web-01", true), ("**x", "x", true), ("", "", true), ("a", "ab", false)] {
+            assert_eq!(wildcard(&c(p), &c(s)), hit, "{p} {s}");
+        }
+    }
 
     #[test]
     fn xsh_utf16() {

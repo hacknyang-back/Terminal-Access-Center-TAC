@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, errMsg, parseQuick, sessionTarget, setHome, uid, type AppInfo, type SessionInfo, type Target } from "./api";
+import { api, errMsg, hasPassword, parseQuick, plain, sessionTarget, setHome, uid, withoutPassword, type AppInfo, type SessionInfo, type Target } from "./api";
 import { ContextMenuHost, showMenu, type MenuItem } from "./ContextMenu";
 import { DialogHost, ToastHost } from "./Dialogs";
 import { Icon } from "./icons";
@@ -330,6 +330,10 @@ export function App() {
 
   const connectQuick = useCallback(
     (text: string) => {
+      if (hasPassword(text)) {
+        setQuick("");
+        return toast("주소에는 비밀번호를 적지 마세요. user@host 로 연결하면 비밀번호를 따로 묻습니다", "error");
+      }
       const q = parseQuick(text);
       if (!q) return toast("형식: user@host 또는 user@host:port", "error");
       openTerminal({ host: q.host, port: q.port, username: q.username, auth: "auto", label: `${q.username ? q.username + "@" : ""}${q.host}` });
@@ -526,6 +530,9 @@ export function App() {
                   auto = cur.auth === "key" || cur.hasPassword;
                 } else target = { ...target, sessionId: undefined, auth: "auto" };
               }
+              if (!target.sessionId && hasPassword(`${target.username}@`)) {
+                target = { ...target, username: target.username.split(":")[0], label: withoutPassword(target.label) };
+              }
               const p = newPane(target);
               p.customLabel = n.custom;
               toStart.push({ p, auto });
@@ -594,7 +601,7 @@ export function App() {
     return "disconnected";
   };
   const tabTitle = (t: Tab) =>
-    t.kind === "home" ? "새 탭" : t.kind === "sftp" ? t.custom ?? t.title : t.custom ?? getPane(t.activePane)?.label ?? "터미널";
+    t.kind === "home" ? "새 탭" : plain(t.kind === "sftp" ? t.custom ?? t.title : t.custom ?? getPane(t.activePane)?.label ?? "터미널");
 
   const tabMenu = (e: React.MouseEvent, t: Tab) => {
     e.preventDefault();
@@ -831,7 +838,7 @@ export function App() {
             <span className="mono">{activePane.status === "connected" ? activePane.statusText : `${activePane.target.username ? activePane.target.username + "@" : ""}${activePane.target.host}:${activePane.target.port}`}</span>
             {activePane.status === "disconnected" && <span className="muted">Enter로 재접속</span>}
             <span className="sb-gap" />
-            {activePane.cwd && <span className="mono muted" title="SFTP를 열면 이 경로에서 시작합니다">{activePane.cwd}</span>}
+            {activePane.cwd && <span className="mono muted" title="SFTP를 열면 이 경로에서 시작합니다">{plain(activePane.cwd)}</span>}
             <span className="mono">{activePane.term.cols}×{activePane.term.rows}</span>
             <span>UTF-8</span>
           </>
@@ -909,7 +916,7 @@ function PaneHost({
           onDoubleClick={() => p.requestRename()}
         >
           <span className={"dot " + p.status} />
-          <span className="pane-title">{p.label}</span>
+          <span className="pane-title">{plain(p.label)}</span>
           <span className="pane-state">
             {p.status === "connected" ? "" : p.status === "connecting" ? "연결 중" : "Enter로 연결"}
           </span>
@@ -1040,7 +1047,10 @@ function HomeView(props: {
   // Enter: a matching saved session wins; "user@host" (or no match at all) is a direct connect
   const go = () => {
     if (list.length && !q.includes("@")) props.onConnect(list[cur]);
-    else if (q.trim()) props.onQuick(q.trim());
+    else if (q.trim()) {
+      props.onQuick(q.trim());
+      if (hasPassword(q)) setQ("");
+    }
   };
   const menu = (e: React.MouseEvent, s: SessionInfo) => {
     e.preventDefault();
@@ -1122,7 +1132,7 @@ function HomeView(props: {
                 <span className="tile-ico">
                   <Icon name="terminal" size={22} />
                 </span>
-                <span className="tile-name">{s.name}</span>
+                <span className="tile-name">{plain(s.name)}</span>
                 <span className="tile-host">{s.host}</span>
               </button>
             ))}

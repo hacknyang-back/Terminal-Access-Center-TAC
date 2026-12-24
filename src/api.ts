@@ -32,9 +32,19 @@ export function untildify(s: string): string {
   return s;
 }
 
+/**
+ * Text from outside (file names, server messages) as it can be shown safely: control and invisible characters, and characters that turn
+ * the direction of the text around them ("exe.pdf" for "fdp.exe"), are made visible. The core has the same list
+ * (`misleading` in sftp.rs). `lines` keeps line breaks and tabs, for whole messages.
+ */
+export function plain(s: string, lines = false): string {
+  // eslint-disable-next-line no-control-regex
+  return s.replace(/[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, (c) => (lines && (c === "\n" || c === "\t") ? c : "\ufffd"));
+}
+
 export function errMsg(e: unknown): string {
-  if (e && typeof e === "object" && "message" in e) return tildify(String((e as CmdError).message));
-  return tildify(String(e));
+  const m = e && typeof e === "object" && "message" in e ? (e as CmdError).message : e;
+  return plain(tildify(String(m)), true);
 }
 export function errCode(e: unknown): string {
   if (e && typeof e === "object" && "code" in e) return String((e as CmdError).code);
@@ -90,6 +100,7 @@ export interface ConnectRequest {
   password?: string;
   passphrase?: string;
   savePassword?: boolean;
+  allowNetworkKey?: boolean;
 }
 
 export type PaneEvent =
@@ -116,6 +127,8 @@ export interface AppInfo {
 
 export interface Entry {
   name: string;
+  /** the name a download gets on this PC, if it differs (characters Windows does not allow) */
+  localName?: string | null;
   path: string;
   isDir: boolean;
   isLink: boolean;
@@ -123,6 +136,13 @@ export interface Entry {
   mtime?: number | null;
   perm?: string | null;
   hidden: boolean;
+}
+
+/** `overwrite` only for what the user was asked about: a file that turns up in the meantime is left alone */
+export interface TransferItem {
+  src: string;
+  destDir: string;
+  overwrite: boolean;
 }
 
 export type TransferEvent =
@@ -160,6 +180,7 @@ export const api = {
   sessionDuplicate: (id: string) => invoke<string>("session_duplicate", { id }),
   sessionMove: (id: string, group: string) => invoke<void>("session_move", { id, group }),
   sessionForgetPassword: (id: string) => invoke<void>("session_forget_password", { id }),
+  sessionForgetPassphrase: (id: string) => invoke<void>("session_forget_passphrase", { id }),
   groupCreate: (name: string) => invoke<void>("group_create", { name }),
   groupRename: (old: string, next: string) => invoke<void>("group_rename", { old, new: next }),
   groupDelete: (name: string) => invoke<void>("group_delete", { name }),
@@ -204,10 +225,9 @@ export const api = {
     sftpId: string,
     transferId: string,
     direction: "upload" | "download",
-    items: { src: string; destDir: string }[],
-    overwrite: boolean,
+    items: TransferItem[],
     onEvent: Channel<TransferEvent>,
-  ) => invoke<void>("sftp_transfer", { sftpId, transferId, direction, items, overwrite, onEvent }),
+  ) => invoke<void>("sftp_transfer", { sftpId, transferId, direction, items, onEvent }),
   sftpCancel: (transferId: string) => invoke<void>("sftp_cancel", { transferId }),
   localList: (path: string) => invoke<Entry[]>("local_list", { path }),
   localRoots: () => invoke<string[]>("local_roots"),
@@ -230,6 +250,17 @@ export function uid(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${seq}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
+/** "user:password@host": the address is shown on the tab and kept for the next start, so no password may be in it. */
+export function hasPassword(s: string): boolean {
+  const at = s.lastIndexOf("@");
+  return at >= 0 && s.slice(0, at).includes(":");
+}
+
+/** What 1.2.1 may have kept of such an address in the tabs of the last run. */
+export function withoutPassword(s: string): string {
+  return hasPassword(s) ? s.slice(0, s.indexOf(":")) + s.slice(s.lastIndexOf("@")) : s;
+}
+
 /** Parse "user@host:port" / "host" / "user@host" / "ssh user@host -p 2222". */
 export function parseQuick(s: string): { host: string; port: number; username: string } | null {
   let t = s.trim();
@@ -243,6 +274,7 @@ export function parseQuick(s: string): { host: string; port: number; username: s
   t = t.replace(/^ssh\s+/, "").trim();
   let username = "";
   const at = t.lastIndexOf("@");
+  if (hasPassword(t)) return null;
   if (at >= 0) {
     username = t.slice(0, at);
     t = t.slice(at + 1);

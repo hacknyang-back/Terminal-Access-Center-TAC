@@ -6,6 +6,12 @@
 //!       TAC_E2E_BIG_MB  size of the big-file transfer (default 1024)
 //!       TAC_E2E_NOSETSTAT_PORT  sshd with "Subsystem sftp .../sftp-server -P setstat,fsetstat" (e2e_22; the test
 //!       account needs a second group)
+//!       TAC_E2E_NOCOPY_PORT  sshd with "Subsystem sftp .../sftp-server -P copy-data": like OpenSSH before 9.0 (e2e_24,
+//!       e2e_28)
+//!       TAC_E2E_ADMIN  "root", if id_plain may log in as root and this is the same machine; TAC_E2E_OTHER (nobody) is
+//!       the other user of e2e_25, e2e_26 and e2e_30. These tests swap and delete files as root: only on a machine that
+//!       may be thrown away.
+//! e2e_24, e2e_28 and e2e_29 need `setfacl` on the server.
 //! Tests that freeze/kill the server-side sshd process need to run on the same machine as sshd, as root.
 
 use crate::sftp::{self, TransferEvent, TransferItem};
@@ -64,6 +70,7 @@ fn req_pw(pw: Option<&str>) -> ConnectRequest {
         password: pw.map(String::from),
         passphrase: None,
         save_password: false,
+        allow_network_key: false,
     }
 }
 fn req_key(name: &str, passphrase: Option<&str>) -> ConnectRequest {
@@ -388,7 +395,7 @@ fn sha256(path: &str) -> String {
 
 async fn xfer(st: &Arc<AppState>, id: &str, tid: &str, dir: &str, src: &str, dest: &str, overwrite: bool) -> (Result<(), ssh::CmdError>, Vec<serde_json::Value>) {
     let sink = Sink::default();
-    let r = sftp::transfer(st, id.into(), tid.into(), dir.into(), vec![TransferItem { src: src.into(), dest_dir: dest.into() }], overwrite, sink.event_channel::<TransferEvent>(st, true)).await;
+    let r = sftp::transfer(st, id.into(), tid.into(), dir.into(), vec![TransferItem { src: src.into(), dest_dir: dest.into(), overwrite }], sink.event_channel::<TransferEvent>(st, true)).await;
     let ev = sink.events.lock().clone();
     (r, ev)
 }
@@ -539,6 +546,10 @@ async fn e2e_07_sftp_full() {
 /// TCP proxy in front of sshd: `delay` before the first byte is forwarded, then at most `up`/`down` bytes per second.
 /// Returns its port and the number of connections that TAC still holds open. Stands in for a VPN / Wi-Fi link.
 async fn slow_link(delay: Duration, up: usize, down: usize) -> (u16, Arc<AtomicUsize>) {
+    slow_link_to(port(), delay, up, down).await
+}
+
+async fn slow_link_to(server: u16, delay: Duration, up: usize, down: usize) -> (u16, Arc<AtomicUsize>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     async fn pump(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp::OwnedWriteHalf, rate: usize) {
         const TICK_MS: usize = 20;
@@ -563,7 +574,7 @@ async fn slow_link(delay: Duration, up: usize, down: usize) -> (u16, Arc<AtomicU
             count.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
                 tokio::time::sleep(delay).await;
-                let s = tokio::net::TcpStream::connect((host(), port())).await.unwrap();
+                let s = tokio::net::TcpStream::connect((host(), server)).await.unwrap();
                 let (cr, cw) = c.into_split();
                 let (sr, sw) = s.into_split();
                 tokio::join!(
@@ -900,8 +911,8 @@ async fn e2e_15_one_bad_file_does_not_stop_the_folder() {
     // the same goes for a name that Windows cannot store, picked next to others
     send(&st, "t", "echo 1 > 'we\\\\ird'; echo 2 > fine; echo ODD_$((1+1))\r").await;
     assert!(term.wait_for("ODD_2", 5).await);
-    let items = ["we\\ird", "fine"].map(|n| TransferItem { src: format!("{dir}/{n}"), dest_dir: l.to_string_lossy().into() });
-    let r = sftp::transfer(&st, "a".into(), "y".into(), "download".into(), items.into(), false, Sink::default().event_channel(&st, true)).await;
+    let items = ["we\\ird", "fine"].map(|n| TransferItem { src: format!("{dir}/{n}"), dest_dir: l.to_string_lossy().into(), overwrite: false });
+    let r = sftp::transfer(&st, "a".into(), "y".into(), "download".into(), items.into(), Sink::default().event_channel(&st, true)).await;
     assert_eq!(r.unwrap_err().code, "UNSAFE_NAME");
     assert_eq!(std::fs::read_to_string(l.join("fine")).unwrap(), "2\n");
 
@@ -1143,7 +1154,7 @@ async fn e2e_21_unreadable_host_keys_block_the_connection() {
 }
 
 /// Some servers refuse every change of mode (`sftp-server -P setstat,fsetstat`). Overwriting must still work there, and
-/// if the group could not be kept, the new group must not get what the old one was allowed.
+/// keep mode and group. (Up to 1.2.1 a new file took the place of the old one, and the group lost its rights.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_22_server_without_setstat() {
     let Ok(p) = std::env::var("TAC_E2E_NOSETSTAT_PORT") else {
@@ -1197,5 +1208,404 @@ async fn e2e_23_swapped_temporary_file() {
     println!("[info] upload: {r:?}; secret: {:?} {} bytes", secret.perm, secret.size);
     assert_eq!((secret.perm.as_deref(), secret.size), (Some("-rw-------"), 7));
     sftp::remove(&st, "a", vec![dir]).await.unwrap();
+    std::fs::remove_dir_all(&l).ok();
+}
+
+/// Runs a command on this machine, which is also the server, and returns what it prints.
+fn sh(cmd: &str) -> String {
+    let o = std::process::Command::new("sh").args(["-c", cmd]).output().unwrap();
+    assert!(o.status.success(), "{cmd}: {}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+/// SFTP does not show access control lists. Overwriting must keep them, and with them the mode, the owner and the other
+/// names of the file. Without a list the file is replaced in one step. In both cases the mode counts that it has at the
+/// end, also if somebody changes the mode while the upload runs. e2e_24 needs `setfacl` on the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_24_overwrite_keeps_access_control_lists() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let mut ports = vec![port()];
+    match std::env::var("TAC_E2E_NOCOPY_PORT") {
+        Ok(p) => ports.push(p.parse().unwrap()),
+        Err(_) => println!("[skip] TAC_E2E_NOCOPY_PORT is not set"),
+    }
+    for p in ports {
+        let (r, term) = open(&st, "t", on_port(req_pw(Some(&pass())), p), 200, 24).await;
+        r.unwrap();
+        let o = open_sftp(&st, "a", on_port(req_pw(None), p)).await.unwrap();
+        let dir = remote_dir(&st, "a", &o.home).await;
+        // everybody may read it but "daemon", and its own group may not either
+        let facts = "(getfacl -c conf; stat -c %a:%u:%g:%i:%h conf) 2>/dev/null | md5sum";
+        let make = format!("cd {dir}; seq 9999 > conf; chmod 644 conf; ln conf other-name; setfacl -m u:daemon:---,g::---,u:mail:rw conf && echo ACL_$((1+1)); echo F1_$({facts})\r");
+        send(&st, "t", &make).await;
+        assert!(term.wait_for("ACL_2", 5).await, "setfacl does not work here: {}", term.text());
+        let l = local_dir();
+        for (n, content) in ["short", &"long ".repeat(200_000), ""].iter().enumerate() {
+            std::fs::write(l.join("conf"), content).unwrap();
+            xfer(&st, "a", "x", "upload", &l.join("conf").to_string_lossy(), &dir, true).await.0.unwrap();
+            send(&st, "t", &format!("echo F2{n}_$({facts}); cmp conf other-name && echo SIZE{n}_$(stat -c %s conf)_\r")).await;
+            assert!(term.wait_for(&format!("SIZE{n}_{}_", content.len()), 5).await, "{}", term.text());
+        }
+        let sum = |tag: &str| term.text().rsplit(tag).next().unwrap().chars().take(32).collect::<String>();
+        assert!(sum("F1_").chars().all(|c| c.is_ascii_hexdigit()));
+        for n in 0..3 {
+            assert_eq!(sum("F1_"), sum(&format!("F2{n}_")), "port {p}: list, mode, owner or file changed");
+        }
+        assert_eq!(names(&st, "a", &dir).await, ["conf", "other-name"]);
+
+        // the mode changes while the new content is on its way
+        std::fs::write(l.join("conf"), vec![b'n'; 2_000_000]).unwrap();
+        std::fs::write(l.join("plain"), vec![b'n'; 2_000_000]).unwrap();
+        send(&st, "t", "echo old > plain; chmod 664 plain\r").await;
+        let (slow, _) = slow_link_to(p, Duration::ZERO, 1_000_000, 1_000_000).await;
+        open_sftp(&st, "s", on_port(req_pw(Some(&pass())), slow)).await.unwrap();
+        for f in ["conf", "plain"] {
+            let (st2, src, dest) = (st.clone(), l.join(f).to_string_lossy().to_string(), dir.clone());
+            let up = tokio::spawn(async move { xfer(&st2, "s", "x", "upload", &src, &dest, true).await });
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            send(&st, "t", &format!("chmod 600 {f}; echo CHMOD_{f}$((1+1))\r")).await;
+            assert!(term.wait_for(&format!("CHMOD_{f}2"), 5).await);
+            let (r, ev) = up.await.unwrap();
+            r.unwrap();
+            let e = sftp::list(&st, "a", &dir).await.unwrap().into_iter().find(|e| e.name == f).unwrap();
+            assert_eq!((e.size, e.perm.as_deref()), (2_000_000, Some("-rw-------")), "{f}");
+            let last = ev.iter().rfind(|e| e["type"] == "progress").unwrap();
+            assert_eq!((last["bytes"].as_u64(), last["total"].as_u64()), (Some(2_000_000), Some(2_000_000)), "sent twice, counted once");
+        }
+        sftp::remove(&st, "a", vec![dir]).await.unwrap();
+        std::fs::remove_dir_all(&l).ok();
+        ssh::close_pane(&st, "t").await;
+    }
+}
+
+/// The administrator works in a folder of another user, who swaps folders for links to places that only the
+/// administrator may write to. Returns None if the tests cannot play both roles here.
+async fn two_users(st: &Arc<AppState>) -> Option<(String, String)> {
+    let Ok(admin) = std::env::var("TAC_E2E_ADMIN") else {
+        println!("[skip] TAC_E2E_ADMIN is not set");
+        return None;
+    };
+    let rq = ConnectRequest { username: admin, ..req_key("id_plain", None) };
+    open_sftp(st, "root", rq).await.expect("TAC_E2E_ADMIN with id_plain");
+    let base = format!("/var/tmp/tac-e2e-{}", uuid::Uuid::new_v4());
+    let (theirs, secret) = (format!("{base}/theirs"), format!("{base}/secret"));
+    sh(&format!("mkdir -p {theirs} {secret}; chmod 755 {base} {secret}; chown {} {theirs}", env("TAC_E2E_OTHER", "nobody")));
+    Some((theirs, secret))
+}
+
+#[cfg(unix)]
+/// As fast as possible: a folder, a link in its place, the folder again.
+fn keep_swapping(folder: String, link_to: String, stop: Arc<std::sync::atomic::AtomicBool>) -> std::thread::JoinHandle<u64> {
+    std::thread::spawn(move || {
+        let (away, link) = (format!("{folder}.away"), format!("{folder}.link"));
+        let mut n = 0;
+        while !stop.load(Ordering::SeqCst) {
+            std::os::unix::fs::symlink(&link_to, &link).unwrap();
+            std::fs::rename(&folder, &away).unwrap();
+            std::fs::rename(&link, &folder).unwrap();
+            std::fs::remove_file(&folder).unwrap();
+            std::fs::rename(&away, &folder).unwrap();
+            n += 1;
+        }
+        n
+    })
+}
+
+/// Item 2: a folder on the way becomes a link while files are uploaded into it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_25_folder_swapped_for_a_link_during_upload() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let Some((theirs, secret)) = two_users(&st).await else { return };
+    let l = local_dir();
+    let src = l.join("f").to_string_lossy().to_string();
+    std::fs::write(&src, "from admin").unwrap();
+    let who = env("TAC_E2E_OTHER", "nobody");
+    sh(&format!("mkdir {theirs}/www; echo old > {theirs}/www/f; chown -R {who} {theirs}; echo precious > {secret}/f"));
+    let www = format!("{theirs}/www");
+
+    // swapped after the user saw the folder and before the upload
+    sftp::list(&st, "root", &www).await.unwrap();
+    sh(&format!("mv {www} {www}.away; ln -s {secret} {www}"));
+    let r = xfer(&st, "root", "1", "upload", &src, &www, true).await.0;
+    println!("[info] swapped before: {r:?}");
+    assert_eq!(sh(&format!("cat {secret}/f; ls -A {secret} | wc -l")), "precious\n1");
+    assert_eq!(r.unwrap_err().code, "CHANGED");
+    for r in [
+        sftp::remove(&st, "root", vec![format!("{www}/f")]).await,
+        sftp::rename(&st, "root", &format!("{www}/f"), &format!("{www}/g")).await,
+        sftp::mkdir(&st, "root", &format!("{www}/new")).await,
+    ] {
+        assert_eq!(r.unwrap_err().code, "CHANGED");
+    }
+    sh(&format!("rm {www}; mv {www}.away {www}"));
+
+    // swapped while the data is on its way: a new file arrives in the folder that was meant, wherever that is now
+    let (slow, _) = slow_link(Duration::ZERO, 1_000_000, 1_000_000).await;
+    let rq = ConnectRequest { username: env("TAC_E2E_ADMIN", "root"), ..on_port(req_key("id_plain", None), slow) };
+    open_sftp(&st, "slow", rq).await.unwrap();
+    std::fs::write(&src, vec![b'x'; 1_500_000]).unwrap();
+    std::fs::write(l.join("g"), vec![b'x'; 1_500_000]).unwrap();
+    for f in ["f", "g"] {
+        let (st2, src, dest) = (st.clone(), l.join(f).to_string_lossy().to_string(), www.clone());
+        let up = tokio::spawn(async move { xfer(&st2, "slow", "2", "upload", &src, &dest, true).await.0 });
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        sh(&format!("mv {www} {www}.away; ln -s {secret} {www}"));
+        let r = up.await.unwrap();
+        assert_eq!(sh(&format!("cat {secret}/f; ls -A {secret} | wc -l")), "precious\n1");
+        r.unwrap();
+        assert_eq!(sh(&format!("stat -c %s {www}.away/{f}")), "1500000");
+        sh(&format!("rm {www}; mv {www}.away {www}"));
+    }
+    assert_eq!(sh(&format!("stat -c %U {www}/f")), who, "their file is still theirs");
+
+    // swapped all the time: every upload arrives or fails, but never in the wrong place
+    std::fs::write(&src, "from admin").unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let swapper = keep_swapping(www.clone(), secret.clone(), stop.clone());
+    let (mut ok, mut failed) = (0, 0);
+    let end = Instant::now() + Duration::from_secs(12);
+    let mut n = 0;
+    while Instant::now() < end {
+        n += 1;
+        let new = l.join(format!("n{n}"));
+        std::fs::write(&new, "new").unwrap();
+        for f in [src.clone(), new.to_string_lossy().to_string()] {
+            match xfer(&st, "root", "3", "upload", &f, &www, true).await.0 {
+                Ok(()) => ok += 1,
+                Err(_) => failed += 1,
+            }
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    println!("[info] {} swaps, {ok} uploads arrived, {failed} refused", swapper.join().unwrap());
+    assert_eq!(sh(&format!("cat {secret}/f; ls -A {secret} | wc -l")), "precious\n1");
+    sh(&format!("rm -rf {}", theirs.trim_end_matches("/theirs")));
+    std::fs::remove_dir_all(&l).ok();
+}
+
+/// Deleting a folder of another user must not delete what a link leads to, whenever the link was put there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_26_folder_swapped_for_a_link_during_delete() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let Some((theirs, secret)) = two_users(&st).await else { return };
+    let who = env("TAC_E2E_OTHER", "nobody");
+    for round in 0..4 {
+        sh(&format!(
+            "for n in $(seq 300); do echo x > {secret}/$n; done; mkdir {theirs}/d; cd {theirs}/d; ln -s {secret} link; \
+             for f in a b c d; do mkdir -p $f/in; for n in $(seq 300); do echo x > $f/$n; done; done; chown -hR {who} {theirs}"
+        ));
+        // as soon as one of the folders gets smaller, all of them have been seen: the others become links
+        let (d, to) = (format!("{theirs}/d"), secret.clone());
+        let other = (round > 0).then(|| {
+            std::thread::spawn(move || loop {
+                let count = |f: &str| std::fs::read_dir(format!("{d}/{f}")).map(|r| r.count()).unwrap_or(0);
+                if let Some(begun) = ["a", "b", "c", "d"].into_iter().find(|f| count(f) < 301) {
+                    for f in ["a", "b", "c", "d"].into_iter().filter(|f| *f != begun) {
+                        std::fs::rename(format!("{d}/{f}"), format!("{d}/../{f}")).unwrap();
+                        std::os::unix::fs::symlink(&to, format!("{d}/{f}")).unwrap();
+                    }
+                    return;
+                }
+            })
+        });
+        let r = sftp::remove(&st, "root", vec![format!("{theirs}/d")]).await;
+        let left = sh(&format!("ls {secret} | wc -l"));
+        println!("[info] round {round}: {left} of 300 files left behind the link, {r:?}");
+        assert_eq!(left, "300", "files behind a link were deleted");
+        match other {
+            Some(o) => {
+                o.join().unwrap();
+                assert_eq!(r.unwrap_err().code, "CHANGED");
+            }
+            None => {
+                r.unwrap(); // nobody interferes
+                assert_eq!(sh(&format!("ls -A {theirs}")), "");
+            }
+        }
+        sh(&format!("rm -rf {theirs}/*"));
+    }
+    sh(&format!("rm -rf {}", theirs.trim_end_matches("/theirs")));
+}
+
+/// Ubuntu's default umask 002 makes folders that the group may write to. TAC keeps those open while it works in them, and
+/// that must not get in the way of anything the user does at the same time. Also covers a program that is running, a
+/// file that others are reading, and many folders.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_27_everyday_work_in_a_folder_of_the_group() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let (r, term) = open(&st, "t", req_pw(Some(&pass())), 200, 24).await;
+    r.unwrap();
+    let o = open_sftp(&st, "a", req_pw(None)).await.unwrap();
+    let base = remote_dir(&st, "a", &o.home).await;
+    let dir = format!("{base}/p/sub");
+    let make = "umask 002; mkdir -p p/sub; cd p/sub; echo old > a; echo old > b; echo old > real.conf; ln -s real.conf link.conf; mkdir v1; ln -s v1 current; cp $(command -v sleep) prog; chmod 775 prog; (./prog 20 &) ; echo old > read; exec 7< read; echo READY_$((1+1))\r";
+    send(&st, "t", &format!("cd {base}; {make}")).await;
+    assert!(term.wait_for("READY_2", 5).await, "{}", term.text());
+    let l = local_dir();
+    let local = |f: &str| l.join(f).to_string_lossy().to_string();
+    for f in ["small", "link.conf", "prog", "read"] {
+        std::fs::write(l.join(f), "new").unwrap();
+    }
+    std::fs::File::create(l.join("big")).unwrap().set_len(120_000_000).unwrap();
+    std::fs::create_dir(l.join("current")).unwrap();
+    std::fs::write(l.join("current/x"), "new").unwrap();
+
+    let (slow, _) = slow_link(Duration::ZERO, 20_000_000, 20_000_000).await;
+    open_sftp(&st, "s", on_port(req_pw(Some(&pass())), slow)).await.unwrap();
+    let (st2, src, dest) = (st.clone(), local("big"), dir.clone());
+    let up = tokio::spawn(async move { xfer(&st2, "s", "big", "upload", &src, &dest, true).await.0 });
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    sftp::mkdir(&st, "s", &format!("{dir}/new")).await.unwrap();
+    sftp::rename(&st, "s", &format!("{dir}/a"), &format!("{dir}/c")).await.unwrap();
+    sftp::remove(&st, "s", vec![format!("{dir}/b")]).await.unwrap();
+    xfer(&st, "s", "2", "upload", &local("small"), &dir, true).await.0.unwrap();
+    assert!(!up.is_finished(), "all this happened during the upload");
+    up.await.unwrap().unwrap();
+
+    for f in ["link.conf", "current", "prog", "read"] {
+        xfer(&st, "a", "3", "upload", &local(f), &dir, true).await.0.unwrap_or_else(|e| panic!("{f}: {e:?}"));
+    }
+    send(&st, "t", "cat real.conf v1/x prog read; stat -c %a prog; echo BEFORE_$(cat <&7)_\r").await;
+    assert!(term.wait_for("newnewnewnew775", 5).await, "{}", term.text());
+    assert!(term.wait_for("BEFORE_old_", 5).await, "who reads the old file goes on reading the old file");
+
+    // cancelled at any moment, tried again
+    let (lag, _) = slow_link(Duration::ZERO, 60_000, 60_000).await;
+    open_sftp(&st, "lag", on_port(req_pw(Some(&pass())), lag)).await.unwrap();
+    for ms in (0..400).step_by(40) {
+        let (st2, src, dest) = (st.clone(), local("small"), dir.clone());
+        let up = tokio::spawn(async move { xfer(&st2, "lag", "4", "upload", &src, &dest, true).await.0 });
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        sftp::cancel(&st, "4");
+        let _ = up.await.unwrap();
+        xfer(&st, "lag", "5", "upload", &local("small"), &dir, true).await.0.unwrap();
+    }
+
+    for i in 0..300 {
+        std::fs::create_dir_all(l.join(format!("tree/d{i}"))).unwrap();
+        std::fs::write(l.join(format!("tree/d{i}/f")), "x").unwrap();
+    }
+    xfer(&st, "a", "6", "upload", &local("tree"), &dir, true).await.0.unwrap();
+    send(&st, "t", "echo FILES_$(find tree -type f | wc -l)_$(find . -name '*.tacpart' | wc -l)_\r").await;
+    assert!(term.wait_for("FILES_300_0_", 5).await, "{}", term.text());
+    sftp::remove(&st, "a", vec![base]).await.unwrap();
+    std::fs::remove_dir_all(&l).ok();
+}
+
+/// Somebody replaces the file (`sed -i`, an editor) while TAC writes into it: the upload must not vanish without a word.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_28_file_with_a_list_replaced_during_the_final_write() {
+    let Some(p) = std::env::var("TAC_E2E_NOCOPY_PORT").ok().filter(|_| enabled()) else {
+        println!("[skip] TAC_E2E_NOCOPY_PORT is not set");
+        return;
+    };
+    let p: u16 = p.parse().unwrap();
+    let st = state();
+    let (r, term) = open(&st, "t", on_port(req_pw(Some(&pass())), p), 200, 24).await;
+    r.unwrap();
+    let o = open_sftp(&st, "a", on_port(req_pw(None), p)).await.unwrap();
+    let dir = remote_dir(&st, "a", &o.home).await;
+    send(&st, "t", &format!("cd {dir}; echo old > conf; setfacl -m u:mail:r conf && echo ACL_$((1+1))\r")).await;
+    assert!(term.wait_for("ACL_2", 5).await);
+    let l = local_dir();
+    std::fs::write(l.join("conf"), vec![b'x'; 2_000_000]).unwrap();
+    let (slow, _) = slow_link_to(p, Duration::ZERO, 1_000_000, 1_000_000).await;
+    open_sftp(&st, "s", on_port(req_pw(Some(&pass())), slow)).await.unwrap();
+    let (st2, src, dest) = (st.clone(), l.join("conf").to_string_lossy().to_string(), dir.clone());
+    let up = tokio::spawn(async move { xfer(&st2, "s", "x", "upload", &src, &dest, true).await.0 });
+    send(&st, "t", "while [ $(stat -c %s conf) = 4 ]; do sleep 0.1; done; echo other > n; mv n conf; echo MOVED_$((1+1))\r").await;
+    assert!(term.wait_for("MOVED_2", 10).await);
+    let e = up.await.unwrap().unwrap_err();
+    assert_eq!(e.code, "HALF_WRITTEN", "{e:?}");
+    let left = sftp::list(&st, "a", &dir).await.unwrap();
+    let kept = left.iter().find(|e| e.name.ends_with(".tacpart")).expect("the new content is still there");
+    assert_eq!(kept.size, 2_000_000);
+    sftp::remove(&st, "a", vec![dir]).await.unwrap();
+    std::fs::remove_dir_all(&l).ok();
+}
+
+/// Lists in odd places: a file that may only be read, a folder that gives a list to everything new in it, and names that
+/// a shell would run if TAC put them into a command.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_29_access_control_lists_in_odd_places() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let (r, term) = open(&st, "t", req_pw(Some(&pass())), 200, 24).await;
+    r.unwrap();
+    let o = open_sftp(&st, "a", req_pw(None)).await.unwrap();
+    let dir = remote_dir(&st, "a", &o.home).await;
+    let make = "echo old > locked; setfacl -m u:mail:--- locked; chmod 444 locked; mkdir d; echo old > d/plain; chmod 640 d/plain; setfacl -d -m u:mail:rwx d && echo ACL_$((1+1))\r";
+    send(&st, "t", &format!("cd {dir}; {make}")).await;
+    assert!(term.wait_for("ACL_2", 5).await, "{}", term.text());
+    let l = local_dir();
+    let up = async |f: &str, to: &str| {
+        std::fs::write(l.join(f), "newer").unwrap();
+        xfer(&st, "a", "x", "upload", &l.join(f).to_string_lossy(), to, true).await.0
+    };
+    let e = up("locked", &dir).await.unwrap_err();
+    assert_eq!(e.code, "NOT_REPLACED", "a new file would lose the list: {e:?}");
+    up("plain", &format!("{dir}/d")).await.unwrap();
+    send(&st, "t", "echo LISTS_$(getfacl -c locked | grep -c mail)_$(getfacl -c d/plain | grep -c mail)_$(cat locked d/plain | tr '\\n' .)_\r").await;
+    assert!(term.wait_for("LISTS_1_0_old.newer_", 5).await || term.wait_for("LISTS_1_0_old.newer._", 1).await, "{}", term.text());
+
+    let names = ["it's; touch RAN; '.txt", "$(touch RAN)`touch RAN`&touch RAN&.txt", "\\'; touch RAN; \\'", "-la", "한글 이름.txt"];
+    for n in names {
+        up(n, &dir).await.unwrap();
+        up(n, &dir).await.unwrap();
+    }
+    let there: Vec<_> = sftp::list(&st, "a", &dir).await.unwrap().into_iter().map(|e| (e.name, e.size)).collect();
+    assert!(names.iter().all(|n| there.contains(&(n.to_string(), 5))), "{there:?}");
+    assert_eq!(there.len(), names.len() + 2, "nothing ran, nothing is left: {there:?}");
+    sftp::remove(&st, "a", vec![dir]).await.unwrap();
+    std::fs::remove_dir_all(&l).ok();
+}
+
+/// A link that the user made leads through a folder of somebody else, who put a link of their own there. And a folder
+/// that takes files but cannot be listed.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_30_folders_of_others() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let Some((theirs, secret)) = two_users(&st).await else { return };
+    let base = theirs.trim_end_matches("/theirs").to_string();
+    let who = env("TAC_E2E_OTHER", "nobody");
+    let l = local_dir();
+    let src = l.join("f").to_string_lossy().to_string();
+    std::fs::write(&src, "from admin").unwrap();
+    sh(&format!("mkdir {base}/mine {theirs}/conf; echo old > {theirs}/conf/f; ln -s {theirs}/conf/f {base}/mine/f; echo precious > {secret}/f; chown -R {who} {theirs}"));
+    xfer(&st, "root", "1", "upload", &src, &format!("{base}/mine"), true).await.0.unwrap();
+    assert_eq!(sh(&format!("cat {theirs}/conf/f")), "from admin");
+    sh(&format!("rm -r {theirs}/conf; ln -s {secret} {theirs}/conf; chown -h {who} {theirs}/conf"));
+    let e = xfer(&st, "root", "2", "upload", &src, &format!("{base}/mine"), true).await.0.unwrap_err();
+    assert_eq!((e.code, sh(&format!("cat {secret}/f")).as_str()), ("UNSAFE_LINK", "precious"));
+
+    // the ordinary user hands something in
+    open_sftp(&st, "u", req_pw(Some(&pass()))).await.unwrap();
+    sh(&format!("mkdir {theirs}/drop; chown {who} {theirs}/drop; chmod 733 {theirs}/drop"));
+    xfer(&st, "u", "3", "upload", &src, &format!("{theirs}/drop"), true).await.0.unwrap();
+    assert_eq!(sh(&format!("cat {theirs}/drop/f; ls -A {theirs}/drop | wc -l")), "from admin1");
+    sh(&format!("rm -rf {base}"));
     std::fs::remove_dir_all(&l).ok();
 }

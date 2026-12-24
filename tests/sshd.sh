@@ -34,7 +34,9 @@ chown -R tacuser: /home/tacuser/.ssh
 
 ssh-keygen -A
 mkdir -p /run/sshd
-server=$(ls /usr/lib/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/libexec/openssh/sftp-server 2>/dev/null | head -n 1)
+for server in /usr/lib/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/libexec/openssh/sftp-server; do
+  [ -x "$server" ] && break
+done
 start() {
   cat >"/etc/ssh/tac_$1" <<EOF
 Port $1

@@ -523,10 +523,12 @@ struct Progress<'a> {
     done: u64,
     start: Instant,
     last_emit: Instant,
-    /// half-written remote file of an upload that did not finish
-    leftover: &'a mut Option<Leftover>,
+    /// remote files of an upload that did not finish: the half-written one, a second name of the old one
+    leftover: &'a mut Vec<Leftover>,
 }
 
+/// A name that a transfer made for itself. Nothing is lost when it is deleted: as soon as it is (or may be) the only
+/// name of something that the user wants to keep, it must no longer be in `Progress::leftover`.
 #[derive(Clone)]
 struct Leftover {
     folder: Arc<Folder>,
@@ -610,7 +612,7 @@ pub async fn transfer(
     let stop = Stop { cancel: &flag, closing: &c.closing };
     let upload = direction == "upload";
     let start = Instant::now();
-    let mut leftover: Option<Leftover> = None;
+    let mut leftover: Vec<Leftover> = Vec::new();
 
     let result: CmdResult<u64> = async {
         // 1) plan: expand directories (symlinked dirs are not followed)
@@ -663,10 +665,10 @@ pub async fn transfer(
                 Ok(()) => {}
                 Err(e) if is_final(&e) => return Err(e),
                 Err(error) => {
-                    if let Some(tmp) = pr.leftover.clone() {
+                    for tmp in pr.leftover.clone() {
                         stop.or(async { Ok(tmp.remove(&c.r).await) }).await?.ok(); // cancelled: deleted below
-                        *pr.leftover = None;
                     }
+                    pr.leftover.clear();
                     pr.done = before + j.size; // keep the bar moving for the files that follow
                     let _ = on_event.send(TransferEvent::Failed { file: j.src.clone(), error: error.message.clone() });
                     failures.push(Failure { file: j.src.clone(), error });
@@ -687,7 +689,7 @@ pub async fn transfer(
     // Never leave half files behind. On a slow link the request waits behind the data that is already on its way, so
     // the user does not have to: "cancelled" shows after a second, while closing the tab or the app waits for `busy`.
     let cleanup = tokio::spawn(async move {
-        if let Some(tmp) = leftover {
+        for tmp in leftover {
             let _ = tmp.remove(&c.r).await;
         }
         drop(busy);
@@ -914,7 +916,7 @@ enum Acl {
 enum Shell<'a> {
     Ssh(&'a Arc<SftpConn>),
     #[cfg(test)]
-    Says(Acl),
+    Says(Box<dyn Fn(&str) -> Acl + Send + Sync + 'a>),
 }
 
 impl Shell<'_> {
@@ -924,7 +926,7 @@ impl Shell<'_> {
         let c = match self {
             Shell::Ssh(c) => (*c).clone(),
             #[cfg(test)]
-            Shell::Says(acl) => return *acl,
+            Shell::Says(acl) => return acl(path),
         };
         let path = path.to_string();
         // in a task of its own: if the transfer is cancelled, the answer still has to be taken
@@ -1034,7 +1036,7 @@ impl Uploads<'_> {
         let tmp_name = new_part_name(&to.name, '/');
         let tmp = folder.join(&tmp_name);
 
-        *pr.leftover = Some(Leftover { folder: folder.clone(), name: tmp_name.clone() }); // deleted unless we get to the end
+        *pr.leftover = vec![Leftover { folder: folder.clone(), name: tmp_name.clone() }]; // deleted unless we get to the end
         let prepare = async {
             if let Some(old) = &to.old {
                 if old.permissions.is_some_and(|p| !matches!(p & TYPE_BITS, 0 | 0o100000)) {
@@ -1044,7 +1046,7 @@ impl Uploads<'_> {
             }
             r.still_there(folder).await.map_err(err)?;
             let Some(old) = &to.old else {
-                return Ok((create_remote(r, &tmp, None).await.map_err(err)?, How::New));
+                return Ok((create_remote(r, &tmp, None).await.map_err(err)?, How::New, Acl::No));
             };
             // Can we write into the existing file? Only asked: it is closed again, because Linux does not start a
             // program while somebody has it open for writing.
@@ -1067,7 +1069,7 @@ impl Uploads<'_> {
                 Acl::No if self.shell.acl(&folder.show(&tmp_name)).await != Acl::Yes => {}
                 _ if writable => {
                     keep_private(r, &file, &tmp, old, &op).await?;
-                    return Ok((file, How::Into));
+                    return Ok((file, How::Into, acl));
                 }
                 _ => {
                     return Err(CmdError::new(
@@ -1076,10 +1078,10 @@ impl Uploads<'_> {
                     ));
                 }
             }
-            Ok((create_replacement(r, &tmp, file, old, &op).await?, How::Swap))
+            Ok((create_replacement(r, &tmp, file, old, &op).await?, How::Swap, acl))
         };
         let asked = Instant::now();
-        let (file, how) = stop.or(prepare).await?;
+        let (file, how, acl) = stop.or(prepare).await?;
         stop.or(async { r.still_there(folder).await.map_err(err) }).await?; // nothing has been sent so far
         let again = how == How::Into && !r.copies;
         if again {
@@ -1106,9 +1108,15 @@ impl Uploads<'_> {
             How::New => {
                 let step = async {
                     file.close().await.map_err(|e| write_err(&op, e))?;
-                    let Err(e) = r.rename(&tmp, &at).await else { return Ok(()) };
-                    if r.lstat(&at).await.is_ok() {
-                        return Err(CmdError::new("EXISTS", format!("{op}: 올리는 사이에 같은 이름이 생겼습니다")));
+                    let e = match r.rename(&tmp, &at).await {
+                        Ok(()) => return Ok(()),
+                        Err(e @ SftpError::Status(_)) => e,
+                        Err(e) => return Err(err(e)), // no answer: it may have worked
+                    };
+                    match r.lstat(&at).await {
+                        Ok(_) => return Err(CmdError::new("EXISTS", format!("{op}: 올리는 사이에 같은 이름이 생겼습니다"))),
+                        Err(SftpError::Status(_)) => {}
+                        Err(e) => return Err(err(e)),
                     }
                     // some file systems cannot do it the careful way
                     match r.replace(&tmp, &at).await {
@@ -1123,7 +1131,7 @@ impl Uploads<'_> {
                 if asked.elapsed() > Duration::from_secs(1) && stop.or(async { Ok(self.shell.acl(&real).await) }).await? == Acl::Yes {
                     return Err(changed_meanwhile(&op));
                 }
-                swap(r, &to, &tmp_name, file, stop, &op, pr).await?;
+                self.swap(&to, &tmp_name, file, acl, &op, pr).await?;
             }
             How::Into => {
                 self.write_into(j, &to, &tmp_name, file, &mut src, size, &op, pr).await?;
@@ -1134,9 +1142,149 @@ impl Uploads<'_> {
                 }
             }
         }
-        *pr.leftover = None;
+        pr.leftover.clear();
         pr.tick(&j.dest, size, j.size, true);
         Ok(())
+    }
+
+    /// Puts the temporary file `f` in the place of the old one, whose mode it got before the data. If somebody changed
+    /// the mode or the owner since then, or gave the file an access control list, that counts.
+    ///
+    /// The old file is never deleted while the new one is not in its place. An answer that does not come says nothing
+    /// about whether the server did it: then nothing is deleted at all, and the message says where everything is.
+    async fn swap(&self, to: &Target, tmp_name: &str, f: OpenFile, acl: Acl, op: &str, pr: &mut Progress<'_>) -> CmdResult<()> {
+        let (r, stop, folder) = (self.r, self.stop, &to.folder);
+        let err = |e: SftpError| map_err(op, e);
+        let name = |name: &str| Leftover { folder: folder.clone(), name: name.to_string() };
+        let (at, tmp) = (folder.join(&to.name), folder.join(tmp_name));
+        // Same mode for the new file as for `now`. Bits are taken away first: never more than either of the two allows.
+        let follow = async |now: &FileAttributes| -> Result<(), SftpError> {
+            let Some(mode) = now.permissions else { return Ok(()) };
+            let mine = f.stat().await?;
+            f.set(only_mode(mine.permissions.unwrap_or(0) & mode & 0o777)).await?;
+            take_owner(&f, now, &mine).await;
+            f.set(only_mode(safe_mode(mode, f.stat().await?.gid == now.gid))).await
+        };
+        let ask = async |path: &str| match r.lstat(path).await {
+            Err(SftpError::Status(_)) => r.stat(path).await,
+            // may be a link without saying so, and its mode says nothing
+            Ok(md) if md.permissions.is_some_and(|p| p & TYPE_BITS == 0) => r.stat(path).await,
+            md => md,
+        };
+        // A second name for the old file, for the question after it lost the first one: has it got a list by now?
+        let second = new_part_name(&to.name, '/');
+        if acl == Acl::No {
+            pr.leftover.push(name(&second));
+        }
+        let look = async {
+            let link = async { if acl == Acl::No { r.link(&at, &folder.join(&second)).await } else { Ok(false) } };
+            // the old file stays open, so that it can still be asked when its name is gone
+            let (linked, now, old) = tokio::join!(link, ask(&at), r.open(&at, OpenFlags::READ, None));
+            if let (Ok(now), Some(before)) = (&now, &to.old) {
+                if now.permissions.is_some_and(|p| p & TYPE_BITS != 0 && p & TYPE_BITS != 0o100000) {
+                    return Err(err(crate::remote::changed(&folder.show(&to.name))));
+                }
+                if rights(now) != rights(before) {
+                    follow(now).await.map_err(|_| changed_meanwhile(op))?;
+                }
+            }
+            Ok((linked.map_err(err)?, now.ok(), old.ok()))
+        };
+        let (linked, now, old) = stop.or(look).await?;
+        if stop.requested() {
+            return Err(cancelled());
+        }
+
+        // From here on it cannot be cancelled: every step needs to know how the one before ended.
+        self.conns.finishing.fetch_add(1, Ordering::SeqCst);
+        let _finishing = Finishing(&self.conns.finishing);
+        let done = match r.replace(&tmp, &at).await {
+            Err(SftpError::Status(_)) => false,
+            // No answer: it may have been done or not. Either way the old or the new file is there under its name, and
+            // the names that are deleted now are only second ones.
+            done => done.map_err(err)?,
+        };
+        if done {
+            pr.leftover.retain(|l| l.name != tmp_name);
+            // The mode or the list may have come after we asked and before the new file was there. The old file knows.
+            let last = async { if let Some(old) = &old { old.stat().await.ok() } else { None } };
+            let list = async { if linked { self.shell.acl(&folder.show(&second)).await } else { Acl::No } };
+            let (last, list) = tokio::join!(last, list);
+            if list != Acl::No {
+                let Err(e) = r.replace(&folder.join(&second), &at).await else {
+                    pr.leftover.clear();
+                    return Err(changed_meanwhile(op));
+                };
+                pr.leftover.clear(); // this may be the only place where the list still is
+                return Err(CmdError::new(
+                    "MODE_NOT_KEPT",
+                    format!("{op}: 올렸지만, 마지막 순간에 바뀐 권한(접근 제어 목록)을 옮기지 못했습니다. 파일의 권한을 확인하세요. 옛 파일은 서버의 {}에 있습니다 ({e})", folder.show(&second)),
+                ));
+            }
+            if let Some((now, last)) = now.zip(last) {
+                if rights(&last) != rights(&now) {
+                    follow(&last).await.map_err(|e| {
+                        CmdError::new("MODE_NOT_KEPT", format!("{op}: 올렸지만, 마지막 순간에 바뀐 권한을 옮기지 못했습니다. 파일의 권한을 확인하세요 ({e})"))
+                    })?;
+                }
+            }
+            let gone = async { if linked { self.tidy(name(&second), pr).await } };
+            let (closed, _) = tokio::join!(f.close(), gone);
+            return closed.map_err(|e| write_err(op, e));
+        }
+
+        // Server without posix-rename: the old file makes room under another name, and is deleted last.
+        drop(old);
+        f.close().await.map_err(|e| write_err(op, e))?;
+        if linked && matches!(r.remove_file(&folder.join(&second)).await, Err(e) if !matches!(e, SftpError::Status(_))) {
+            return Err(err(SftpError::Timeout));
+        }
+        r.stat(&tmp).await.map_err(|e| map_err(&format!("임시 파일 {tmp_name}"), e))?;
+        let aside_name = new_part_name(&to.name, '/');
+        let aside = folder.join(&aside_name);
+        let unclear = |e: SftpError| {
+            let (real, old, new) = (folder.show(&to.name), folder.show(&aside_name), folder.show(tmp_name));
+            CmdError::new("HALF_WRITTEN", format!("{op}: 바꾸는 중에 멈췄습니다. 아무것도 지우지 않았습니다. {real}이(가) 없으면 옛 파일은 서버의 {old}에, 새 내용은 {new}에 있습니다 ({e})"))
+        };
+        match r.rename(&at, &aside).await {
+            Ok(()) => {}
+            Err(e @ SftpError::Status(_)) => return Err(err(e)), // refused: the old file is where it was
+            Err(e) => {
+                pr.leftover.clear();
+                return Err(unclear(e));
+            }
+        }
+        pr.leftover.clear(); // the only copy of the new content, until it has its name
+        if let Err(e) = r.rename(&tmp, &at).await {
+            if matches!(e, SftpError::Status(_)) && r.rename(&aside, &at).await.is_ok() {
+                pr.leftover.push(name(tmp_name));
+                return Err(err(e));
+            }
+            return Err(unclear(e));
+        }
+        let list = async { if acl == Acl::No { self.shell.acl(&folder.show(&aside_name)).await } else { Acl::No } };
+        let (last, list) = tokio::join!(ask(&aside), list);
+        let moved = now.zip(last.ok()).is_some_and(|(now, last)| rights(&last) != rights(&now));
+        if moved || list != Acl::No {
+            // the same way back
+            let back = async {
+                r.rename(&at, &tmp).await?;
+                r.rename(&aside, &at).await
+            };
+            back.await.map_err(unclear)?;
+            pr.leftover.push(name(tmp_name));
+            return Err(changed_meanwhile(op));
+        }
+        self.tidy(name(&aside_name), pr).await;
+        Ok(())
+    }
+
+    /// Deletes a file that is no longer needed. The upload is done: if this fails, the user has to know, but no more.
+    async fn tidy(&self, file: Leftover, pr: &Progress<'_>) {
+        if let Err(e) = file.remove(self.r).await {
+            let error = format!("임시 파일을 지우지 못했습니다. 직접 지우세요 ({e})");
+            let _ = pr.ch.send(TransferEvent::Failed { file: file.folder.show(&file.name), error });
+        }
     }
 
     /// Writes the new content into the existing file. It stays the same file, so its access control list, owner and mode
@@ -1181,7 +1329,7 @@ impl Uploads<'_> {
         // From here on it cannot be cancelled: the old content is going. The temporary file is kept if anything fails.
         self.conns.finishing.fetch_add(1, Ordering::SeqCst);
         let _finishing = Finishing(&self.conns.finishing);
-        *pr.leftover = None;
+        pr.leftover.clear();
         let write = async {
             if now.size.is_none_or(|s| s > size) {
                 match file.set(FileAttributes { size: Some(size), ..FileAttributes::empty() }).await {
@@ -1215,10 +1363,7 @@ impl Uploads<'_> {
             return Err(CmdError::new("HALF_WRITTEN", format!("{op}: 덮어쓰는 중에 멈췄습니다. 파일이 온전하지 않을 수 있습니다. 새 내용은 서버의 {kept}에 모두 있습니다 ({e})")));
         }
         drop(tmp);
-        if let Err(e) = (Leftover { folder: folder.clone(), name: tmp_name.to_string() }).remove(r).await {
-            let error = format!("임시 파일을 지우지 못했습니다. 직접 지우세요 ({e})");
-            let _ = pr.ch.send(TransferEvent::Failed { file: folder.show(tmp_name), error });
-        }
+        self.tidy(Leftover { folder: folder.clone(), name: tmp_name.to_string() }, pr).await;
         Ok(())
     }
 }
@@ -1298,68 +1443,9 @@ async fn take_owner(f: &OpenFile, old: &FileAttributes, now: &FileAttributes) ->
     (now.uid, now.gid) != (old.uid, old.gid) && (f.set(own(uid)).await.is_ok() || f.set(own(me)).await.is_ok())
 }
 
-/// Puts the temporary file `f` in the place of the old one, whose mode it got before the data. If somebody changed the
-/// mode or the owner since then, that counts.
-async fn swap(r: &Remote, to: &Target, tmp_name: &str, f: OpenFile, stop: &Stop<'_>, op: &str, pr: &mut Progress<'_>) -> CmdResult<()> {
-    let err = |e: SftpError| map_err(op, e);
-    let (at, tmp) = (to.folder.join(&to.name), to.folder.join(tmp_name));
-    let known = |md: &FileAttributes| (md.uid, md.gid, md.permissions.map(|p| p & 0o7777));
-    // Same mode for the new file as for `now`. Bits are taken away first: never more than either of the two allows.
-    let follow = async |now: &FileAttributes| -> Result<(), SftpError> {
-        let Some(mode) = now.permissions else { return Ok(()) };
-        let mine = f.stat().await?;
-        f.set(only_mode(mine.permissions.unwrap_or(0) & mode & 0o777)).await?;
-        take_owner(&f, now, &mine).await;
-        f.set(only_mode(safe_mode(mode, f.stat().await?.gid == now.gid))).await
-    };
-    let step = async {
-        // the old file stays open, so that it can still be asked when its name is gone
-        let (now, old) = tokio::join!(r.lstat(&at), r.open(&at, OpenFlags::READ, None));
-        let now = match now {
-            Err(SftpError::Status(_)) => r.stat(&at).await,
-            // may be a link without saying so, and its mode says nothing
-            Ok(md) if md.permissions.is_some_and(|p| p & TYPE_BITS == 0) => r.stat(&at).await,
-            now => now,
-        };
-        if let (Ok(now), Some(before)) = (&now, &to.old) {
-            if now.permissions.is_some_and(|p| p & TYPE_BITS != 0 && p & TYPE_BITS != 0o100000) {
-                return Err(err(crate::remote::changed(&to.folder.show(&to.name))));
-            }
-            if known(now) != known(before) {
-                follow(now).await.map_err(|_| changed_meanwhile(op))?;
-            }
-        }
-        match r.replace(&tmp, &at).await {
-            Err(SftpError::Status(_)) => Ok((false, None)),
-            done => Ok((done.map_err(err)?, now.ok().zip(old.ok()))), // no answer: it may have been renamed, so do not touch the file
-        }
-    };
-    let (done, old) = stop.or(step).await?;
-    if done {
-        // The mode may have been changed after we asked and before the new file was there. The old file knows.
-        *pr.leftover = None;
-        if let Some((now, old)) = old {
-            if let Ok(last) = old.stat().await {
-                if known(&last) != known(&now) {
-                    follow(&last).await.map_err(|e| {
-                        CmdError::new("MODE_NOT_KEPT", format!("{op}: 올렸지만, 마지막 순간에 바뀐 권한을 옮기지 못했습니다. 파일의 권한을 확인하세요 ({e})"))
-                    })?;
-                }
-            }
-        }
-        return f.close().await.map_err(|e| write_err(op, e));
-    }
-    drop(old);
-    f.close().await.map_err(|e| write_err(op, e))?;
-    // server without posix-rename: the new file must be there before the old one goes
-    stop.or(async { r.stat(&tmp).await.map_err(|e| map_err(&format!("임시 파일 {tmp_name}"), e)) }).await?;
-    // the old file has to go first. Not cancellable: it would be lost.
-    r.remove_file(&at).await.map_err(err)?;
-    // from here on the temporary file is the only copy: keep it if the rename fails
-    *pr.leftover = None;
-    r.rename(&tmp, &at).await.map_err(|e| {
-        CmdError::new("HALF_WRITTEN", format!("{op}: 이름을 바꾸지 못했습니다. 내용은 서버의 {}에 있습니다 ({e})", to.folder.show(tmp_name)))
-    })
+/// Who may do what with a file, as far as SFTP tells.
+fn rights(md: &FileAttributes) -> (Option<u32>, Option<u32>, Option<u32>) {
+    (md.uid, md.gid, md.permissions.map(|p| p & 0o7777))
 }
 
 async fn download_job(r: &Remote, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'_>) -> CmdResult<()> {
@@ -1619,7 +1705,10 @@ mod tests {
 #[cfg(test)]
 mod other_servers {
     use super::*;
-    use russh_sftp::protocol::{Attrs, Data, File, Handle, Name, SftpHandle, Status, StatusCode};
+    use futures_util::future::join_all;
+    use russh_sftp::extensions::{HardlinkExtension, PosixRenameExtension};
+    use russh_sftp::protocol::{Attrs, Data, File, Handle, Name, Packet, SftpHandle, Status, StatusCode, Version};
+    use tokio::io::DuplexStream;
 
     #[derive(Clone, Copy, Default)]
     struct Habits {
@@ -1642,8 +1731,58 @@ mod other_servers {
         busy: bool,
         /// somebody makes a private file of the target while the upload runs
         chmods_target: bool,
-        /// the answer to "does the file have an access control list?" (default: no)
+        /// the answer to "does the file have an access control list?" (default: what is true)
         acl: Option<Acl>,
+        /// knows posix-rename
+        posix: bool,
+        /// can give a file a second name
+        links: bool,
+        /// somebody gives the target an access control list just before it is replaced
+        lists_target: bool,
+        /// the same with a private mode
+        chmods_last: bool,
+        /// this many times it refuses to give a file the name of the target
+        refuses_name: usize,
+        /// the target cannot get another name
+        refuses_move: bool,
+        /// what goes wrong on the way
+        line: Line,
+    }
+
+    /// The nth message to or from the server is held up for longer than TAC waits for an answer, or it is the last one
+    /// before the connection is gone.
+    #[derive(Clone, Copy, Default, Debug)]
+    struct Line {
+        to_server: Option<usize>,
+        to_client: Option<usize>,
+        cut: bool,
+    }
+
+    async fn carry(mut from: impl AsyncRead + Unpin, mut to: impl tokio::io::AsyncWrite + Unpin, nth: Option<usize>, cut: bool) {
+        for i in 0.. {
+            let Ok(len) = from.read_u32().await else { return };
+            let mut p = vec![0; len as usize];
+            if from.read_exact(&mut p).await.is_err() {
+                return;
+            }
+            if nth == Some(i) {
+                if cut {
+                    return std::future::pending().await;
+                }
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            }
+            if to.write_u32(len).await.is_err() || to.write_all(&p).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn line(l: Line) -> (DuplexStream, DuplexStream) {
+        let ((here, a), (b, there)) = (tokio::io::duplex(1 << 20), tokio::io::duplex(1 << 20));
+        let ((ar, aw), (br, bw)) = (tokio::io::split(a), tokio::io::split(b));
+        tokio::spawn(carry(ar, bw, l.to_server, l.cut));
+        tokio::spawn(carry(br, aw, l.to_client, l.cut));
+        (here, there)
     }
 
     const FILE: u32 = 0o100000;
@@ -1660,9 +1799,11 @@ mod other_servers {
         gid: u32,
         /// content, or where a link leads
         data: Vec<u8>,
+        /// has an access control list
+        acl: bool,
     }
     fn node(mode: u32, uid: u32, data: &str) -> Node {
-        Node { mode, uid, gid: uid, data: data.into() }
+        Node { mode, uid, gid: uid, data: data.into(), acl: false }
     }
 
     type Files = Arc<PMutex<HashMap<String, Node>>>;
@@ -1670,6 +1811,8 @@ mod other_servers {
     struct Server {
         files: Files,
         h: Habits,
+        /// the second name of the target (copies here: the server keeps them the same)
+        second: Option<String>,
     }
 
     impl Server {
@@ -1692,6 +1835,34 @@ mod other_servers {
             }
             Ok(Attrs { id, attrs })
         }
+        /// `from` gets the name `to`. What others do at the last moment happens now.
+        fn give_name(&mut self, id: u32, from: &str, to: &str, replace: bool) -> Result<Status, StatusCode> {
+            let mut files = self.files.lock();
+            if from == "/f" || to == "/f" {
+                let (lists, chmods) = (std::mem::take(&mut self.h.lists_target), std::mem::take(&mut self.h.chmods_last));
+                for name in ["/f"].into_iter().chain(self.second.as_deref()) {
+                    if let Some(n) = files.get_mut(name) {
+                        n.acl |= lists;
+                        if chmods {
+                            n.mode = FILE | 0o600;
+                        }
+                    }
+                }
+            }
+            if from == "/f" && self.h.refuses_move {
+                return Err(StatusCode::PermissionDenied);
+            }
+            if to == "/f" && self.h.refuses_name > 0 {
+                self.h.refuses_name -= 1;
+                return Err(StatusCode::PermissionDenied);
+            }
+            if !replace && files.contains_key(to) {
+                return Err(StatusCode::Failure);
+            }
+            let f = files.remove(from).ok_or(StatusCode::NoSuchFile)?;
+            files.insert(to.to_string(), f);
+            ok(id)
+        }
     }
 
     fn ok(id: u32) -> Result<Status, StatusCode> {
@@ -1705,6 +1876,33 @@ mod other_servers {
         type Error = StatusCode;
         fn unimplemented(&self) -> StatusCode {
             StatusCode::OpUnsupported
+        }
+        async fn init(&mut self, _: u32, _: HashMap<String, String>) -> Result<Version, StatusCode> {
+            let mut v = Version::new();
+            for (known, name) in [(self.h.posix, "posix-rename@openssh.com"), (self.h.links, "hardlink@openssh.com")] {
+                if known {
+                    v.extensions.insert(name.into(), "1".into());
+                }
+            }
+            Ok(v)
+        }
+        async fn extended(&mut self, id: u32, request: String, data: Vec<u8>) -> Result<Packet, StatusCode> {
+            let mut data = data.into();
+            match &request[..] {
+                "posix-rename@openssh.com" => {
+                    let p: PosixRenameExtension = russh_sftp::de::from_bytes(&mut data).unwrap();
+                    self.give_name(id, &p.oldpath, &p.newpath, true).map(Packet::Status)
+                }
+                "hardlink@openssh.com" => {
+                    let l: HardlinkExtension = russh_sftp::de::from_bytes(&mut data).unwrap();
+                    let mut files = self.files.lock();
+                    let n = files.get(&l.oldpath).cloned().ok_or(StatusCode::NoSuchFile)?;
+                    files.insert(l.newpath.clone(), n);
+                    self.second = Some(l.newpath);
+                    ok(id).map(Packet::Status)
+                }
+                _ => Err(StatusCode::OpUnsupported),
+            }
         }
         async fn open(&mut self, id: u32, path: String, flags: OpenFlags, attrs: FileAttributes) -> Result<Handle, StatusCode> {
             let mut files = self.files.lock();
@@ -1811,13 +2009,7 @@ mod other_servers {
             ok(id)
         }
         async fn rename(&mut self, id: u32, from: String, to: String) -> Result<Status, StatusCode> {
-            let mut files = self.files.lock();
-            if files.contains_key(&to) {
-                return Err(StatusCode::Failure);
-            }
-            let f = files.remove(&from).ok_or(StatusCode::NoSuchFile)?;
-            files.insert(to, f);
-            ok(id)
+            self.give_name(id, &from, &to, false)
         }
     }
 
@@ -1903,24 +2095,43 @@ mod other_servers {
     /// Uploads "new" (or a folder) to `dest` on a server that holds `start`. Returns the result and what is there after.
     async fn run(h: Habits, start: &[(&str, Node)], dest: &str, is_dir: bool) -> (CmdResult<()>, HashMap<String, Node>) {
         let files: Files = Arc::new(PMutex::new(start.iter().map(|(p, n)| (p.to_string(), n.clone())).collect()));
-        let (here, there) = tokio::io::duplex(1 << 20);
-        russh_sftp::server::run(there, Server { files: files.clone(), h }).await;
-        let r = Remote::new(here, 10).await.unwrap();
+        let (here, there) = line(h.line);
+        russh_sftp::server::run(there, Server { files: files.clone(), h, second: None }).await;
+        let trouble = h.line.to_server.or(h.line.to_client).is_some();
+        let r = Remote::new(here, if trouble { 1 } else { 10 }).await.unwrap();
         let src = std::env::temp_dir().join(format!("tac-up-{}", uuid::Uuid::new_v4()));
         std::fs::write(&src, "new").unwrap();
         let j = Job { src: src.to_string_lossy().into(), dest: dest.into(), size: 3, is_dir, overwrite: true };
         let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
         let ch = Channel::new(|_| Ok(()));
-        let mut leftover = None;
+        let mut leftover = Vec::new();
         let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover };
         let (conns, stop) = (SftpConns::default(), Stop { cancel: &cancel, closing: &closing });
         let dir = parent(dest).to_string();
-        let folders = HashMap::from([(dir.clone(), Arc::new(r.folder(&dir).await.unwrap()))]);
-        let r = Uploads { r: &r, server: "", conns: &conns, stop: &stop, folders, start: vec![], shell: Shell::Says(h.acl.unwrap_or(Acl::No)) }.job(&j, &mut pr).await;
+        let shell = Shell::Says(Box::new(|path| match (h.acl, files.lock().get(path)) {
+            (Some(acl), _) => acl,
+            (_, None) => Acl::Unknown,
+            (_, Some(n)) => if n.acl { Acl::Yes } else { Acl::No },
+        }));
+        let remote = r;
+        let r = match remote.folder(&dir).await {
+            Ok(f) => {
+                let folders = HashMap::from([(dir.clone(), Arc::new(f))]);
+                Uploads { r: &remote, server: "", conns: &conns, stop: &stop, folders, start: vec![], shell }.job(&j, &mut pr).await
+            }
+            Err(e) => Err(map_err("", e)),
+        };
         assert_eq!(conns.finishing.load(Ordering::SeqCst), 0);
+        assert!(r.is_err() || leftover.is_empty());
+        for l in leftover {
+            let _ = l.remove(&remote).await; // as `transfer` does
+        }
+        if trouble {
+            tokio::time::sleep(Duration::from_millis(1700)).await; // what the server does late counts as well
+        }
         std::fs::remove_file(src).unwrap();
         let files = files.lock().clone();
-        if r.is_ok() {
+        if r.is_ok() && !trouble {
             assert!(h.refuses_remove || !files.keys().any(|k| k.ends_with(".tacpart")), "temporary file left: {:?}", files.keys());
         }
         (r, files)
@@ -2138,7 +2349,7 @@ mod other_servers {
             let j = Job { src: "/f".into(), dest: dest.clone(), size: 3, is_dir: false, overwrite };
             let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
             let ch = Channel::new(|_| Ok(()));
-            let mut leftover = None;
+            let mut leftover = Vec::new();
             let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover };
             let got = download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await;
             assert_eq!(got.map_err(|e| e.code), code);
@@ -2146,6 +2357,84 @@ mod other_servers {
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "temporary file left");
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    fn swaps() -> [(&'static str, Habits); 4] {
+        let d = Habits::default();
+        [
+            ("posix-rename and links", Habits { posix: true, links: true, ..d }),
+            ("posix-rename", Habits { posix: true, ..d }),
+            ("links", Habits { links: true, ..d }),
+            ("neither", d),
+        ]
+    }
+
+    /// Up to 1.3.0 a server without posix-rename that took too long to delete the old file cost both: TAC took "no
+    /// answer" for "not deleted" and cleaned up the new one. Here every single message of an upload comes too late or
+    /// is the last one, one after the other.
+    #[tokio::test]
+    async fn no_answer_at_any_moment_never_loses_both_files() {
+        const MESSAGES: usize = 45;
+        for (what, h) in swaps() {
+            let runs = (1..=MESSAGES).flat_map(|n| {
+                let lines = [(Some(n), None, false), (None, Some(n), false), (Some(n), None, true), (None, Some(n), true)];
+                lines.map(|(to_server, to_client, cut)| Line { to_server, to_client, cut })
+            });
+            let runs = runs.flat_map(|line| [false, true].map(|acl| (line, acl))).map(|(line, acl)| async move {
+                let start = [("/f", Node { acl, ..node(FILE | 0o644, ME, "old") })];
+                (line, acl, run(Habits { line, ..h }, &start, "/f", false).await)
+            });
+            for (line, acl, (r, files)) in join_all(runs).await {
+                let at = files.get("/f").map(|n| &n.data[..]);
+                let case = format!("{what}, list: {acl}, {line:?}: {r:?} {files:?}");
+                match &r {
+                    Ok(()) => assert_eq!(at, Some(&b"new"[..]), "{case}"),
+                    Err(e) if e.code == "HALF_WRITTEN" => {
+                        // what the message says is true
+                        let there = |data: &[u8]| files.iter().any(|(p, n)| n.data == data && (p == "/f" || e.message.contains(&p[..])));
+                        assert!(there(b"new") && (acl || there(b"old")), "{case}");
+                    }
+                    Err(_) => assert!(at == Some(b"old") || at == Some(b"new"), "{case}"),
+                }
+                let last = line.to_server.or(line.to_client) == Some(MESSAGES);
+                assert!(!last || r.is_ok(), "more messages than this test looks at: {case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_step_leaves_the_old_file() {
+        for (what, h) in swaps() {
+            // the old file cannot be moved: only needed without posix-rename
+            let (r, files) = run(Habits { refuses_move: true, ..h }, &[("/f", node(FILE | 0o644, ME, "old"))], "/f", false).await;
+            assert_eq!((r.map_err(|e| e.code), &files["/f"].data[..]), if h.posix { (Ok(()), &b"new"[..]) } else { (Err("PERMISSION_DENIED"), &b"old"[..]) }, "{what}");
+            assert_eq!(files.len(), 1, "{what}: {files:?}");
+            // the new one does not get the name: posix-rename is tried first, then the other way, then the way back
+            let n = if h.posix { 2 } else { 1 };
+            let (r, files) = run(Habits { refuses_name: n, ..h }, &[("/f", node(FILE | 0o644, ME, "old"))], "/f", false).await;
+            assert_eq!(r.unwrap_err().code, "PERMISSION_DENIED", "{what}");
+            assert_eq!((&files["/f"].data[..], files.len()), (&b"old"[..], 1), "{what}: {files:?}");
+            // and the old one does not get it back
+            let (r, files) = run(Habits { refuses_name: 9, ..h }, &[("/f", node(FILE | 0o644, ME, "old"))], "/f", false).await;
+            let e = r.unwrap_err();
+            assert_eq!((e.code, files.len()), ("HALF_WRITTEN", 2), "{what}: {files:?}");
+            assert!(files.keys().all(|p| e.message.contains(p)), "{what}: {} {files:?}", e.message);
+        }
+    }
+
+    /// Up to 1.3.0 a list that the file got after the last look was lost with the old file.
+    #[tokio::test]
+    async fn a_list_or_mode_that_comes_at_the_last_moment_is_not_lost() {
+        for (what, h) in swaps() {
+            if h.posix && !h.links {
+                continue; // nothing to be done there: the list is gone with the only name of the old file
+            }
+            let (r, files) = run(Habits { lists_target: true, ..h }, &[("/f", node(FILE | 0o644, ME, "old"))], "/f", false).await;
+            assert_eq!(r.unwrap_err().code, "CHANGED", "{what}");
+            assert_eq!(files, HashMap::from([("/f".to_string(), Node { acl: true, ..node(FILE | 0o644, ME, "old") })]), "{what}");
+        }
+        let (r, f) = upload(Habits { chmods_last: true, ..Default::default() }, Some(0o644)).await;
+        assert_eq!((r.unwrap_err().code, f), ("CHANGED", Some(("old".into(), 0o600))));
     }
 
     #[tokio::test]

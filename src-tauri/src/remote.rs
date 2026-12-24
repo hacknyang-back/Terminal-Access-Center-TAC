@@ -39,6 +39,7 @@ pub struct Remote {
     pub copies: bool,
     statvfs: bool,
     fsync: bool,
+    hardlink: bool,
     /// our user id on the server, once it is known
     me: Mutex<Option<u32>>,
     /// folders that are held right now, with their numbers on the server
@@ -68,6 +69,7 @@ impl Remote {
             copies: has("copy-data", "1"),
             statvfs: has("statvfs@openssh.com", "2"),
             fsync: has("fsync@openssh.com", "1"),
+            hardlink: has("hardlink@openssh.com", "1"),
             raw: Arc::new(raw),
             read_len,
             write_len,
@@ -114,6 +116,17 @@ impl Remote {
             return Ok(false);
         }
         self.raw.posix_rename(from, to).await.map(|_| true)
+    }
+    /// Gives a file a second name. `false`: this server, file system or user cannot do that.
+    pub async fn link(&self, from: &str, to: &str) -> SftpResult<bool> {
+        if !self.hardlink {
+            return Ok(false);
+        }
+        match self.raw.hardlink(from, to).await {
+            Ok(_) => Ok(true),
+            Err(SftpError::Status(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
     /// Bytes that this user can still write in `dir`, if the server tells.
     pub async fn free_space(&self, dir: &str) -> Option<u64> {

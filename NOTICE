@@ -1,0 +1,15 @@
+HackNyang TAC (Terminal Access Center)
+Copyright 2026 HackNyang
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The HackNyang name, the product and character names and the HackNyang cat artwork
+are not licensed under the Apache License. See BRAND.md.
+
+The Windows program contains further components: Tauri, WRY, russh, russh-sftp,
+rusqlite with SQLite, encoding_rs, React, xterm.js and the libraries they use.
+They keep their own licenses. See THIRD-PARTY.txt for the list and the texts.
+
+The components under the Mozilla Public License 2.0 (cssparser, dtoa-short,
+option-ext, selectors) are used unmodified. Their source code is available at the
+addresses given in THIRD-PARTY.txt.

@@ -2,6 +2,7 @@
 name = "tac"
 version = "1.4.0"
 description = "HackNyang TAC - Terminal Access Center"
+license = "Apache-2.0"
 edition = "2021"
 rust-version = "1.92"
 

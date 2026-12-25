@@ -112,3 +112,6 @@ src-tauri/src/
 | Ctrl+Shift+R | 다시 연결 (끊긴 탭에서는 Enter) |
 | Ctrl+Shift+N / L / B | 새 세션 / 빠른 연결 / 세션 목록 숨기기 |
 | Ctrl+마우스 휠 | 글자 크기 |
+
+## 라이선스
+[Apache License 2.0](LICENSE)입니다. 누구나 무료로 쓰고, 고치고, 나눠 줄 수 있습니다. 나눠 줄 때는 `LICENSE`와 [NOTICE](NOTICE)를 함께 넣고, 고친 파일에는 고쳤다고 적어 주세요. 프로그램에 들어 있는 다른 사람의 부품은 자기 라이선스를 그대로 따릅니다([THIRD-PARTY.txt](THIRD-PARTY.txt)). HackNyang 이름과 고양이 그림은 이 라이선스에 들어 있지 않습니다([이름과 그림](BRAND.md)).

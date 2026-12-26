@@ -120,6 +120,7 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
         const r = await api.sftpOpen(sftpId, { ...toRequest(target), ...secrets }, remoteRef.current.path || props.startPath, onEvent);
         if (seq !== connectSeq.current) return;
         setStatus("ready");
+        if (r.warning) toast(r.warning, "error");
         targetRef.current = connectedWith({ ...target, username: r.username }, r.encoding);
         props.onConnected(`SFTP ${r.username}@${r.host}`, targetRef.current);
         loadRemote(r.start);

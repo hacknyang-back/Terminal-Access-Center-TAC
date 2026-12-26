@@ -1768,3 +1768,41 @@ async fn e2e_33_keys_of_putty() {
         ssh::close_pane(&st, id).await;
     }
 }
+
+/// A real server and a whole transfer: names that become the same on this PC, and a link to the top of the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_34_same_names_and_a_link_to_the_top() {
+    if !enabled() {
+        return;
+    }
+    let st = state();
+    let home = open_sftp(&st, "s", req_pw(Some(&pass()))).await.unwrap().home;
+    let d = remote_dir(&st, "s", &home).await;
+    let local = local_dir();
+    for (dir, file) in [("two", "a:b"), ("two", "a?b"), ("up", "tac_e2e_top")] {
+        std::fs::create_dir_all(local.join(dir)).unwrap();
+        std::fs::write(local.join(dir).join(file), file).unwrap();
+    }
+    let path = |p: &str| local.join(p).to_string_lossy().to_string();
+    xfer(&st, "s", "1", "upload", &path("two"), &d, false).await.0.unwrap();
+    std::fs::create_dir(local.join("got")).unwrap();
+    // the second time everything is there already, and the user agreed to replace it
+    for overwrite in [false, true] {
+        let (r, ev) = xfer(&st, "s", "2", "download", &format!("{d}/two"), &path("got"), overwrite).await;
+        assert_eq!(r.err().map(|e| e.code), Some("SAME_NAME"));
+        let failed: Vec<_> = ev.iter().filter(|e| e["type"] == "failed").map(|e| e["file"].clone()).collect();
+        assert_eq!(failed, [format!("{d}/two/a?b")]);
+        assert_eq!(std::fs::read_to_string(local.join("got/two/a_b")).unwrap(), "a:b");
+        assert_eq!(std::fs::read_dir(local.join("got/two")).unwrap().count(), 1);
+    }
+    // an ordinary user may not write to "/": it has to fail, and not end up in the home folder
+    sh(&format!("ln -s / '{d}/up'"));
+    let before = names(&st, "s", &home).await;
+    let (r, _) = xfer(&st, "s", "3", "upload", &path("up"), &d, true).await;
+    assert_eq!(r.err().map(|e| e.code), Some("PERMISSION_DENIED"));
+    assert_eq!(names(&st, "s", &home).await, before);
+    assert!(!std::path::Path::new("/tac_e2e_top").exists());
+    sftp::remove(&st, "s", vec![d]).await.unwrap();
+    sftp::close(&st, "s").await;
+    std::fs::remove_dir_all(local).unwrap();
+}

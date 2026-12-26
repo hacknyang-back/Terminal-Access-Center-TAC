@@ -675,6 +675,16 @@ async fn kbd_interactive_password(handle: &mut SshHandle, user: &str, pw: &str) 
     false
 }
 
+/// What the user reads when a password was not stored. The reason follows.
+pub const NOT_STORED: &str = "비밀번호를 저장하지 못했습니다";
+
+/// From now on the database refuses to change a session, as on a full disk.
+#[cfg(test)]
+pub fn storing_passwords_fails(state: &AppState) {
+    let db = rusqlite::Connection::open(state.store.data_dir.join("tac.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER full BEFORE UPDATE ON sessions BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END").unwrap();
+}
+
 /// Persist a password the user typed with "save" checked. DPAPI only.
 pub fn maybe_save_password(state: &AppState, r: &Resolved, req: &ConnectRequest) -> Option<String> {
     if !req.save_password {
@@ -682,11 +692,16 @@ pub fn maybe_save_password(state: &AppState, r: &Resolved, req: &ConnectRequest)
     }
     let (Some(id), Some(pw)) = (&r.session_id, &req.password) else { return None };
     match secret::protect_str(pw) {
-        Ok(blob) => {
-            let _ = state.store.set_password_blob(id, Some(blob));
-            None
-        }
-        Err(e) => Some(e.to_string()),
+        Ok(blob) => state.store.set_password_blob(id, Some(blob)).err().map(|e| format!("{NOT_STORED}: {e}")),
+        Err(e) => Some(format!("{NOT_STORED}: {e}")),
+    }
+}
+
+/// An error that comes after the login takes the warning of `maybe_save_password` along.
+pub fn with_warning(error: String, warning: &Option<String>) -> String {
+    match warning {
+        Some(w) => format!("{error}. {w}"),
+        None => error,
     }
 }
 
@@ -950,15 +965,16 @@ async fn open_shell(
     let resolved = resolve(state, req)?;
     let Connected { handle, resolved } = connect(state, resolved, Some(on_event), request_id.to_string()).await?;
     let warning = maybe_save_password(state, &resolved, req);
+    let failed = |text: String| CmdError::new("CHANNEL_FAILED", with_warning(text, &warning));
 
     let channel = handle
         .channel_open_session()
         .await
-        .map_err(|e| CmdError::new("CHANNEL_FAILED", format!("세션 채널을 열 수 없습니다: {e}")))?;
+        .map_err(|e| failed(format!("세션 채널을 열 수 없습니다: {e}")))?;
     channel
         .request_pty(true, "xterm-256color", cols.max(2), rows.max(2), 0, 0, &[])
         .await
-        .map_err(|e| CmdError::new("CHANNEL_FAILED", format!("PTY 요청 실패: {e}")))?;
+        .map_err(|e| failed(format!("PTY 요청 실패: {e}")))?;
     if resolved.charset == Charset::Utf8 {
         let _ = channel.set_env(false, "LANG", "en_US.UTF-8").await; // most sshd ignore unless AcceptEnv
     }
@@ -966,7 +982,7 @@ async fn open_shell(
     channel
         .request_shell(true)
         .await
-        .map_err(|e| CmdError::new("CHANNEL_FAILED", format!("셸 실행 실패: {e}")))?;
+        .map_err(|e| failed(format!("셸 실행 실패: {e}")))?;
 
     let charset = resolved.charset;
     let result = OpenResult { host: resolved.host, port: resolved.port, username: resolved.username, encoding: charset.id(), warning };
@@ -1111,6 +1127,28 @@ pub async fn close_pane(state: &AppState, pane_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever goes wrong when a password is stored, the user hears about it: in the terminal and in SFTP (sftp.rs).
+    #[test]
+    fn a_password_that_was_not_stored_is_told() {
+        let st = crate::e2e::state();
+        let session = serde_json::json!({ "name": "s", "host": "h", "port": 22, "username": "u", "auth": "password", "group": "", "description": "" });
+        let id = st.store.save_session(&serde_json::from_value(session).unwrap(), None, None).unwrap();
+        let req: ConnectRequest = serde_json::from_value(serde_json::json!({ "sessionId": id, "password": "p", "savePassword": true })).unwrap();
+        let r = resolve(&st, &req).unwrap();
+        let told = |what: &str| {
+            let w = maybe_save_password(&st, &r, &req).unwrap_or_default();
+            assert!(w.contains(NOT_STORED), "{what}: {w:?}");
+        };
+        if cfg!(windows) {
+            assert_eq!(maybe_save_password(&st, &r, &req), None);
+        }
+        st.store.delete_session(&id).unwrap();
+        told("the session was deleted while TAC was connecting");
+        st.store.save_session(&serde_json::from_value(serde_json::json!({ "id": id, "name": "s", "host": "h", "port": 22, "username": "u", "auth": "password", "group": "", "description": "" })).unwrap(), None, None).unwrap();
+        storing_passwords_fails(&st);
+        told("the disk is full");
+    }
 
     /// The server password changed, the user typed the new one without saving it: SFTP, duplicate and reconnect must
     /// use the typed one, not the outdated stored one. Storing another password makes the typed one void.

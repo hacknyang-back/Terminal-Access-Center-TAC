@@ -249,6 +249,8 @@ pub struct SftpOpenResult {
     pub username: String,
     /// "utf-8" | "euc-kr"
     pub encoding: &'static str,
+    /// the password was right but could not be stored
+    pub warning: Option<String>,
 }
 
 pub async fn open(
@@ -280,17 +282,18 @@ async fn open_session(
 ) -> CmdResult<(SftpConn, SftpOpenResult)> {
     let target = ssh::resolve(state, req)?;
     let ssh::Connected { handle, resolved } = ssh::connect(state, target, Some(on_event.clone()), request_id.to_string()).await?;
-    let _ = ssh::maybe_save_password(state, &resolved, req);
+    let warning = ssh::maybe_save_password(state, &resolved, req);
+    let failed = |code, text| CmdError::new(code, ssh::with_warning(text, &warning));
     let ch = handle
         .channel_open_session()
         .await
-        .map_err(|e| CmdError::new("CHANNEL_FAILED", format!("SFTP 채널을 열 수 없습니다: {e}")))?;
+        .map_err(|e| failed("CHANNEL_FAILED", format!("SFTP 채널을 열 수 없습니다: {e}")))?;
     ch.request_subsystem(true, "sftp")
         .await
-        .map_err(|e| CmdError::new("CHANNEL_FAILED", format!("SFTP 서브시스템 요청 실패: {e}")))?;
+        .map_err(|e| failed("CHANNEL_FAILED", format!("SFTP 서브시스템 요청 실패: {e}")))?;
     let r = Remote::new(ch.into_stream(), REPLY_TIMEOUT_SECS, resolved.charset)
         .await
-        .map_err(|e| CmdError::new("SFTP_ERROR", format!("SFTP 초기화 실패: {e}")))?;
+        .map_err(|e| failed("SFTP_ERROR", format!("SFTP 초기화 실패: {e}")))?;
     let home = r.real_path(".").await.unwrap_or_else(|_| "/".into());
     // Start in the terminal's current directory if we know it and it exists; else home.
     let mut start = home.clone();
@@ -314,7 +317,7 @@ async fn open_session(
         _ => format!("{host}:{}", resolved.port),
     };
     let conn = SftpConn { r, handle, server, lister: Default::default(), seen: Default::default(), busy: Default::default(), consent: Consent::new(on_event, state.questions.clone()) };
-    Ok((conn, SftpOpenResult { home, start, host: resolved.host, username: resolved.username, encoding: resolved.charset.id() }))
+    Ok((conn, SftpOpenResult { home, start, host: resolved.host, username: resolved.username, encoding: resolved.charset.id(), warning }))
 }
 
 pub async fn close(state: &AppState, sftp_id: &str) {
@@ -639,6 +642,8 @@ struct Progress<'a> {
     leftover: &'a mut Vec<Leftover>,
     /// the user knows that this drive cannot mark downloads
     unmarked: bool,
+    /// what this download has been through on this PC (see `place`), and what it is on the server
+    landed: HashMap<PathBuf, String>,
 }
 
 /// A name that a transfer made for itself. Nothing is lost when it is deleted: as soon as it is (or may be) the only
@@ -752,7 +757,7 @@ pub async fn transfer(
             let _ = on_event.send(TransferEvent::Failed { file: f.file.clone(), error: f.error.message.clone() });
         }
         let total = jobs.iter().map(|j| j.size).sum();
-        let mut pr = Progress { ch: &on_event, total, done: 0, start, last_emit: Instant::now(), leftover: &mut leftover, unmarked: false };
+        let mut pr = Progress { ch: &on_event, total, done: 0, start, last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
 
         // 2) run
         let mut up = Uploads { r: &c.r, server: &c.server, conns: &state.sftp, stop: &stop, folders: HashMap::new(), start: Vec::new(), shell: Shell::Ssh(&c), consent: &c.consent };
@@ -1139,6 +1144,9 @@ impl Uploads<'_> {
         let md = match link {
             Ok(md) if is_link(&md) => {
                 let to = real_dest(r, folder, name, None, Ok(md)).await?;
+                if to.name == "." {
+                    return r.folder_through_link(&to.folder.path).await.map_err(err); // "/" is in no other folder
+                }
                 let Some(md) = to.old.filter(|md| md.file_type().is_dir()) else {
                     return Err(CmdError::new("NOT_FOUND", format!("{op}: 링크가 가리키는 폴더가 없습니다")));
                 };
@@ -1703,6 +1711,12 @@ fn rights(md: &FileAttributes) -> (Option<u32>, Option<u32>, Option<u32>) {
     (md.uid, md.gid, md.permissions.map(|p| p & 0o7777))
 }
 
+/// What an existing local path really is: Windows also finds "Readme" as "README", or by its short name "README~1".
+/// The file system knows its own rules best. A drive that cannot tell: at least the upper case does not count.
+fn place(path: &str) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_lowercase().into())
+}
+
 async fn download_job(r: &Remote, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'_>) -> CmdResult<()> {
     let there = match Path::new(&j.dest) {
         p if p.is_dir() => Existing::Dir,
@@ -1713,13 +1727,27 @@ async fn download_job(r: &Remote, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'_
         return Err(e);
     }
     if j.is_dir {
-        return std::fs::create_dir_all(&j.dest).map_err(|e| map_err(&format!("폴더 만들기 {}", j.dest), e));
-    }
-    if matches!(there, Existing::File) && !j.overwrite {
-        skip_existing(j, pr);
+        std::fs::create_dir_all(&j.dest).map_err(|e| map_err(&format!("폴더 만들기 {}", j.dest), e))?;
+        if let Some(first) = pr.landed.insert(place(&j.dest), j.src.clone()) {
+            let text = format!("{first} 폴더와 이 PC에서 이름이 같아져 한 폴더에 함께 받습니다");
+            let _ = pr.ch.send(TransferEvent::Note { file: j.src.clone(), text });
+        }
         return Ok(());
     }
+    if matches!(there, Existing::File) {
+        // whatever the user agreed to replace, it was not a file of this download
+        if let Some(first) = pr.landed.get(&place(&j.dest)) {
+            let text = format!("다운로드 {}: {first} 파일과 이 PC에서 이름이 같아져 받지 않았습니다. 다른 폴더에 따로 받으세요", j.src);
+            return Err(CmdError::new("SAME_NAME", text));
+        }
+        if !j.overwrite {
+            pr.landed.insert(place(&j.dest), j.src.clone());
+            skip_existing(j, pr);
+            return Ok(());
+        }
+    }
     download_file(r, j, stop, pr).await?;
+    pr.landed.insert(place(&j.dest), j.src.clone());
     let _ = pr.ch.send(TransferEvent::FileDone { file: j.dest.clone() });
     Ok(())
 }
@@ -1751,7 +1779,10 @@ async fn real_dest(
                 trust_link(r, &md, &folder, &name).await?;
                 let to = r.read_link(&folder.join(&name)).await.map_err(|e| map_err(&op, e))?;
                 let to = if to.starts_with('/') { to } else { rjoin(&folder.path, &to) };
-                let to = to.trim_end_matches('/');
+                let to = match to.trim_end_matches('/') {
+                    "" => "/", // not "no path at all": that would be the home folder
+                    to => to,
+                };
                 let last = to.rsplit('/').next().unwrap_or("");
                 // "..", "." and "/" name a folder without saying where it is
                 let to = if matches!(last, "" | "." | "..") { r.walk_own(to).await.map_err(|e| map_err(&op, e))?.path } else { to.to_string() };
@@ -1934,6 +1965,32 @@ async fn download_file(r: &Remote, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The password was right but could not be stored: without a word the user believes that it is.
+    #[tokio::test]
+    async fn a_password_that_was_not_stored_is_told() {
+        let (st, server) = (crate::e2e::state(), crate::testserver::start(0).await);
+        let session = serde_json::json!({ "name": "s", "host": "127.0.0.1", "port": server.port, "username": "u", "auth": "password", "group": "", "description": "" });
+        let id = st.store.save_session(&serde_json::from_value(session).unwrap(), None, None).unwrap();
+        ssh::storing_passwords_fails(&st);
+        for no_sftp in [false, true] {
+            server.seen.no_sftp.store(no_sftp, Ordering::SeqCst);
+            let prompts = st.prompts.clone();
+            let events = Channel::new(move |b| {
+                let tauri::ipc::InvokeResponseBody::Json(ev) = b else { panic!() };
+                let ev: serde_json::Value = serde_json::from_str(&ev).unwrap();
+                prompts.answer(ev["requestId"].as_str().unwrap(), true);
+                Ok(())
+            });
+            let req = serde_json::json!({ "sessionId": id, "password": "p", "savePassword": true });
+            let told = match open(&st, "s".into(), serde_json::from_value(req).unwrap(), None, events).await {
+                Ok(r) => r.warning.unwrap_or_default(),
+                Err(e) => e.message,
+            };
+            assert!(told.contains(ssh::NOT_STORED), "no_sftp={no_sftp}: {told:?}");
+        }
+        close(&st, "s").await;
+    }
     #[test]
     fn mode_of_a_replaced_file() {
         assert_eq!(safe_mode(0o100640, true), 0o640);
@@ -2395,7 +2452,7 @@ mod other_servers {
             if self.h.no_lstat {
                 return Err(StatusCode::OpUnsupported);
             }
-            self.attrs(id, &path, false)
+            self.attrs(id, if path == "/." { "/" } else { &path }, false) // the top has this name as well
         }
         async fn readlink(&mut self, id: u32, path: SftpString) -> Result<Name, StatusCode> {
             let path = self.path(path);
@@ -2627,6 +2684,11 @@ mod other_servers {
 
     /// The same, `times` times in one tab. Also returns the questions and notes to the user.
     async fn run_twice(h: Habits, start: &[(&str, Node)], dest: &str, is_dir: bool, times: usize) -> (CmdResult<()>, HashMap<String, Node>, Vec<String>) {
+        run_all(h, start, &vec![(dest, is_dir); times]).await
+    }
+
+    /// The same for several files and folders, one after the other. The first one is where the user is.
+    async fn run_all(h: Habits, start: &[(&str, Node)], jobs: &[(&str, bool)]) -> (CmdResult<()>, HashMap<String, Node>, Vec<String>) {
         let files: Files = Arc::new(PMutex::new(start.iter().map(|(p, n)| (p.to_string(), n.clone())).collect()));
         let (here, there) = line(h.line);
         let told = Log::default();
@@ -2639,7 +2701,6 @@ mod other_servers {
         drop(starting);
         let src = std::env::temp_dir().join(format!("tac-up-{}", uuid::Uuid::new_v4()));
         std::fs::write(&src, "new").unwrap();
-        let j = Job { src: src.to_string_lossy().into(), dest: dest.into(), size: 3, is_dir, overwrite: true };
         let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
         let notes = told.clone();
         let ch = Channel::new(move |body| {
@@ -2651,9 +2712,9 @@ mod other_servers {
             Ok(())
         });
         let mut leftover = Vec::new();
-        let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false };
+        let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
         let (conns, stop) = (SftpConns::default(), Stop { cancel: &cancel, closing: &closing });
-        let dir = parent(dest).to_string();
+        let dir = parent(jobs[0].0).to_string();
         let answers = AtomicUsize::new(0);
         let shell = Shell::Says(Box::new(|path| match (h.acl, files.lock().get(path)) {
             _ if h.lister_stops.is_some_and(|n| answers.fetch_add(1, Ordering::SeqCst) >= n) => Acl::Unknown,
@@ -2672,7 +2733,8 @@ mod other_servers {
                 let folders = HashMap::from([(dir.clone(), Arc::new(f))]);
                 let mut up = Uploads { r: &remote, server: "", conns: &conns, stop: &stop, folders, start: vec![], shell, consent: &consent };
                 let mut r = Ok(());
-                for _ in 0..times {
+                for (dest, is_dir) in jobs {
+                    let j = Job { src: src.to_string_lossy().into(), dest: dest.to_string(), size: 3, is_dir: *is_dir, overwrite: true };
                     r = r.and(up.job(&j, &mut pr).await);
                     for l in std::mem::take(pr.leftover) {
                         l.remove(&remote, &ch).await; // as `transfer` does
@@ -2948,6 +3010,22 @@ mod other_servers {
         run(d(), &[], "/f", true).await.0.unwrap();
     }
 
+    /// "/" has no name of its own. Taken for "no path at all" it means the home folder, and nobody would notice.
+    #[tokio::test]
+    async fn a_link_to_the_top_leads_there_and_not_home() {
+        let dir = |uid| node(DIR | 0o755, uid, "");
+        // the second time everybody may write there, and TAC looks more often
+        for top in [0o755, 0o777] {
+            for to in ["/", "//", "/.", "/srv/..", "/srv/../"] {
+                let start = [("/", node(DIR | top, 0, "")), ("/up", node(LINK | 0o777, ME, to)), ("/srv", dir(0)), ("/home", dir(0)), ("/home/me", dir(ME))];
+                let (r, files, _) = run_all(Habits { answer: "ok", ..Default::default() }, &start, &[("/up", true), ("/up/x", false)]).await;
+                assert_eq!(r.map_err(|e| e.message), Ok(()), "{top:o} {to}");
+                let new: Vec<_> = files.keys().filter(|p| !start.iter().any(|(s, _)| s == p)).collect();
+                assert_eq!(new, ["/x"], "{to}");
+            }
+        }
+    }
+
     /// What was behind a link a moment ago says nothing about what is there now.
     #[tokio::test]
     async fn a_vanished_link_target_is_a_new_file() {
@@ -2993,7 +3071,7 @@ mod other_servers {
             let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
             let ch = Channel::new(|_| Ok(()));
             let mut leftover = Vec::new();
-            let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false };
+            let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
             let got = download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await;
             assert_eq!(got.map_err(|e| e.code), code);
             assert_eq!(std::fs::read_to_string(&dest).unwrap(), content);
@@ -3005,6 +3083,94 @@ mod other_servers {
             }
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// Every file holds its own path.
+    struct Paths;
+    impl russh_sftp::server::Handler for Paths {
+        type Error = StatusCode;
+        fn unimplemented(&self) -> StatusCode {
+            StatusCode::OpUnsupported
+        }
+        async fn open(&mut self, id: u32, path: SftpString, _: OpenFlags, _: FileAttributes) -> Result<Handle, StatusCode> {
+            Ok(Handle { id, handle: String::from_utf8(path.to_vec()).unwrap().into() })
+        }
+        async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, StatusCode> {
+            ok(id)
+        }
+        async fn read(&mut self, id: u32, h: SftpHandle, offset: u64, _: u32) -> Result<Data, StatusCode> {
+            let data = name(&h).into_bytes();
+            if offset as usize >= data.len() { Err(StatusCode::Eof) } else { Ok(Data { id, data: data[offset as usize..].to_vec() }) }
+        }
+    }
+
+    /// Two files on the server can get the same name on this PC ("a:b" and "a?b"; on Windows "Readme" and "README" as
+    /// well). The user agreed to replace what was here before, not what the same download brought a moment ago.
+    #[tokio::test]
+    async fn a_download_does_not_replace_its_own_files() {
+        let mut cases = vec![("/d/a:b", "/d/a?b")];
+        if cfg!(windows) {
+            cases.extend([("/d/Readme", "/d/README"), ("/d/\u{e9}t\u{e9}", "/d/\u{c9}T\u{c9}"), ("/d/a.", "/d/a_")]);
+        }
+        for (first, second) in cases {
+            // before: nothing there, or an old file
+            for (old, overwrite) in [(false, false), (false, true), (true, true), (true, false)] {
+                let dir = std::env::temp_dir().join(format!("tac-down-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir(&dir).unwrap();
+                let dest = |p: &str| dir.join(safe_local_name(p.rsplit('/').next().unwrap()).unwrap()).to_string_lossy().to_string();
+                if old {
+                    std::fs::write(dest(first), "old").unwrap();
+                }
+                let (here, there) = tokio::io::duplex(1 << 20);
+                russh_sftp::server::run(there, Paths).await;
+                let r = Remote::new(here, 10, Charset::Utf8).await.unwrap();
+                let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
+                let (ch, mut leftover) = (Channel::new(|_| Ok(())), Vec::new());
+                let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
+                let mut got = Vec::new();
+                for src in [first, second] {
+                    let j = Job { src: src.into(), dest: dest(src), size: 3, is_dir: false, overwrite };
+                    got.push(download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await);
+                }
+                let what = format!("{first} {second} old={old} overwrite={overwrite}");
+                got[0].as_ref().map_err(|e| &e.message).expect(&what);
+                let e = got[1].as_ref().expect_err(&what);
+                assert!(e.code == "SAME_NAME" && !is_final(e) && e.message.contains(first), "{what}: {}", e.message);
+                let kept = if old && !overwrite { "old" } else { first };
+                assert_eq!(std::fs::read_to_string(dest(first)).unwrap(), kept, "{what}");
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{what}");
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    /// Two folders that get the same name become one, as before. The user has to know.
+    #[tokio::test]
+    async fn folders_that_become_one_are_told() {
+        let dir = std::env::temp_dir().join(format!("tac-down-{}", uuid::Uuid::new_v4()));
+        let (here, there) = tokio::io::duplex(1 << 20);
+        russh_sftp::server::run(there, Paths).await;
+        let r = Remote::new(here, 10, Charset::Utf8).await.unwrap();
+        let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
+        let notes = Log::default();
+        let told = notes.clone();
+        let ch = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(ev) = body else { panic!() };
+            let ev: serde_json::Value = serde_json::from_str(&ev).unwrap();
+            if ev["type"] == "note" {
+                told.lock().push(ev["file"].as_str().unwrap().into());
+            }
+            Ok(())
+        });
+        let mut leftover = Vec::new();
+        let mut pr = Progress { ch: &ch, total: 0, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: true, landed: HashMap::new() };
+        for src in ["/d", "/d/a:b", "/d/c", "/d/a?b"] {
+            let dest = src.split('/').skip(2).fold(dir.clone(), |d, n| d.join(safe_local_name(n).unwrap()));
+            let j = Job { src: src.into(), dest: dest.to_string_lossy().into(), size: 0, is_dir: true, overwrite: false };
+            download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await.unwrap();
+        }
+        assert_eq!(*notes.lock(), ["/d/a?b"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn swaps() -> [(&'static str, Habits); 6] {

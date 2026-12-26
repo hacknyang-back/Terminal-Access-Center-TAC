@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, beforeEach, test } from "node:test";
 import { act, click, core, createElement as h, deferred, load, press, render, stop, tick, type } from "./harness.mjs";
 
-const { DialogHost } = await load("Dialogs.tsx");
+const { DialogHost, ToastHost } = await load("Dialogs.tsx");
 const { SftpView } = await load("SftpView.tsx");
 const { App } = await load("App.tsx");
 after(stop);
@@ -44,6 +44,15 @@ const sftp = (target = {}) =>
       onConnected() {},
     }),
   );
+
+test("an SFTP tab says when the password could not be stored", async () => {
+  core.handlers = { local_list: () => [], sftp_list: () => [], sftp_open: () => ({ ...opened, warning: "비밀번호를 저장하지 못했습니다: 이유" }) };
+  const v = await render(h("div", null, sftp(), h(ToastHost)));
+  await settle();
+  assert.match(v.host.querySelector(".toast.error")?.textContent ?? "", /저장하지 못했습니다/);
+  assert.ok(!v.host.querySelector(".sftp-status"), "connected all the same");
+  await v.unmount();
+});
 
 test("a mistyped user name in an SFTP tab can be corrected", async () => {
   core.handlers = {

@@ -244,7 +244,7 @@ export const api = {
   hostkeyAnswer: (requestId: string, accept: boolean) => invoke<void>("hostkey_answer", { requestId, accept }),
 
   sftpOpen: (sftpId: string, req: ConnectRequest, startPath: string | null, onEvent: Channel<PaneEvent>) =>
-    invoke<{ home: string; start: string; host: string; username: string; encoding: string }>("sftp_open", {
+    invoke<{ home: string; start: string; host: string; username: string; encoding: string; warning?: string | null }>("sftp_open", {
       sftpId,
       req,
       startPath,

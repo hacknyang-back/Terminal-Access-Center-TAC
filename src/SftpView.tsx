@@ -197,6 +197,8 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
       toast("로컬 폴더를 먼저 여세요", "error");
       return;
     }
+    // no path: the server would take it for the home folder
+    if (from === "local" && to.path === "") return toast("서버 폴더를 먼저 여세요", "error");
     // the name it gets over there; Windows does not tell "A.txt" from "a.txt"
     const key = (n: string) => (from === "remote" && isWin ? n.toLowerCase() : n);
     const names = new Set(to.entries.map((e) => key(e.name)));
@@ -238,7 +240,7 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
 
   const doMkdir = async (side: Side) => {
     const p = side === "local" ? local : remote;
-    if (side === "local" && p.path === "") return;
+    if (p.path === "") return;
     const n = await ui.askText("새 폴더", "폴더 이름", "", "만들기");
     if (!n) return;
     try {

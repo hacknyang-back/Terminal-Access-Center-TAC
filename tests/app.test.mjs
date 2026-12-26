@@ -54,6 +54,23 @@ test("an SFTP tab says when the password could not be stored", async () => {
   await v.unmount();
 });
 
+test("without a folder on the server nothing is uploaded: it would end up in the home folder", async () => {
+  core.handlers = {
+    local_list: () => [{ ...file("mine.txt"), path: "C:\\mine.txt" }],
+    sftp_open: () => opened,
+    sftp_list: () => {
+      throw { code: "PERMISSION_DENIED", message: "권한이 없습니다" };
+    },
+  };
+  const v = await render(h("div", null, sftp(), h(ToastHost)));
+  await settle();
+  await click(byText(v.host, ".file-row", "mine.txt"), "dblclick");
+  await settle();
+  assert.equal(calls("sftp_transfer").length, 0);
+  assert.match(v.host.querySelector(".toasts").textContent, /서버 폴더를 먼저/);
+  await v.unmount();
+});
+
 test("a mistyped user name in an SFTP tab can be corrected", async () => {
   core.handlers = {
     local_list: () => [],

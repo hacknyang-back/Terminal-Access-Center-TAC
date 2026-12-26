@@ -1795,6 +1795,16 @@ async fn e2e_34_same_names_and_a_link_to_the_top() {
         assert_eq!(std::fs::read_to_string(local.join("got/two/a_b")).unwrap(), "a:b");
         assert_eq!(std::fs::read_dir(local.join("got/two")).unwrap().count(), 1);
     }
+    // a folder that cannot be made, and a file of the same name after it: both are named
+    for p in ["mix/a:b", "mix/a?b"] {
+        let p = local.join(p);
+        if p.ends_with("a:b") { std::fs::create_dir_all(&p).unwrap() } else { std::fs::write(&p, "x").unwrap() }
+    }
+    std::fs::write(local.join("mix/a\"b"), "x").unwrap();
+    xfer(&st, "s", "4", "upload", &path("mix"), &d, false).await.0.unwrap();
+    let (_, ev) = xfer(&st, "s", "5", "download", &format!("{d}/mix"), &path("got"), false).await;
+    let failed: Vec<_> = ev.iter().filter(|e| e["type"] == "failed").map(|e| e["file"].clone()).collect();
+    assert_eq!(failed, [format!("{d}/mix/a:b"), format!("{d}/mix/a?b")]);
     // an ordinary user may not write to "/": it has to fail, and not end up in the home folder
     sh(&format!("ln -s / '{d}/up'"));
     let before = names(&st, "s", &home).await;

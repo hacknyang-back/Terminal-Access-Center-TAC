@@ -690,7 +690,11 @@ pub fn maybe_save_password(state: &AppState, r: &Resolved, req: &ConnectRequest)
     if !req.save_password {
         return None;
     }
-    let (Some(id), Some(pw)) = (&r.session_id, &req.password) else { return None };
+    let pw = req.password.as_ref()?;
+    let Some(id) = &r.session_id else {
+        // the tab of a deleted session still offers to store it
+        return req.session_id.as_ref().filter(|s| !s.is_empty()).map(|_| format!("{NOT_STORED}: 세션이 없습니다"));
+    };
     match secret::protect_str(pw) {
         Ok(blob) => state.store.set_password_blob(id, Some(blob)).err().map(|e| format!("{NOT_STORED}: {e}")),
         Err(e) => Some(format!("{NOT_STORED}: {e}")),
@@ -1145,6 +1149,11 @@ mod tests {
         }
         st.store.delete_session(&id).unwrap();
         told("the session was deleted while TAC was connecting");
+        let mut later = req.clone();
+        (later.host, later.username) = ("h".into(), "u".into());
+        let gone = resolve(&st, &later).unwrap();
+        let w = maybe_save_password(&st, &gone, &later).unwrap_or_default();
+        assert!(w.contains(NOT_STORED), "the session was deleted before, and its tab is still open: {w:?}");
         st.store.save_session(&serde_json::from_value(serde_json::json!({ "id": id, "name": "s", "host": "h", "port": 22, "username": "u", "auth": "password", "group": "", "description": "" })).unwrap(), None, None).unwrap();
         storing_passwords_fails(&st);
         told("the disk is full");

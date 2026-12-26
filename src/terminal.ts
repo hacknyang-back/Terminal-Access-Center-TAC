@@ -447,12 +447,12 @@ export class PaneController {
         this.target = { ...t, username: secrets.username, label: t.sessionId ? t.label : `${secrets.username}@${t.host}` };
       }
       this.target = connectedWith(this.target, r.encoding);
+      if (r.warning) toast(r.warning, "error");
       if (closed) return;
       this.lastSize = { cols, rows };
       this.encoding = encodingOf(this.target);
       this.setStatus("connected", `${r.username}@${r.host}:${r.port}`);
       this.sendResize(this.term.cols, this.term.rows); // the window may have changed while connecting
-      if (r.warning) toast(r.warning, "error");
       this.hooks.onConnected(this);
       // dialogs (host key / password) took the focus: give it back so the user can type right away
       // (but never steal it from another pane the user is already typing in)

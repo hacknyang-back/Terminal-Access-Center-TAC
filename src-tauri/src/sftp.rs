@@ -777,7 +777,7 @@ pub async fn transfer(
             if stop.requested() {
                 return Err(cancelled());
             }
-            if dead.iter().any(|d| Path::new(&j.dest).starts_with(d)) {
+            if dead.iter().any(|d| j.dest != *d && Path::new(&j.dest).starts_with(d)) {
                 pr.done += j.size;
                 continue;
             }
@@ -1713,7 +1713,12 @@ fn rights(md: &FileAttributes) -> (Option<u32>, Option<u32>, Option<u32>) {
 
 /// What an existing local path really is: Windows also finds "Readme" as "README", or by its short name "README~1".
 /// The file system knows its own rules best. A drive that cannot tell: at least the upper case does not count.
+/// A link to a file is replaced itself, so it is not the file that it leads to.
 fn place(path: &str) -> PathBuf {
+    let p = Path::new(path);
+    if let (true, true, Some(dir), Some(name)) = (p.is_file(), p.is_symlink(), p.parent(), p.file_name()) {
+        return std::fs::canonicalize(dir).unwrap_or_else(|_| dir.into()).join(name.to_string_lossy().to_lowercase());
+    }
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_lowercase().into())
 }
 
@@ -3142,6 +3147,35 @@ mod other_servers {
                 std::fs::remove_dir_all(dir).unwrap();
             }
         }
+    }
+
+    /// A link on this PC is replaced itself, not what it leads to: two names stay two files. Making one needs a right
+    /// that not every Windows account has.
+    #[tokio::test]
+    async fn a_local_link_is_no_second_name() {
+        let dir = std::env::temp_dir().join(format!("tac-down-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a"), "old").unwrap();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(dir.join("a"), dir.join("b"));
+        #[cfg(not(windows))]
+        let made = std::os::unix::fs::symlink(dir.join("a"), dir.join("b"));
+        if made.is_err() {
+            println!("[skip] this account may not make links");
+            return;
+        }
+        let (here, there) = tokio::io::duplex(1 << 20);
+        russh_sftp::server::run(there, Paths).await;
+        let r = Remote::new(here, 10, Charset::Utf8).await.unwrap();
+        let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
+        let (ch, mut leftover) = (Channel::new(|_| Ok(())), Vec::new());
+        let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
+        for n in ["a", "b"] {
+            let j = Job { src: format!("/{n}"), dest: dir.join(n).to_string_lossy().into(), size: 2, is_dir: false, overwrite: true };
+            download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await.map_err(|e| e.message).unwrap();
+        }
+        assert_eq!(["a", "b"].map(|n| std::fs::read_to_string(dir.join(n)).unwrap()), ["/a", "/b"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Two folders that get the same name become one, as before. The user has to know.

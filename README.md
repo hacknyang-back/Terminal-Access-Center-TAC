@@ -13,8 +13,8 @@
 Xshell·Xftp 없이 TAC 하나로 매일 하는 서버 작업을 하는 것이 목표입니다.
 기능 수가 아니라 매일 쓰는 기능의 완성도를 기준으로 만듭니다. 설치 파일은 약 4.7MB입니다.
 
-> **현재 버전: v1.4.0**
-> EUC-KR 서버의 한글, PuTTY 세션 가져오기를 넣고 v1.3.0에 남아 있던 약점 여섯 개를 다뤘습니다. 바뀐 내용: [`CHANGELOG.md`](CHANGELOG.md)
+> **현재 버전: v1.4.1**
+> 마스코트 액세스를 홈페이지 카드의 냥이 그림으로 바꿨습니다. 동작은 v1.4.0과 같습니다(EUC-KR 서버의 한글, PuTTY 세션 가져오기). 바뀐 내용: [`CHANGELOG.md`](CHANGELOG.md)
 > 서버가 필요한 시험은 Linux에서 자동으로 하고, Windows에서 사람이 확인할 것은 [`docs/TO_VERIFY.md`](docs/TO_VERIFY.md)에 적어 둡니다.
 
 ## 화면
@@ -29,7 +29,7 @@ Xshell·Xftp 없이 TAC 하나로 매일 하는 서버 작업을 하는 것이 �
 | ![htop 실행 화면](docs/screenshots/linux-htop.png) | ![Windows 11에서 새 세션 대화상자가 열린 화면](docs/windows-first-run.png) |
 | 전체 화면 프로그램도 그대로 동작합니다 | 새 세션 등록 대화상자 |
 
-화면 사진은 v0.1.0 기준입니다. 탭·분할·SFTP·htop 화면은 Linux 빌드에서, Windows 11 첫 실행 화면은 Windows 빌드에서 찍었습니다.
+탭·분할·SFTP·htop 화면은 v0.1.0의 Linux 빌드에서, Windows 11의 새 세션 화면은 v1.4.1의 Windows 빌드(Portable)에서 찍었습니다.
 
 ## 주요 기능
 - **SSH 터미널**: 탭, 화면 분할(창마다 독립 세션, 하나씩 닫기), 세션 복제, 끊기면 Enter로 다시 연결

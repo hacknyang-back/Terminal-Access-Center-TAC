@@ -1079,7 +1079,7 @@ function HomeView(props: {
     <div className="home">
       <div className="home-inner">
         <div className="home-head">
-          <img src="/mascot.png" alt="" width={34} />
+          <img src="/mascot-face.png" alt="" width={34} />
           <h1>
             Quick <span>Start</span>
           </h1>

@@ -113,6 +113,16 @@ Windows에서 직접 확인할 것은 [`TO_VERIFY.md`](TO_VERIFY.md)에 있다. 
 
 자동 테스트 실행: `npm test`, 그리고 `cd src-tauri && TAC_E2E=1 cargo test e2e -- --nocapture --test-threads=1` (환경 변수는 `src/e2e.rs` 상단 참고)
 
+## v1.4.1 변경 확인 (2026-12-26): 마스코트 교체
+
+| 확인한 것 | 결과 | 어떻게 |
+|---|---|---|
+| 화면 시험, Rust 시험, 실제 SSH 서버 시험 (Linux) | PASS | GitHub Actions: 화면 64개, Rust 102개, 서버 시험 33개 |
+| Windows의 Rust 시험과 빌드 | PASS | GitHub Actions: 94개, 설치 파일과 단일 실행 파일 |
+| 창의 제목 줄 아이콘, 빠른 시작, 설정의 정보 | PASS | 빌드한 `tac.exe`를 별도 폴더에서 Portable로 켜서 창을 찍음 |
+| 실행 파일의 아이콘 | PASS | 실행 파일에 든 아이콘 6개가 `icon.ico`와 바이트까지 같음 |
+| 설치해서 업데이트, 작업 표시줄·시작 메뉴에서 눈으로 보기 | NOT TESTED | 이 PC에는 설치하지 않았다: [TO_VERIFY](TO_VERIFY.md) |
+
 ## v1.4.0 변경 확인 (2026-12-25)
 "흉내 낸 서버"는 시험 코드 안에서 도는 작은 SFTP·SSH 서버다. 일부러 답을 늦추거나 연결을 끊을 수 있어서 진짜 서버로는 만들기 어려운 순간을 시험한다. 이 PC(Windows 11)에서 돌렸다. "실제 OpenSSH"는 GitHub Actions의 일회용 Ubuntu 24.04다(`tests/sshd.sh`). 약점의 설명은 [`SECURITY_LESSONS.md`](SECURITY_LESSONS.md) 18~23번에 있다.
 

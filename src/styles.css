@@ -564,9 +564,6 @@ kbd {
   align-items: center;
   gap: 10px;
 }
-.home-head img {
-  border-radius: 8px;
-}
 .home-head h1 {
   margin: 0;
   font-size: 22px;
@@ -1022,8 +1019,6 @@ kbd {
 }
 .about img {
   width: 56px;
-  border-radius: 8px;
-  background: #05172a;
 }
 
 /* ---------- context menu / toast ---------- */

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, beforeEach, test } from "node:test";
 import { act, click, core, createElement as h, deferred, load, press, render, stop, tick, type } from "./harness.mjs";
 
-const { DialogHost } = await load("Dialogs.tsx");
+const { DialogHost, ToastHost } = await load("Dialogs.tsx");
 const { SftpView } = await load("SftpView.tsx");
 const { App } = await load("App.tsx");
 after(stop);
@@ -44,6 +44,32 @@ const sftp = (target = {}) =>
       onConnected() {},
     }),
   );
+
+test("an SFTP tab says when the password could not be stored", async () => {
+  core.handlers = { local_list: () => [], sftp_list: () => [], sftp_open: () => ({ ...opened, warning: "비밀번호를 저장하지 못했습니다: 이유" }) };
+  const v = await render(h("div", null, sftp(), h(ToastHost)));
+  await settle();
+  assert.match(v.host.querySelector(".toast.error")?.textContent ?? "", /저장하지 못했습니다/);
+  assert.ok(!v.host.querySelector(".sftp-status"), "connected all the same");
+  await v.unmount();
+});
+
+test("without a folder on the server nothing is uploaded: it would end up in the home folder", async () => {
+  core.handlers = {
+    local_list: () => [{ ...file("mine.txt"), path: "C:\\mine.txt" }],
+    sftp_open: () => opened,
+    sftp_list: () => {
+      throw { code: "PERMISSION_DENIED", message: "권한이 없습니다" };
+    },
+  };
+  const v = await render(h("div", null, sftp(), h(ToastHost)));
+  await settle();
+  await click(byText(v.host, ".file-row", "mine.txt"), "dblclick");
+  await settle();
+  assert.equal(calls("sftp_transfer").length, 0);
+  assert.match(v.host.querySelector(".toasts").textContent, /서버 폴더를 먼저/);
+  await v.unmount();
+});
 
 test("a mistyped user name in an SFTP tab can be corrected", async () => {
   core.handlers = {

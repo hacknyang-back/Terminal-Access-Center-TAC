@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Session};
 use russh::{Channel, ChannelId, ChannelMsg};
+use russh_sftp::protocol::{File, Name, SftpString, StatusCode};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -22,6 +23,8 @@ pub struct Seen {
     pub open: AtomicUsize,
     /// variables that the client set
     pub env: Mutex<Vec<(String, String)>>,
+    /// refuses SFTP
+    pub no_sftp: AtomicBool,
 }
 
 pub struct TestServer {
@@ -73,12 +76,36 @@ impl Handler for Client {
     async fn pty_request(&mut self, id: ChannelId, _: &str, _: u32, _: u32, _: u32, _: u32, _: &[(russh::Pty, u32)], s: &mut Session) -> Result<(), Self::Error> {
         s.channel_success(id)
     }
+    async fn subsystem_request(&mut self, id: ChannelId, name: &str, s: &mut Session) -> Result<(), Self::Error> {
+        if self.seen.no_sftp.load(Ordering::SeqCst) || name != "sftp" {
+            s.channel_failure(id)?;
+            return s.close(id);
+        }
+        s.channel_success(id)?;
+        if let Some(ch) = self.channel.take() {
+            russh_sftp::server::run(ch.into_stream(), Home).await;
+        }
+        Ok(())
+    }
     async fn shell_request(&mut self, id: ChannelId, s: &mut Session) -> Result<(), Self::Error> {
         s.channel_success(id)?;
         if let Some(ch) = self.channel.take() {
             tokio::spawn(shell(ch, self.seen.clone()));
         }
         Ok(())
+    }
+}
+
+/// Only says where the user starts: enough to open an SFTP tab.
+struct Home;
+
+impl russh_sftp::server::Handler for Home {
+    type Error = StatusCode;
+    fn unimplemented(&self) -> StatusCode {
+        StatusCode::OpUnsupported
+    }
+    async fn realpath(&mut self, id: u32, _: SftpString) -> Result<Name, StatusCode> {
+        Ok(Name { id, files: vec![File::dummy("/home/u")] })
     }
 }
 

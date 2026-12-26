@@ -111,6 +111,19 @@ test("a shell that ends at once is shown as disconnected, not as connected", asy
   assert.equal(log.connected, 0);
 });
 
+test("a password that was not stored is told, even if the shell ends at once", async () => {
+  const { p } = pane();
+  let shown = [];
+  const off = ui.onToasts((t) => (shown = t.map((x) => x.text)));
+  core.handlers.ssh_open = async ({ onEvent }) => {
+    onEvent.onmessage({ type: "closed", reason: "셸이 종료되었습니다", exitStatus: 1 });
+    return { host: "h", port: 22, username: "u", warning: "비밀번호를 저장하지 못했습니다: 이유" };
+  };
+  await p.connect();
+  off();
+  assert.ok(shown.some((t) => t.includes("저장하지 못했습니다")), String(shown));
+});
+
 test("Ctrl+wheel changes the font size setting, and other settings do not undo it", async () => {
   const { p } = pane();
   const before = getSettings().fontSize;

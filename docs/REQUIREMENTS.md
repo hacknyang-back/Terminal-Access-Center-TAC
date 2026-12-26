@@ -17,7 +17,7 @@
 | vim, nano, top, htop, less, man, sudo, tmux, Ctrl+C/D/Z, Tab, 방향키·F키 정상 동작 | MUST |
 | IPv6 | LATER |
 | Keyboard-interactive 인증 | LATER |
-| 시리얼(COM) 연결 | LATER |
+| 시리얼(COM) 연결 | 하지 않음 (2026-12-26, D46) |
 
 ## 2. 세션 관리
 | 항목 | 구분 |

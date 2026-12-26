@@ -164,7 +164,8 @@ impl Store {
 
     pub fn set_password_blob(&self, id: &str, blob: Option<Vec<u8>>) -> anyhow::Result<()> {
         let c = self.conn.lock();
-        c.execute("UPDATE sessions SET password_blob=?2 WHERE id=?1", params![id, blob])?;
+        let found = c.execute("UPDATE sessions SET password_blob=?2 WHERE id=?1", params![id, blob])?;
+        anyhow::ensure!(found > 0, "세션이 없습니다");
         scrub(&c);
         Ok(())
     }

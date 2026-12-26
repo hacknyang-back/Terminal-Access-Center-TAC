@@ -113,6 +113,19 @@ Windows에서 직접 확인할 것은 [`TO_VERIFY.md`](TO_VERIFY.md)에 있다. 
 
 자동 테스트 실행: `npm test`, 그리고 `cd src-tauri && TAC_E2E=1 cargo test e2e -- --nocapture --test-threads=1` (환경 변수는 `src/e2e.rs` 상단 참고)
 
+## v1.4.2 변경 확인 (2026-12-26): 저장 실패, 이름이 같아지는 파일, "/" 링크
+
+| 확인한 것 | 결과 | 어떻게 |
+|---|---|---|
+| 비밀번호를 저장하지 못하면 알림 (데이터베이스 오류, 그사이 삭제된 세션) | PASS | `a_password_that_was_not_stored_is_told`, 화면 시험 2개. 고치기 전에는 실패 |
+| 대소문자만 다른 파일이 서로 덮어쓰지 않고, 받지 않은 것을 알림 | PASS | Windows: `a_download_does_not_replace_its_own_files`, `folders_that_become_one_are_told`. 고치기 전에는 실패 |
+| `/`로 가는 링크에 올리면 홈이 아니라 `/`로 감 | PASS | `a_link_to_the_top_leads_there_and_not_home`. 고치기 전에는 홈으로 감 |
+| 서버 폴더가 열리기 전의 올리기를 거절 | PASS | 화면 시험. 고치기 전에는 홈으로 감 |
+| 위의 세 가지를 실제 OpenSSH로 | PASS | GitHub Actions: `e2e_34_same_names_and_a_link_to_the_top` |
+| 전체 자동 시험 (Linux) | PASS | 화면 67개, Rust 109개. 그중 e2e 34개는 실제 서버로, 건너뛴 것 없음. [실행 51958526392](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/51958526392) |
+| Windows의 Rust 시험과 빌드 | PASS | Rust 101개(서버가 필요한 것은 NOT TESTED), 설치 파일과 단일 실행 파일. [실행 51958531522](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/51958531522) |
+| Windows에서 앱 창을 켜서 보기, 설치해서 업데이트 | NOT TESTED | [TO_VERIFY](TO_VERIFY.md) 0번 |
+
 ## v1.4.1 변경 확인 (2026-12-26): 마스코트 교체
 
 | 확인한 것 | 결과 | 어떻게 |

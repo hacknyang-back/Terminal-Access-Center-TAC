@@ -1929,6 +1929,15 @@ fn changing(op: &str) -> CmdError {
 }
 const GREW: &str = "옮기는 동안 원본 파일에 내용이 더 붙었습니다. 옮기기 시작했을 때 있던 만큼은 모두 옮겼습니다. 뒤에 붙은 것까지 필요하면 다시 옮기세요";
 
+/// `there`: so much was in the file all the time while it was read twice, and now there is more behind it. A log does
+/// that, and what was there at the start is enough. But a program that saves empties the file and writes it anew. What is
+/// there in between is only the beginning: less than `start`, when the reading began, or `planned`, when the transfer did.
+fn only_grew(there: u64, start: u64, planned: u64) -> bool {
+    there > 0 && there >= start.max(planned)
+}
+/// Whoever is just saving the file gets a moment to finish.
+const SAVING: Duration = Duration::from_millis(200);
+
 /// Sends the local file as it was at one moment. If somebody writes to it while it is read, the parts may never have
 /// been in it together: then it is read again. Either nothing in what was sent has changed (a log that only grows), or
 /// it is sent again.
@@ -1941,7 +1950,11 @@ async fn send_whole(src: &mut tokio::fs::File, r: &Remote, to: &OpenFile, at: &s
     let back = |e| map_err(&j.src, e);
     let done = pr.done;
     let mut before_that = 0;
-    for _ in 0..PASSES {
+    for pass in 0..PASSES {
+        if pass > 0 {
+            tokio::time::sleep(SAVING).await;
+            src.rewind().await.map_err(back)?;
+        }
         pr.done = done;
         let before = looks(src, j).await?;
         let (sent, mut there) = send(src, r, to, j, op, pr, Some(stop)).await?;
@@ -1958,7 +1971,8 @@ async fn send_whole(src: &mut tokio::fs::File, r: &Remote, to: &OpenFile, at: &s
             to.set(shorter).await.map_err(|e| map_err(op, e))?;
         }
         before_that = sent.size;
-        if looks(src, j).await? == before && sent.size == before.0 {
+        // "empty", and it was not before: look again in a moment
+        if looks(src, j).await? == before && sent.size == before.0 && (sent.size > 0 || j.size == 0 || pass > 0) {
             return Ok(sent);
         }
         src.rewind().await.map_err(back)?;
@@ -1970,13 +1984,15 @@ async fn send_whole(src: &mut tokio::fs::File, r: &Remote, to: &OpenFile, at: &s
             }
             meter.add(&buf[..n]);
         }
-        if meter.at_mark == Some(sent) {
-            if looks(src, j).await?.0 > sent.size {
+        if meter.at_mark == Some(sent) && sent.size > 0 {
+            let more = looks(src, j).await?.0 > sent.size;
+            if more && only_grew(sent.size, before.0, j.size) {
                 let _ = pr.ch.send(TransferEvent::Note { file: j.dest.clone(), text: GREW.into() });
             }
-            return Ok(sent);
+            if !more || only_grew(sent.size, before.0, j.size) {
+                return Ok(sent);
+            }
         }
-        src.rewind().await.map_err(back)?;
     }
     Err(changing(op))
 }
@@ -2363,7 +2379,7 @@ async fn receive(src: &mut Reader, dst: &mut tokio::fs::File, disk_too: &mut Flu
                 return Ok(got.size);
             }
         }
-        let was_being_saved = |l: &Passed| l.size == 0 && after.size.is_some_and(|now| now > 0);
+        let was_being_saved = |l: &Passed| after.size.is_some_and(|now| now > l.size) && !only_grew(l.size, 0, j.size);
         if let Some(l) = last.filter(|l| meter.at_mark == Some(*l) && !was_being_saved(l)) {
             // between the two readings all of this was in the file at the same time
             dst.set_len(l.size).await.map_err(disk)?;
@@ -2372,7 +2388,10 @@ async fn receive(src: &mut Reader, dst: &mut tokio::fs::File, disk_too: &mut Flu
             }
             return Ok(l.size);
         }
-        last = Some(got);
+        last = Some(got).filter(|_| !short); // half of what was there at the start is never enough
+        if short || before.size != after.size {
+            stop.or(async { Ok(tokio::time::sleep(SAVING).await) }).await?;
+        }
     }
     Err(changing(op))
 }
@@ -3465,16 +3484,16 @@ mod other_servers {
     /// moment sees an end that is none: TAC sent the first part, saw that the file began with it, and said "done, and
     /// the file has grown".
     #[tokio::test]
-    async fn chaos_the_beginning_of_a_file_that_is_being_saved_is_not_the_file() {
+    async fn the_beginning_of_a_file_that_is_being_saved_is_not_the_file() {
         let there = send_while(true, |src| std::fs::File::options().write(true).open(src).unwrap().set_len(256 * 1024).unwrap()).await.unwrap();
         assert_eq!(there.len(), 600_004);
         assert!(there == [&letters()[..], b"more"].concat());
     }
 
-    /// Found by the long run of chaos.rs, on Windows. As long as a program has the file open, the time of the last change
-    /// may be the old one there: half of the old and half of the new content was "not changed".
+    /// Half of the old and half of the new content, and the program that wrote it still has the file open. Windows says that
+    /// the time of the last change may be late then, but it is not.
     #[tokio::test]
-    async fn chaos_a_file_that_somebody_keeps_open_is_read_again() {
+    async fn a_file_that_somebody_keeps_open_is_read_again() {
         let open = Arc::new(PMutex::new(None));
         let keep = open.clone();
         let there = send_while(false, move |src| {
@@ -3482,7 +3501,7 @@ mod other_servers {
             let before = f.metadata().unwrap().modified().unwrap();
             std::thread::sleep(Duration::from_millis(30));
             std::io::Write::write_all(&mut f, &[b'b'; 600_000]).unwrap();
-            println!("[info] the time of a file that is written to and still open changes: {}", std::fs::metadata(src).unwrap().modified().unwrap() != before);
+            assert_ne!(std::fs::metadata(src).unwrap().modified().unwrap(), before);
             *keep.lock() = Some(f);
         })
         .await

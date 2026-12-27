@@ -772,9 +772,6 @@ async fn tell(s: &Story) -> (Vec<String>, BTreeSet<String>) {
         let old = now == olds[i];
         // R1: "done" is only said about files that are there, whole
         let done = said.iter().any(|e| e.lock().iter().any(|e| e["type"] == "fileDone" && e["file"] == dest(i)));
-        if done && !whole && !theirs {
-            wrong.push(format!("R1: file {i} is done, but {}", what(&now, &olds[i])));
-        }
         // R2, R3: under the real name there is the old or the new content, never anything else. Written into the old
         // file, that cannot be promised: then all of the new content is next to it, and the old one as well, if the
         // server could copy it.
@@ -785,6 +782,15 @@ async fn tell(s: &Story) -> (Vec<String>, BTreeSet<String>) {
             && parts.iter().any(|(_, d)| versions[i].contains(d));
         if !whole && !old && !theirs && !spare {
             wrong.push(format!("R2: file {i} is neither old nor new: {}", what(&now, &olds[i])));
+        }
+        // Two tabs, one file: after the first one was done, the second one wrote into it, broke it, and says so.
+        let by_the_other = twice && spare && said.iter().any(|e| {
+            let e = e.lock();
+            let says = |e: &serde_json::Value, words: &str| e.to_string().contains(words) && e.to_string().contains(&file_name(i));
+            e.iter().any(|e| says(e, "온전하지 않을 수 있습니다")) && !e.iter().any(|e| e["type"] == "fileDone" && e["file"] == dest(i))
+        });
+        if done && !whole && !theirs && !by_the_other {
+            wrong.push(format!("R1: file {i} is done, but {}; it said {all}", what(&now, &olds[i])));
         }
         if spare && !whole && !old && !theirs && !killed && !all.contains(".tacpart") {
             wrong.push(format!("R2: file {i} is broken and nobody says where the new content is"));

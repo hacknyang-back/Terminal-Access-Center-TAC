@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests the tests: takes one safeguard out of TAC at a time and counts how many of these versions the tests notice.
 
-    python3 tests/safeguards.py [--only WORD] [--out result.json]
+    python3 tests/safeguards.py [--only WORD] [--part 1/4] [--out result.json]
 
 A test that never fails says nothing. Every entry below is a safeguard of docs/RULES.md: where it is, and what is left of
 it when somebody takes it out by mistake. The files are changed for a moment, so it only runs in a clean checkout.
@@ -65,6 +65,8 @@ def main(a):
     if subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True, check=True).stdout.strip():
         sys.exit("There are changes that are not committed. This script would mix with them.")
     chosen = [s for s in SAFEGUARDS if not a.only or a.only in s[0] + s[1]]
+    part, parts = map(int, a.part.split("/"))
+    chosen = chosen[part - 1 :: parts]
     for _, what, file, old, _, _ in chosen:
         if (n := open(file, encoding="utf-8").read().count(old)) != 1:
             sys.exit(f"{what}: this safeguard is in {file} {n} times. Bring the list up to date")
@@ -101,5 +103,6 @@ def main(a):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--only")
+    p.add_argument("--part", default="1/1", help="so that several machines can share the work")
     p.add_argument("--out")
     main(p.parse_args())

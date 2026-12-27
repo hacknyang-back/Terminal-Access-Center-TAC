@@ -27,7 +27,7 @@ SAFEGUARDS = [
     ("R1", "1초 안에 두 번 바뀐 파일을 다시 읽음", SFTP, "            if settled || made_up", "            if true || made_up", RUST),
     ("R1", "서버에서 이름이 같아지는 두 파일을 알아챔", SFTP, "if !self.stop.or(self.both_there(&op, first, &j.dest)).await? {", "if false {", RUST),
     ("R1", "건너뛴 것이 있으면 완료라고 하지 않음", "src/SftpView.tsx", '${t.skipped ? "끝남" : "완료"}', "완료", PAGE),
-    ("R1", "올리는 동안 원본이 바뀌었는지 확인", SFTP, "if looks(src, j).await? == before && sent.size == before.0 {", "if true {", RUST),
+    ("R1", "올리는 동안 원본이 바뀌었는지 확인", SFTP, "if looks(src, j).await? == before && sent.size == before.0 && (sent.size > 0 || j.size == 0 || pass > 0) {", "if true {", RUST),
     ("R1", "저장하는 중인 파일의 앞부분을 전체로 치지 않음(올리기)", SFTP, "if more && only_grew(sent.size, before.0, j.size) {", "if more { return Ok(sent); }\n            if more {", RUST),
     ("R1", "저장하는 중인 파일의 앞부분을 전체로 치지 않음(내려받기)", SFTP, "last = Some(got).filter(|_| !short);", "last = Some(got);", RUST),
     ("R1", "서버에 다 올라갔는지 크기를 확인", SFTP, "there.filter(|there| *there < sent.size)", "there.filter(|_| false)", RUST),

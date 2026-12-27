@@ -1,0 +1,68 @@
+name: Measure
+
+# Runs the last release and the code here in turns and measures both (tests/measure), on a Windows that GitHub throws
+# away afterwards. Pushing to a branch `measure/...` starts it. Nothing is published here.
+
+on:
+  push:
+    branches: ["measure/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BEFORE: v1.4.2
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: measure-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+
+      - run: npm ci
+
+      - name: Build this version
+        run: npm run tauri build -- --no-bundle
+
+      - name: The last release, as people have it
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$BEFORE" -R "$GITHUB_REPOSITORY" -p tac.exe -D before
+
+      - name: A Linux server on the same machine
+        shell: pwsh
+        run: ./tests/score/wsl.ps1
+
+      - name: Measure
+        shell: pwsh
+        run: node tests/measure/measure.mjs --exe "$env:BEFORE=before/tac.exe" --exe "new=src-tauri/target/release/tac.exe" --rounds 5 --out measure.json
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: measure
+          path: measure.json
+          if-no-files-found: ignore

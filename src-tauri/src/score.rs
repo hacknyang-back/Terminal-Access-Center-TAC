@@ -68,13 +68,20 @@ pub struct Line {
     pub port: u16,
     pub bytes: Arc<AtomicU64>,
     pub cut: Arc<AtomicBool>,
+    listening: Option<tokio::task::JoinHandle<()>>,
+}
+/// Nobody new gets in, and the port is free again. Connections that are open stay open.
+impl Drop for Line {
+    fn drop(&mut self) {
+        self.listening.iter().for_each(|l| l.abort());
+    }
 }
 
 pub async fn line(server: u16, rate: Option<u64>) -> Line {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let line = Line { port: l.local_addr().unwrap().port(), bytes: Default::default(), cut: Default::default() };
+    let mut line = Line { port: l.local_addr().unwrap().port(), bytes: Default::default(), cut: Default::default(), listening: None };
     let (bytes, cut) = (line.bytes.clone(), line.cut.clone());
-    tokio::spawn(async move {
+    line.listening = Some(tokio::spawn(async move {
         while let Ok((c, _)) = l.accept().await {
             let s = TcpStream::connect((env("TAC_E2E_HOST", "127.0.0.1"), server)).await.unwrap();
             let (_, _) = (c.set_nodelay(true), s.set_nodelay(true));
@@ -103,7 +110,7 @@ pub async fn line(server: u16, rate: Option<u64>) -> Line {
                 });
             }
         }
-    });
+    }));
     line
 }
 

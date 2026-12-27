@@ -37,6 +37,48 @@ test("keystrokes reach the core in the order they were typed, one call at a time
   assert.equal(got.join(""), "안녕 hello\r");
 });
 
+/** Random numbers that are the same every time for the same seed. */
+const dice = (seed) => () => ((seed = (Math.imul(seed ^ (seed >>> 15), 0x2c1b3c6d) + 0x6d2b79f5) | 0) >>> 0) / 2 ** 32;
+
+test("whatever is typed whenever: nothing is lost, doubled or out of order", async () => {
+  const { InputQueue } = await load("inputQueue.ts");
+  const count = { whole: 0, broken: 0 };
+  await Promise.all(
+    Array.from({ length: 400 }, async (_, seed) => {
+      const r = dice(seed + 1);
+      const breaks = seed % 2 ? Math.floor(r() * 12) : Infinity; // the call with this number fails, and the next ones may work
+      let typed = "", got = "", open = 0, call = 0, kept = 0, lost = null;
+      const q = new InputQueue(async (data) => {
+        assert.equal(++open, 1, `seed ${seed}: two writes under way at once`);
+        assert.notEqual(data, "", `seed ${seed}: an empty write`);
+        if (r() < 0.7) await tick(r() * 4);
+        open--;
+        if (call++ === breaks) {
+          [kept, lost] = [got.length, typed.length]; // all that was typed until now goes with it
+          throw new Error("closed");
+        }
+        got += data;
+      });
+      for (let i = 0; i < 60; i++) {
+        const text = `<${i}>` + "한글\x03\r\x1b[A😀".slice(0, 1 + Math.floor(r() * 9));
+        typed += text;
+        q.push(text);
+        if (r() < 0.4) await tick(r() * 3);
+      }
+      await tick(30);
+      assert.equal(open, 0);
+      if (lost === null) {
+        count.whole++;
+        assert.equal(got, typed, `seed ${seed}`);
+      } else {
+        count.broken++;
+        assert.equal(got, typed.slice(0, kept) + typed.slice(lost), `seed ${seed}: one gap where it broke, not two`);
+      }
+    }),
+  );
+  assert.ok(count.whole >= 200 && count.broken > 100, JSON.stringify(count));
+});
+
 test("a write stuck in a dead connection does not block typing after reconnect", async () => {
   const { p } = pane();
   await p.connect();

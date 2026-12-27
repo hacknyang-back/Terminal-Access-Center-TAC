@@ -1564,7 +1564,8 @@ impl Uploads<'_> {
     }
 
     /// Writes the new content into the existing file. It stays the same file, so its access control list, owner and mode
-    /// stay too. The complete temporary file is on the server already, in case this is interrupted.
+    /// stay too. The complete temporary file is on the server already, in case this is interrupted. If the server can
+    /// copy by itself, it also makes a copy of the old content first, and that is put back if the new one does not fit.
     #[allow(clippy::too_many_arguments)]
     async fn write_into(
         &self,
@@ -1573,11 +1574,11 @@ impl Uploads<'_> {
         tmp_name: &str,
         tmp: OpenFile,
         src: &mut tokio::fs::File,
-        first: Passed,
+        sent: Passed,
         op: &str,
         pr: &mut Progress<'_>,
     ) -> CmdResult<()> {
-        let (r, folder, size) = (self.r, &to.folder, first.size);
+        let (r, folder, size) = (self.r, &to.folder, sent.size);
         let (at, real) = (folder.join(&to.name), folder.show(&to.name));
         let err = |e: SftpError| map_err(op, e);
         // two uploads of the same file from two tabs must not end up mixed
@@ -1587,12 +1588,14 @@ impl Uploads<'_> {
 
         let old = to.old.clone().unwrap_or_default();
         let exact = folder.exposes(&old, r.whoami(folder.at()).await);
+        let second = Leftover { folder: folder.clone(), name: new_part_name(&to.name, '/') };
         let open = async |flags| if exact { r.open_exactly(&at, &real, flags).await } else { r.open(&at, flags, None).await };
         let ready = async {
             let file = open(OpenFlags::WRITE).await.map_err(err)?;
             let now = same_file(r, &file, &at, &real).await.map_err(err)?;
             let grows = size.saturating_sub(now.size.unwrap_or(0));
-            if r.free_space(folder.at()).await.is_some_and(|free| free < grows) {
+            let free = r.free_space(folder.at()).await;
+            if free.is_some_and(|free| free < grows) {
                 return Err(CmdError::new("WRITE_FAILED", format!("{op}: 서버의 디스크 공간이 모자랍니다")));
             }
             // The message below promises that the temporary file is complete: some servers only say so when it is closed.
@@ -1602,9 +1605,29 @@ impl Uploads<'_> {
                 tmp.close().await.map_err(|e| write_err(op, e))?;
                 None
             };
-            Ok((file, now, tmp))
+            // The old content, in case the new one does not fit. Who has no room or no right for that gets what there
+            // was before: the new content is safe, and the message says where.
+            let mut spare = None;
+            if let Some(len) = now.size.filter(|len| tmp.is_some() && free.is_none_or(|free| free >= grows + len)) {
+                pr.leftover.push(second.clone());
+                let copy = async {
+                    let from = open(OpenFlags::READ).await?;
+                    let copy = create_remote(r, &folder.join(&second.name), Some(0o600)).await?;
+                    copy_all(r, &from, &copy, len).await?;
+                    Ok(copy)
+                };
+                match copy.await {
+                    Ok(copy) => spare = Some((copy, len)),
+                    Err(SftpError::Status(_) | SftpError::IO(_)) => {
+                        pr.leftover.pop();
+                        second.remove(r, pr.ch).await;
+                    }
+                    Err(e) => return Err(err(e)),
+                }
+            }
+            Ok((file, now, tmp, spare))
         };
-        let (mut file, now, tmp) = self.stop.or(ready).await?;
+        let (mut file, now, tmp, spare) = self.stop.or(ready).await?;
         if self.stop.requested() {
             return Err(cancelled());
         }
@@ -1633,17 +1656,16 @@ impl Uploads<'_> {
                 shorter?;
             }
             if let Some(tmp) = &tmp {
-                const PART: u64 = 64 * 1024 * 1024; // so that every answer comes soon
-                for offset in (0..size).step_by(PART as usize) {
-                    r.copy(tmp, &file, offset, PART.min(size - offset)).await?;
-                }
-                r.writer(&file).finish().await?;
+                copy_all(r, tmp, &file, size).await?;
             } else {
                 src.rewind().await?;
                 let mut src = (&mut *src).take(size); // a log file may have grown in the meantime
-                let (second, _) = send(&mut src, r, &file, j, op, pr, None).await.map_err(|e| SftpError::IO(e.message))?;
-                if second != first {
+                let (second, there) = send(&mut src, r, &file, j, op, pr, None).await.map_err(|e| SftpError::IO(e.message))?;
+                if second != sent {
                     return Err(SftpError::IO("이 PC의 파일이 그사이 바뀌었습니다".into()));
+                }
+                if there.is_some_and(|there| there < size) {
+                    return Err(SftpError::IO("서버가 다 받지 않았습니다".into()));
                 }
             }
             match file.stat().await {
@@ -1652,16 +1674,48 @@ impl Uploads<'_> {
                 Err(e) => return Err(e),
             }
             // If somebody put another file in its place meanwhile (`sed -i`), all this went into the one that is gone.
-            same_file(r, &file, &at, &real).await?;
-            file.close().await
+            same_file(r, &file, &at, &real).await.map(drop)
         };
-        if let Err(e) = write.await {
-            let kept = folder.show(tmp_name);
-            return Err(CmdError::new("HALF_WRITTEN", format!("{op}: 덮어쓰는 중에 멈췄습니다. 파일이 온전하지 않을 수 있습니다. 새 내용은 서버의 {kept}에 모두 있습니다 ({e})")));
+        let mut wrote = write.await;
+        if wrote.is_ok() && spare.is_none() {
+            wrote = file.close().await; // some servers only say now that the disk is full
+        }
+        let first = Leftover { folder: folder.clone(), name: tmp_name.to_string() };
+        if let Err(e) = wrote {
+            let mut kept = format!("새 내용은 서버의 {}에 모두 있습니다", folder.show(tmp_name));
+            if let Some((copy, len)) = &spare {
+                let back = async {
+                    copy_all(r, copy, &file, *len).await?;
+                    file.set(FileAttributes { size: Some(*len), ..FileAttributes::empty() }).await?;
+                    same_file(r, &file, &at, &real).await
+                };
+                if back.await.is_ok_and(|md| md.size == Some(*len)) {
+                    second.remove(r, pr.ch).await;
+                    first.remove(r, pr.ch).await;
+                    return Err(write_err(op, format!("{e}. 파일은 원래 내용으로 되돌려 놓았습니다")));
+                }
+                kept += &format!(". 원래 내용은 {}에 있습니다", folder.show(&second.name));
+            }
+            return Err(CmdError::new("HALF_WRITTEN", format!("{op}: 덮어쓰는 중에 멈췄습니다. 파일이 온전하지 않을 수 있습니다. {kept} ({e})")));
         }
         drop(tmp);
-        Leftover { folder: folder.clone(), name: tmp_name.to_string() }.remove(r, pr.ch).await;
+        if spare.is_some() {
+            second.remove(r, pr.ch).await;
+        }
+        first.remove(r, pr.ch).await;
         Ok(())
+    }
+}
+
+/// The server copies the first `size` bytes by itself, and says that they are on the disk.
+async fn copy_all(r: &Remote, from: &OpenFile, to: &OpenFile, size: u64) -> Result<(), SftpError> {
+    const PART: u64 = 64 * 1024 * 1024; // so that every answer comes soon
+    for offset in (0..size).step_by(PART as usize) {
+        r.copy(from, to, offset, PART.min(size - offset)).await?;
+    }
+    match r.writer(to).finish().await? {
+        Some(there) if there < size => Err(SftpError::IO(format!("{size} 바이트 가운데 {there} 바이트만 있습니다"))),
+        _ => Ok(()),
     }
 }
 
@@ -3477,7 +3531,7 @@ mod other_servers {
     /// is the last one, one after the other.
     #[tokio::test]
     async fn no_answer_at_any_moment_never_loses_both_files() {
-        const MESSAGES: usize = 45;
+        const MESSAGES: usize = 60;
         for (what, h) in swaps() {
             let runs = (1..=MESSAGES).flat_map(|n| {
                 let lines = [(Some(n), None, false), (None, Some(n), false), (Some(n), None, true), (None, Some(n), true)];
@@ -3497,7 +3551,7 @@ mod other_servers {
                     Err(e) if matches!(e.code, "HALF_WRITTEN" | "OLD_KEPT" | "MODE_NOT_KEPT") => {
                         // what the message says is true
                         let there = |data: &[u8]| files.iter().any(|(p, n)| n.data == data && (p == "/f" || e.message.contains(&p[..])));
-                        assert!(acl || there(b"old"), "{case}");
+                        assert!(acl && !h.copies || there(b"old"), "{case}");
                         assert!(e.code != "HALF_WRITTEN" || there(b"new"), "{case}");
                     }
                     Err(_) => assert!(at == Some(b"old") || at == Some(b"new"), "{case}"),

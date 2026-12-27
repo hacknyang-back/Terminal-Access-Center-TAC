@@ -761,8 +761,13 @@ async fn tell(s: &Story) -> (Vec<String>, BTreeSet<String>) {
             wrong.push(format!("R1: file {i} is done, but {}", what(&now, &olds[i])));
         }
         // R2, R3: under the real name there is the old or the new content, never anything else. Written into the old
-        // file, that cannot be promised: then all of the new content is next to it.
-        let spare = s.into && s.upload && olds[i].is_some() && parts.iter().any(|(_, d)| versions[i].contains(d));
+        // file, that cannot be promised: then all of the new content is next to it, and the old one as well, if the
+        // server could copy it.
+        let before = foreign.get(&i).or(olds[i].as_ref());
+        let could_copy = s.copies && !["Full", "Refuse", "Loses"].iter().any(|t| world.lock().happened.contains(*t));
+        let spare = s.upload
+            && before.is_some_and(|b| !could_copy || parts.iter().any(|(_, d)| d == b))
+            && parts.iter().any(|(_, d)| versions[i].contains(d));
         if !whole && !old && !theirs && !spare {
             wrong.push(format!("R2: file {i} is neither old nor new: {}", what(&now, &olds[i])));
         }

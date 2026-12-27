@@ -47,7 +47,7 @@ test("whatever is typed whenever: nothing is lost, doubled or out of order", asy
     Array.from({ length: 400 }, async (_, seed) => {
       const r = dice(seed + 1);
       const breaks = seed % 2 ? Math.floor(r() * 12) : Infinity; // the call with this number fails, and the next ones may work
-      let typed = "", got = "", open = 0, call = 0, kept = 0, lost = null;
+      let typed = "", got = "", open = 0, call = 0, kept = 0, lost = null, back = null;
       const q = new InputQueue(async (data) => {
         assert.equal(++open, 1, `seed ${seed}: two writes under way at once`);
         assert.notEqual(data, "", `seed ${seed}: an empty write`);
@@ -55,6 +55,7 @@ test("whatever is typed whenever: nothing is lost, doubled or out of order", asy
         open--;
         if (call++ === breaks) {
           [kept, lost] = [got.length, typed.length]; // all that was typed until now goes with it
+          setTimeout(() => (back = typed.length)); // and what is typed from then on arrives again
           throw new Error("closed");
         }
         got += data;
@@ -72,7 +73,10 @@ test("whatever is typed whenever: nothing is lost, doubled or out of order", asy
         assert.equal(got, typed, `seed ${seed}`);
       } else {
         count.broken++;
-        assert.equal(got, typed.slice(0, kept) + typed.slice(lost), `seed ${seed}: one gap where it broke, not two`);
+        assert.equal(got.slice(0, kept), typed.slice(0, kept), `seed ${seed}: before it broke`);
+        const gap = typed.length - got.length; // so long is the only one
+        assert.equal(got.slice(kept), typed.slice(kept + gap), `seed ${seed}: one gap where it broke, not two`);
+        assert.ok(kept + gap >= lost && kept + gap <= back, `seed ${seed}: gap up to ${kept + gap}, broken between ${lost} and ${back}`);
       }
     }),
   );

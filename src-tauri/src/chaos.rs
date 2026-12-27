@@ -730,6 +730,8 @@ async fn tell(s: &Story) -> (Vec<String>, BTreeSet<String>) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
+    world.lock().calm = true; // a request that comes late must not change what is being looked at
+
     // what is there now?
     let look = |i: usize| {
         let name = file_name(i);
@@ -819,7 +821,7 @@ async fn tell(s: &Story) -> (Vec<String>, BTreeSet<String>) {
     // and once more without any trouble: everything arrives, once
     {
         let mut w = world.lock();
-        (w.calm, w.hands) = (true, Hands { local: root.clone(), ..Default::default() });
+        w.hands = Hands { local: root.clone(), ..Default::default() };
     }
     let st = if killed { crate::e2e::state() } else { st };
     let l = line(server.port, None).await;

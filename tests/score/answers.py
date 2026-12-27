@@ -348,7 +348,7 @@ def plant(a):
                 subprocess.run(["icacls", p[4:], "/inheritance:r", "/grant:r", f"{os.environ['USERNAME']}:F"], check=True, stdout=subprocess.DEVNULL)
             if it["mode"] is not None and it["kind"] != "link":
                 modes.append((p, it["mode"]))
-            if os.name != "nt" and "\udc" in ascii(p) and os.fsencode(os.path.basename(p)) not in os.listdir(os.fsencode(os.path.dirname(p))):
+            if os.name != "nt" and any("\udc80" <= c <= "\udcff" for c in p) and os.fsencode(os.path.basename(p)) not in os.listdir(os.fsencode(os.path.dirname(p))):
                 sys.exit(f"{p!a}: this disk stores another name than the one it is given, so it cannot hold this server's files")
     for p, mode in reversed(modes):  # last: a closed folder takes no more files
         os.chmod(p, mode if os.name != "nt" else (stat.S_IREAD if not mode & 0o200 else stat.S_IREAD | stat.S_IWRITE))

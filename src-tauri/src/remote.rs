@@ -50,7 +50,7 @@ pub struct Remote {
     held: Mutex<HashMap<String, (Weak<OpenFile>, usize)>>,
     /// nobody else opens a folder while a new number is being looked for
     opening: tokio::sync::Mutex<()>,
-    /// files that TAC made for itself and could not delete, because the connection was gone
+    /// files that TAC made for itself and that may still be there
     pub lost: Mutex<Vec<String>>,
 }
 
@@ -337,13 +337,24 @@ impl Remote {
 
     async fn uid_from_file(&self, dir: &str) -> Option<u32> {
         let probe = rjoin(dir, &format!(".tac.{}.tacpart", uuid::Uuid::new_v4().simple()));
-        let f = self.open(&probe, OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE, Some(0o600)).await.ok()?;
+        // Written down first: the tab may be closed at any of these steps, and then `transfer` deletes it.
+        self.lost.lock().push(probe.clone());
+        let f = match self.open(&probe, OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE, Some(0o600)).await {
+            Ok(f) => f,
+            Err(SftpError::Status(_)) => {
+                self.lost.lock().retain(|p| *p != probe);
+                return None;
+            }
+            Err(_) => return None,
+        };
         let uid = match f.stat().await {
             Ok(md) => md.uid,
             Err(_) => self.lstat(&probe).await.ok().and_then(|md| md.uid),
         };
         drop(f);
-        let _ = self.remove_file(&probe).await;
+        if self.remove_file(&probe).await.is_ok() {
+            self.lost.lock().retain(|p| *p != probe);
+        }
         uid
     }
 

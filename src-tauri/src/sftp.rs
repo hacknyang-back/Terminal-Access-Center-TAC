@@ -873,8 +873,15 @@ pub async fn transfer(
             tmp.remove(&c.r, &ch).await;
         }
         let lost = std::mem::take(&mut *c.r.lost.lock());
-        if !lost.is_empty() {
-            orphans.lock().entry(c.account.clone()).or_default().extend(lost);
+        for p in lost {
+            match c.r.remove_file(&p).await {
+                Ok(()) => {}
+                Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {}
+                Err(e @ SftpError::Status(_)) => {
+                    let _ = ch.send(TransferEvent::Note { file: p, text: format!("임시 파일을 지우지 못했습니다. 직접 지우세요 ({e})") });
+                }
+                Err(_) => orphans.lock().entry(c.account.clone()).or_default().push(p),
+            }
         }
         drop(busy);
     });

@@ -1412,8 +1412,14 @@ impl Uploads<'_> {
         match how {
             How::New => {
                 let step = async {
-                    file.close().await.map_err(|e| write_err(&op, e))?;
-                    let e = match r.rename(&tmp, &at).await {
+                    let renamed = if r.syncs() {
+                        // it is on the disk already, whatever the server says to CLOSE
+                        tokio::join!(file.close(), r.rename(&tmp, &at)).1
+                    } else {
+                        file.close().await.map_err(|e| write_err(&op, e))?;
+                        r.rename(&tmp, &at).await
+                    };
+                    let e = match renamed {
                         Ok(()) => return Ok(()),
                         Err(e @ SftpError::Status(_)) => e,
                         Err(e) => return Err(err(e)), // no answer: it may have worked

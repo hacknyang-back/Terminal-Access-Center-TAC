@@ -22,6 +22,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 /// a slow link. Writes are 32 KB each, so at most 2 MB wait in line.
 const READS: usize = 16;
 const WRITES: usize = 64;
+/// with so few on the way, `Writer::finish` does not wait for the answers before it goes on
+const FEW: usize = 8;
 const READ_LEN: u32 = 256 * 1024 - 1024;
 const WRITE_LEN: usize = 32 * 1024 - 256;
 
@@ -656,13 +658,24 @@ impl Writer<'_> {
     /// Waits until everything has arrived, on the disk if the server can tell. Returns how long the file is there now,
     /// if the server says so: some answer "written" to what they then lose.
     pub async fn finish(mut self) -> SftpResult<Option<u64>> {
-        while let Some(ack) = self.acks.pop_front() {
-            ack.await?;
+        // A server answers questions about one file in their order. So for a small file all of them go at once: with many
+        // small files most of the time is spent waiting for answers.
+        while self.acks.len() > FEW {
+            self.acks.pop_front().expect("not empty").await?;
         }
         let sync = async { if self.fsync { self.file.raw.fsync(self.file.id()).await.map(drop) } else { Ok(()) } };
-        let (synced, size) = tokio::join!(sync, self.file.stat());
+        let acks = async {
+            for ack in std::mem::take(&mut self.acks) {
+                ack.await?;
+            }
+            Ok::<(), SftpError>(())
+        };
+        let (written, synced, size) = tokio::join!(acks, sync, self.file.stat());
+        written?;
         synced?;
         match size {
+            // or it does not keep the order: then this is the answer to an early question
+            Ok(md) if md.size.is_some_and(|s| s < self.pos) => Ok(self.file.stat().await?.size),
             Ok(md) => Ok(md.size),
             Err(SftpError::Status(_)) => Ok(None),
             Err(e) => Err(e),

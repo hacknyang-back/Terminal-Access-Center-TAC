@@ -8,6 +8,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 
 if (!process.env.GITHUB_ACTIONS) throw new Error("Only on a machine of GitHub Actions.");
@@ -30,6 +31,8 @@ const names = {
   bigDown: "1GB 하나 내려받기 (초)",
   manyUp: "작은 파일 5,000개 올리기 (초)",
   manyDown: "작은 파일 5,000개 내려받기 (초)",
+  farUp: "20ms 떨어진 서버에 작은 파일 300개 올리기 (초)",
+  farDown: "20ms 떨어진 서버에서 작은 파일 300개 내려받기 (초)",
   size: "tac.exe 크기 (MB)",
 };
 
@@ -92,18 +95,43 @@ async function page(port) {
 
 const invoke = (p, cmd, a) => p.run((cmd, a) => window.__TAURI_INTERNALS__.invoke(cmd, a), cmd, a);
 
-async function transfer(p, direction, src, dest) {
+/** The same server, but far away: everything arrives 10 ms later, in both directions. */
+const far = net.createServer((here) => {
+  const there = net.connect(2222, "127.0.0.1");
+  for (const [a, b] of [[here, there], [there, here]]) {
+    a.setNoDelay(true);
+    a.on("data", (d) => setTimeout(() => b.destroyed || b.write(d), 10));
+    a.on("error", () => b.destroy());
+    a.on("close", () => setTimeout(() => b.end(), 20));
+  }
+});
+await new Promise((ok) => far.listen(0, "127.0.0.1", ok));
+
+const openSftp = (p, sftpId, port) =>
+  p.run(
+    async (sftpId, port) => {
+      const I = window.__TAURI_INTERNALS__;
+      // the key of the server is known by its port: the far one is new
+      const onEvent = `__CHANNEL__:${I.transformCallback((m) => m.message?.type === "hostKey" && I.invoke("hostkey_answer", { requestId: m.message.requestId, accept: true }))}`;
+      await I.invoke("sftp_open", { sftpId, req: { host: "127.0.0.1", port, username: "tacuser", auth: "password", password: "Tac!test123" }, startPath: null, onEvent });
+    },
+    sftpId,
+    port,
+  );
+
+async function transfer(p, direction, src, dest, sftpId = "m") {
   return p.run(
-    async (direction, src, destDir) => {
+    async (direction, src, destDir, sftpId) => {
       const I = window.__TAURI_INTERNALS__;
       const onEvent = `__CHANNEL__:${I.transformCallback(() => {})}`;
       const t = performance.now();
-      await I.invoke("sftp_transfer", { sftpId: "m", transferId: crypto.randomUUID(), direction, items: [{ src, destDir, overwrite: false }], onEvent });
+      await I.invoke("sftp_transfer", { sftpId, transferId: crypto.randomUUID(), direction, items: [{ src, destDir, overwrite: false }], onEvent });
       return (performance.now() - t) / 1000;
     },
     direction,
     src,
     dest,
+    sftpId,
   );
 }
 
@@ -139,6 +167,8 @@ function prepare() {
     fs.mkdirSync(dir, { recursive: true });
     for (let i = 0; i < 100; i++) fs.writeFileSync(path.join(dir, `f${i}.txt`), randomBytes(1024 + ((d * 100 + i) * 37) % 7168));
   }
+  fs.mkdirSync(path.join(WORK, "src", "far"));
+  for (let i = 0; i < 300; i++) fs.writeFileSync(path.join(WORK, "src", "far", `f${i}.txt`), randomBytes(1024 + (i * 37) % 7168));
   // The server's shell measures the output by itself: it asks the terminal where the cursor is, and the answer only
   // comes when everything before the question has been worked through.
   server(`mkdir -p ${HOME} && cd ${HOME} && seq -f '%.0f the quick brown fox jumps over the lazy dog 다람쥐' 1 2000000 | head -c 104857600 >flood.txt
@@ -196,18 +226,16 @@ async function round(v) {
     await p.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
     r.output = Number(await until("the end of the output", async () => (await sleep(1000), server(`cat ${HOME}/took 2>/dev/null; true`).trim()), 600)) / 1e9;
 
-    await p.run(async () => {
-      const I = window.__TAURI_INTERNALS__;
-      const onEvent = `__CHANNEL__:${I.transformCallback(() => {})}`;
-      await I.invoke("sftp_open", { sftpId: "m", req: { host: "127.0.0.1", port: 2222, username: "tacuser", auth: "password", password: "Tac!test123" }, startPath: null, onEvent });
-    });
+    await openSftp(p, "m", 2222);
+    await openSftp(p, "far", far.address().port);
     const down = path.join(WORK, "down");
     fs.rmSync(down, { recursive: true, force: true });
     fs.mkdirSync(down);
     server(`rm -rf ${HOME}/up && mkdir ${HOME}/up`);
-    for (const [what, up, back] of [["big", "bigUp", "bigDown"], ["many", "manyUp", "manyDown"]]) {
-      r[up] = await transfer(p, "upload", path.join(WORK, "src", what), `${HOME}/up`);
-      r[back] = await transfer(p, "download", `${HOME}/up/${what}`, down);
+    for (const [what, up, back] of [["big", "bigUp", "bigDown"], ["many", "manyUp", "manyDown"], ["far", "farUp", "farDown"]]) {
+      const id = what === "far" ? "far" : "m";
+      r[up] = await transfer(p, "upload", path.join(WORK, "src", what), `${HOME}/up`, id);
+      r[back] = await transfer(p, "download", `${HOME}/up/${what}`, down, id);
       const [sent, got] = [hashTree(path.join(WORK, "src", what)), hashTree(path.join(down, what))];
       if (sent !== got) throw new Error(`${v.label}: ${what} came back as something else: ${sent} / ${got}`);
     }

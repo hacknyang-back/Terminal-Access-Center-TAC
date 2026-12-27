@@ -4,6 +4,7 @@
     answers.py key   --seed 7 --local linux --server-root /srv/x --local-root /tmp/x --out key.json
     answers.py plant --key key.json --side server      (on the machine of the server)
     answers.py plant --key key.json --side local       (on the machine of TAC)
+    answers.py own   --key key.json                    (on the server, as root: files of others, access lists)
     answers.py touch --key key.json --step ID          (while that transfer runs)
 
 Nothing in here asks TAC or looks at its code. Names that Windows cannot have are written out one by one with the name
@@ -23,9 +24,11 @@ import hashlib
 import json
 import os
 import random
+import shutil
 import stat
 import subprocess
 import sys
+import time
 import unicodedata
 
 KB, MB = 1024, 1024 * 1024
@@ -59,10 +62,11 @@ def raw(name, charset="cp949"):
 
 
 class Key:
-    def __init__(self, seed, local):
+    def __init__(self, seed, local, wsl):
         self.r = random.Random(seed)
         self.n = seed * 1_000_000
         self.windows = local == "windows"
+        self.wsl = wsl
         self.steps, self.items, self.old = [], [], []
 
     def step(self, sid, direction, tops, overwrite=False, **more):
@@ -138,7 +142,7 @@ class Key:
         self.step(f"{d}-big", d, ["큰 파일.bin"])
         self.add("큰 파일.bin", size=size)
 
-    def odd_on_server(self, no_raw):
+    def odd_on_server(self):
         """Names and things that a Linux server can have and a PC cannot."""
         self.step("download-odd", "download", ["이상"])
         self.add("이상", "dir")
@@ -156,6 +160,7 @@ class Key:
         self.add("이상/빈 폴더", "dir")
         self.add("이상/역\\슬래시", size=9, want="told")
         self.add("이상/..\\밖으로", size=9, want="told")
+        self.add("이상/..\\..\\..\\더 밖으로", size=9, want="told")
         for a, b in [("읽어줘:1", "읽어줘?1")]:
             self.add(f"이상/{a}", size=700, want="one", dest="이상/읽어줘_1")
             self.add(f"이상/{b}", size=701, want="one", dest="이상/읽어줘_1")
@@ -173,7 +178,7 @@ class Key:
         self.add("이상/못 읽음", size=10, mode=0, want="told")
         self.add("이상/못 여는 폴더", "dir", mode=0, want="told")
         # bytes that are Korean on another server, but not UTF-8
-        if not no_raw:
+        if not self.wsl:
             self.add("이상/" + raw("한글이름.txt"), size=77, want="told")
 
     def euc_kr(self, d):
@@ -233,6 +238,19 @@ class Key:
         if self.dst == "local" and self.windows:
             self.add("덮기/나만 읽는 파일", size=700)
             self.before("덮기/나만 읽는 파일", 600, mine=True)  # an access list that says: only me
+        if self.dst == "server":
+            # Files of somebody else in a folder of ours: TAC cannot give a new file away, but it can say so.
+            for i, mode in enumerate([0o600, 0o644, 0o664]):
+                self.add(f"덮기/남의 {mode:o}", size=600 + i)
+                self.before(f"덮기/남의 {mode:o}", 500, mode, owner="www-data:www-data")
+            if not self.wsl:
+                for i, size in enumerate([0, 5000, 300 * KB]):
+                    self.add(f"덮기/목록 {i}", size=size)
+                    self.before(f"덮기/목록 {i}", 7000, 0o640, acl="user:nobody:r--")
+            # what our own link leads to is replaced, and the link stays
+            self.add("덮기/링크", size=800, dest="덮기/링크가 가리키는 파일")
+            self.before("덮기/링크가 가리키는 파일", 900, 0o640)
+            self.old.append({"step": self.sid, "side": self.dst, "path": "덮기/링크", "kind": "link", "target": "링크가 가리키는 파일", "mode": None})
         self.add("덮기/새 파일", size=4321)
         self.before("덮기/관계없는 파일", 99, 0o640)
         self.step(f"{d}-skip", d, ["건너뛰기"])
@@ -241,6 +259,12 @@ class Key:
             self.add(f"건너뛰기/{i}", size=100 + i, want="kept")
             self.before(f"건너뛰기/{i}", 50 + i, 0o640)
         self.add("건너뛰기/새 파일", size=4321)
+        if self.dst == "local" and self.windows:
+            self.step(f"{d}-locked", d, ["열림"], overwrite=True, lock_target=["열림/b.xlsx"])
+            self.add("열림", "dir")
+            for n in "abc":
+                self.add(f"열림/{n}.xlsx", size=3000, want="told" if n == "b" else "same")
+                self.before(f"열림/{n}.xlsx", 2000)
         self.step(f"{d}-clash", d, ["충돌"], overwrite=True)
         self.add("충돌", "dir")
         self.add("충돌/파일인데 저쪽은 폴더", size=100, want="told")
@@ -276,6 +300,23 @@ class Key:
             if i != 1:
                 self.before("바뀜/a.bin", 70 * KB, 0o640)
 
+        # Somebody writes to it all the time. Most of that happens within one second, which the server's clock does not show.
+        self.step(f"{d}-busy", d, ["바쁨"], rate=24 * MB, touch={"at": 1, "path": "바쁨/1.bin", "how": "busy"})
+        self.add("바쁨", "dir")
+        self.add("바쁨/0.bin", size=24 * MB)
+        it = self.add("바쁨/1.bin", size=3 * MB, want="whole")
+        it["later"] = {**self.blob(3 * MB), "how": "busy"}
+        self.add("바쁨/2.bin", size=5000)
+
+    def fold(self):
+        """A server that takes several names for one file."""
+        for overwrite in (False, True):
+            self.step(f"upload-fold-{'over' if overwrite else 'new'}", "upload", ["fold"], overwrite=overwrite, fold=True)
+            self.add("fold", "dir")
+            for n, size in [("Readme", 800), ("README", 801), ("readme", 802)]:
+                self.add(f"fold/{n}", size=size, want="one", dest="fold/readme")
+            self.add("fold/other", size=70)
+
     def full(self, d):
         """The disk at the other end is too small. `small`: mounted by the workflow, 6 MB."""
         self.step(f"{d}-full", d, ["가득"], overwrite=True, small=True)
@@ -286,10 +327,10 @@ class Key:
 
 
 def make(a):
-    k = Key(a.seed, a.local)
+    k = Key(a.seed, a.local, a.wsl)
     for d in ("upload", "download"):
         k.plain(d)
-        if not a.no_raw:
+        if not a.wsl:
             k.euc_kr(d)
         k.over(d)
         k.disturbed(d, a.disturbed)
@@ -299,7 +340,9 @@ def make(a):
         if a.big:
             k.big(d, a.big * MB)
     k.odd_on_pc()
-    k.odd_on_server(a.no_raw)
+    k.odd_on_server()
+    if a.fold:
+        k.fold()
     key = {"seed": a.seed, "local": a.local, "roots": {"server": a.server_root, "local": a.local_root}, "steps": k.steps, "items": k.items, "old": k.old}
     with open(a.out, "w", encoding="ascii") as f:
         json.dump(key, f, indent=0)
@@ -357,11 +400,43 @@ def plant(a):
     print(f"planted for {a.side}")
 
 
+def own(a):
+    key = json.load(open(a.key, encoding="ascii"))
+    for it in key["old"]:
+        p = at(key["roots"]["server"], it["step"], "dst", it["path"])
+        if it.get("owner"):
+            shutil.chown(p, *it["owner"].split(":"))
+            os.chmod(p, it["mode"])
+        if it.get("acl"):
+            subprocess.run(["setfacl", "-m", it["acl"], p], check=True)
+
+
+def generation(it, n):
+    """What a busy file holds in turn."""
+    return b"".join(body(it["later"]["seed"] + n * 10**9, it["later"]["size"]))
+
+
+def busy(path, it):
+    """Writes the file again and again for four seconds, always in place, and leaves it whole."""
+    news = [generation(it, n) for n in range(7)]
+    end, n = time.time() + 4, 0
+    with open(path, "r+b", buffering=0) as f:
+        while time.time() < end:
+            new = news[n % 7]
+            for i in range(0, len(new), 256 * KB):
+                f.seek(i)
+                f.write(new[i : i + 256 * KB])
+                time.sleep(0.004)
+            n += 1
+
+
 def touch(a):
     """Somebody else writes to a source file while it is being transferred."""
     key = json.load(open(a.key, encoding="ascii"))
     t = next(s for s in key["steps"] if s["id"] == a.step)["touch"]
     it = next(it for it in key["items"] if it["step"] == a.step and it["path"] == t["path"])
+    if t["how"] == "busy":
+        return busy(at(key["roots"][it["side"]], a.step, "src", t["path"]), it)
     how, new = t["how"], b"".join(body(it["later"]["seed"], it["later"]["size"]))
     with open(at(key["roots"][it["side"]], a.step, "src", t["path"]), "ab" if how == "grow" else "r+b", buffering=0) as f:
         for i in range(0, len(new), 256 * KB):
@@ -381,13 +456,16 @@ if __name__ == "__main__":
     k.add_argument("--disturbed", type=int, default=10)
     k.add_argument("--big", type=int, default=0, help="MB of the big file")
     k.add_argument("--small", action="store_true", help="there are small disks for *-full")
-    k.add_argument("--no-raw", action="store_true", help="the server's disk cannot hold names that are not UTF-8")
+    k.add_argument("--wsl", action="store_true", help="the server's disk holds no names that are not UTF-8, and no access lists")
+    k.add_argument("--fold", action="store_true", help="there are disks that do not tell upper from lower case for upload-fold-*")
     k.add_argument("--out", required=True)
     q = sub.add_parser("plant")
     q.add_argument("--key", required=True)
     q.add_argument("--side", choices=["server", "local"], required=True)
+    o = sub.add_parser("own")
+    o.add_argument("--key", required=True)
     t = sub.add_parser("touch")
     t.add_argument("--key", required=True)
     t.add_argument("--step", required=True)
     a = p.parse_args()
-    sys.exit({"key": make, "plant": plant, "touch": touch}[a.what](a))
+    sys.exit({"key": make, "plant": plant, "own": own, "touch": touch}[a.what](a))

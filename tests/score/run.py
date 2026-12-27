@@ -42,13 +42,17 @@ def main(a):
             swork = f"{a.server_work or a.work}/{name}"
             local, sroot = os.path.join(work, "disk"), f"{a.server_root}/{name}"
             key, skey = os.path.join(work, "key.json"), f"{swork}/key.json"
-            extra = ["--small"] * bool(a.small) + ["--no-raw"] * a.no_raw
+            extra = ["--small"] * bool(a.small) + ["--fold"] * bool(a.fold) + ["--wsl"] * a.wsl
+            folds = [f"{sroot}/upload-fold-{x}/dst" for x in ("new", "over")] if a.fold else []
+            for d in folds:
+                run([*json.loads(a.fold), d])
             run([sys.executable, f"{HERE}/answers.py", "key", "--seed", str(seed), "--local", "windows" if os.name == "nt" else "linux", "--server-root", sroot,
                  "--local-root", local, "--disturbed", str(a.disturbed), "--big", str(a.big), "--out", key, *extra])  # fmt: skip
             if a.small:
                 for d in (f"{sroot}/upload-full/dst", f"{local}/download-full/dst"):
                     run([*json.loads(a.small), d])
             run([*server, f"{here}/answers.py", "plant", "--key", skey, "--side", "server"])
+            run([*look, f"{here}/answers.py", "own", "--key", skey])
             run([sys.executable, f"{HERE}/answers.py", "plant", "--key", key, "--side", "local"])
             said = os.path.join(work, "said.jsonl")
             env |= {"TAC_SCORE": os.path.join(work, "key.steps.json"), "TAC_SCORE_SAID": said, "TAC_SCORE_TOUCH_SERVER": json.dumps([*server, f"{here}/answers.py", "touch", "--key", skey, "--step"]),
@@ -84,6 +88,8 @@ def main(a):
                 sys.exit(f"{name}: the driver failed")
             mark(2)
             shutil.copy(said, os.path.join(a.out, f"{name}-said.jsonl"))
+            for d in folds:
+                run(["sudo", "umount", d])
             if not a.keep:
                 if a.small:
                     for d in (f"{sroot}/upload-full/dst", f"{local}/download-full/dst"):
@@ -117,7 +123,8 @@ if __name__ == "__main__":
     p.add_argument("--server-here")
     p.add_argument("--server-work")
     p.add_argument("--small", help="command that makes the folder behind it a disk of 6 MB")
-    p.add_argument("--no-raw", action="store_true", help="leave out the names that are not UTF-8: the server's disk cannot hold them")
+    p.add_argument("--fold", help="command that makes the folder behind it a disk that does not tell upper from lower case")
+    p.add_argument("--wsl", action="store_true", help="leave out what the disks of WSL cannot hold")
     p.add_argument("--big", type=int, default=0)
     p.add_argument("--disturbed", type=int, default=9)
     p.add_argument("--perfect", help="fail unless this one got everything right")

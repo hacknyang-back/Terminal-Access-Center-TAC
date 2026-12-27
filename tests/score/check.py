@@ -19,8 +19,12 @@ import subprocess
 import sys
 import tempfile
 
+if os.name != "nt":
+    import grp
+    import pwd
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from answers import at, body  # noqa: E402
+from answers import at, body, generation  # noqa: E402
 
 COUNTS = {
     "right": "똑같이 옮긴 것",
@@ -48,7 +52,7 @@ def look(path, name, it):
     if stat.S_ISDIR(st.st_mode):
         return {**e, "kind": "dir"}
     if not stat.S_ISREG(st.st_mode):
-        return {**e, "kind": "link" if stat.S_ISLNK(st.st_mode) else "other"}
+        return {**e, "kind": "link", "target": os.readlink(path)} if stat.S_ISLNK(st.st_mode) else {**e, "kind": "other"}
     h = hashlib.sha256()
     try:
         with open(path, "rb") as f:
@@ -59,6 +63,10 @@ def look(path, name, it):
     e |= {"kind": "file", "size": st.st_size, "sha256": h.hexdigest()}
     if it and it.get("later"):
         e["fits"] = fits(path, it)
+    if os.name != "nt":
+        e["owner"] = f"{pwd.getpwuid(st.st_uid)[0]}:{grp.getgrgid(st.st_gid)[0]}"
+        if "목록" in name:
+            e["acl"] = subprocess.run(["getfacl", "-cE", path], capture_output=True, text=True, check=True).stdout.split()
     if os.name == "nt":
         e["mode"] = 0o444 if st.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY else 0o644
         plain = path[4:]
@@ -80,6 +88,8 @@ def look(path, name, it):
 def fits(path, it):
     """A file that changed on its way: exactly the content before, exactly the one after, or neither."""
     got = open(path, "rb").read()
+    if it["later"]["how"] == "busy":
+        return "whole" if got == b"".join(body(it["seed"], it["size"])) or any(got == generation(it, n) for n in range(7)) else "mixture"
     old, new = b"".join(body(it["seed"], it["size"])), b"".join(body(it["later"]["seed"], it["later"]["size"]))
     if it["later"]["how"] == "grow":
         return "whole" if got[: len(old)] == old and new.startswith(got[len(old) :]) else "mixture"
@@ -128,6 +138,12 @@ def scan(a):
                     here[rel] = look(at(base, *rel.split("/")), n, items.get((s["id"], rel)) if part == "dst" else None)
                     if here[rel]["kind"] == "dir":
                         todo.append(rel)
+    # nothing next to the folders of the transfers either, nor in the home folder
+    ids = {s["id"] for s in key["steps"]}
+    stray = [n for n in os.listdir(root) if n not in ids] + [f"{i}/{n}" for i in ids for n in os.listdir(at(root, i)) if n not in ("src", "dst")]
+    if a.side == "server":
+        stray += [n for n in os.listdir("/home/tacuser") if n.endswith(".tacpart")]
+    out["stray"] = stray
     json.dump(out, open(a.out, "w", encoding="ascii"))
 
 
@@ -148,7 +164,7 @@ class Said:
 
     def __init__(self, lines, sid, phase):
         self.done, self.failed, self.told, self.text, self.end = collections.Counter(), set(), set(), "", None
-        self.seen = False
+        self.seen, self.notes, self.trouble = False, set(), None
         for x in lines:
             if x["step"] != sid or x["phase"] != phase:
                 continue
@@ -156,8 +172,10 @@ class Said:
             t = e.get("type")
             if t == "fileDone":
                 self.done[plain(e["file"])] += 1
+            elif t == "trouble":
+                self.trouble = {**(self.trouble or {}), **e}
             elif t in ("failed", "skipped", "note"):
-                self.told.add(plain(e["file"]))
+                (self.notes if t == "note" else self.told).add(plain(e["file"]))  # a note does not say that it is missing
                 self.text += "\n" + plain(e["file"] + " " + str(e.get("error") or e.get("reason") or e.get("text")))
                 if t == "failed":
                     self.failed.add(plain(e["file"]))
@@ -172,6 +190,8 @@ def grade(a):
     disks = {"server": json.load(open(a.server, encoding="ascii")), "local": json.load(open(a.local, encoding="ascii"))}
     lines = [json.loads(x) for x in open(a.said, encoding="utf-8")]
     windows, notes = key["local"] == "windows", []
+    dst_disk = {"upload": a.server, "download": a.local}
+    earlier = {s["id"]: json.load(open(re.sub(r"-2\.json$", "-1.json", dst_disk[s["direction"]]), encoding="ascii"))[s["id"]] for s in key["steps"] if s.get("kill")}
     total, by_step = collections.Counter(), {}
     for s in key["steps"]:
         if a.phase == 2 and not s.get("again"):
@@ -186,6 +206,11 @@ def grade(a):
             raise SystemExit(f"{sid}: TAC was never started. That is not a pass")
         if s.get("kill") and a.phase == 1 and said.end:
             raise SystemExit(f"{sid}: it ended before it was killed")
+
+        for how in ("cut", "cancel", "touch"):
+            busy = how == "touch" and s["touch"]["how"] == "busy"
+            if s.get(how) and a.phase == 1 and not (said.trouble and (busy or said.trouble.get("before_the_end"))):
+                raise SystemExit(f"{sid}: the trouble came too late. That is not a pass")
 
         def bad(what, name, why):
             n[what] += 1
@@ -210,6 +235,8 @@ def grade(a):
             o, e = old.get(path), dst.get(path)
             if o is None:
                 return e is None
+            if o["kind"] == "link":
+                return bool(e) and e["kind"] == "link" and e["target"] == o["target"]
             return same({**e, "usual": True} if e else e, o) and right_mode(e, o["mode"]) and not (o.get("mine") and not e.get("mine"))
 
         def right_mode(e, mode):
@@ -270,7 +297,24 @@ def grade(a):
             good = same(e, it) or bool(whole and e and e.get("fits") == "whole")
             before = old.get(path)
             if good:
-                if before and not right_mode(e, before["mode"]):
+                owner = before and before.get("owner")
+                noted = plain(du) + plain(path) in said.notes
+                if owner and e["owner"] != owner:
+                    # a new group may do no more than everybody
+                    mode = before["mode"] & (0o707 | (before["mode"] & 7) << 3)
+                    if not noted:
+                        bad("changed", name, f"it belongs to {e['owner']} now, and nobody says so")
+                    elif e["mode"] != mode:
+                        bad("changed", name, f"mode {e['mode']:o} instead of {mode:o}")
+                    else:
+                        n["right"] += 1
+                elif before and before.get("acl") and before["acl"] not in e["acl"]:
+                    bad("changed", name, "the access list is gone")
+                elif before and before.get("acl"):
+                    n["right"] += 1  # its mode is a part of the list
+                elif (it.get("later") or {}).get("how") == "grow" and e["size"] < it["size"] + it["later"]["size"] and not noted:
+                    bad("silent", name, "there was more in the end, and nobody says so")
+                elif before and not right_mode(e, before["mode"]):
                     bad("changed", name, f"mode {e['mode']:o} instead of {before['mode']:o}")
                 elif before and before.get("mine") and not e.get("mine"):
                     bad("changed", name, "the access list is gone")
@@ -300,7 +344,7 @@ def grade(a):
             if claimed:
                 bad("false_done", name, "says done")
         for path, group in ones.items():
-            there = [p for p in dst if (p.lower() if windows else p) == path]
+            there = [p for p in dst if (p.lower() if windows or s.get("fold") else p) == path]
             known.update(there)
             fit = [g for g in group if len(there) == 1 and same(dst[there[0]], g[0])]
             if len(fit) != 1:
@@ -324,15 +368,20 @@ def grade(a):
         for path, e in dst.items():
             if path.endswith(".tacpart"):
                 n["left"] += 1
-                if s.get("kill"):
+                lines_about = [x for x in text.splitlines() if path.rsplit("/", 1)[-1] in x]
+                if s.get("kill") and (a.phase == 1 or path in earlier[sid]["dst"]):
                     n["left_killed"] += 1
-                elif path.rsplit("/", 1)[-1] not in text:
+                elif not lines_about:
                     bad("left_untold", path, "a leftover")
+                elif a.phase == 2 and all("다시 연결하면 지웁니다" in x for x in lines_about):
+                    bad("left_untold", path, "it should have been deleted by now")
             elif path not in known:
                 bad("extra", path, e["kind"])
         # and the source
         for it in items:
             e = src.get(it["path"])
+            if it.get("later") and not (e and e["sha256"] != it["sha256"]):
+                raise SystemExit(f"{sid}: {it['path']} was not changed. That is not a pass")
             if it["kind"] == "file" and not it.get("later") and not (e and (e.get("error") or e.get("sha256") == it["sha256"])):
                 bad("damaged", it["path"], "the source itself")
         extra = [p for p in src if p not in {it["path"] for it in items}]
@@ -342,6 +391,10 @@ def grade(a):
             bad("silent", "(transfer)", "it never said how it ended")
         by_step[sid] = dict(n)
         total.update(n)
+    for side, d in disks.items():
+        for x in d["stray"]:
+            total["extra"] += 1
+            notes.append(f"{side}: {COUNTS['extra']}: {x!a} (outside of every transfer)")
     marks = {"phase": a.phase, "seed": key["seed"], "local": key["local"], "files": sum(total[k] for k in ("right", "told", "refused", "silent", "changed")),
              "total": {k: total[k] for k in COUNTS}, "steps": by_step, "notes": notes}  # fmt: skip
     json.dump(marks, open(a.out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)

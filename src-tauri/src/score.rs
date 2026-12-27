@@ -49,6 +49,8 @@ struct Step {
     touch: Option<Touch>,
     /// files that another program keeps open
     lock: Vec<String>,
+    /// the same for files that are there already and are to be replaced
+    lock_target: Vec<String>,
     /// once more, undisturbed, after the first result was marked
     again: bool,
 }
@@ -166,7 +168,8 @@ async fn run(st: &Arc<AppState>, plan: &Plan, s: &Step, phase: u32, said: &Said)
     };
     let (from, to, slash) = if s.direction == "upload" { (at("local", "src"), at("server", "dst"), sep) } else { (at("server", "src"), at("local", "dst"), '/') };
     let items = s.tops.iter().map(|t| TransferItem { src: format!("{from}{slash}{t}"), dest_dir: to.clone(), overwrite: s.overwrite || !first });
-    let _locks: Vec<_> = s.lock.iter().map(|p| locked(&format!("{from}{sep}{}", p.replace('/', std::path::MAIN_SEPARATOR_STR)))).collect();
+    let open = |base: &str, p: &String| locked(&format!("{base}{sep}{}", p.replace('/', std::path::MAIN_SEPARATOR_STR)));
+    let _locks: Vec<_> = s.lock.iter().map(|p| open(&from, p)).chain(s.lock_target.iter().map(|p| open(&to, p))).collect();
 
     // the trouble comes from outside, at a byte that was written down before
     let start = l.bytes.load(Ordering::SeqCst);
@@ -181,6 +184,7 @@ async fn run(st: &Arc<AppState>, plan: &Plan, s: &Step, phase: u32, said: &Said)
             if ended.load(Ordering::SeqCst) {
                 return;
             }
+            said.write(&s.id, 1, serde_json::json!({ "type": "trouble", "begins": true }));
             if s.cut.is_some() {
                 cut.store(true, Ordering::SeqCst);
             } else if s.cancel.is_some() {

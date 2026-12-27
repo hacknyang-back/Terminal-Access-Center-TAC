@@ -3,6 +3,8 @@ mod charset;
 mod e2e;
 mod import;
 mod remote;
+#[cfg(test)]
+mod score;
 mod secret;
 mod sftp;
 mod ssh;

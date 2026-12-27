@@ -810,7 +810,10 @@ async fn tell(s: &Story) -> (Vec<String>, BTreeSet<String>) {
     for (e, r) in said.iter().zip(&ended) {
         let ok = e.lock().iter().filter(|e| e["type"] == "finished").map(|e| e["ok"] == true).collect::<Vec<_>>();
         if let Some(r) = r {
-            if ok != [r.is_ok()] {
+            // The tab was gone before the transfer began. Then there is no event at all, and the window shows the refusal
+            // itself (SftpView.tsx, `run`).
+            let never_began = e.lock().is_empty() && matches!(r, Err(m) if m.starts_with("NOT_CONNECTED")) && world.lock().happened.contains("Close");
+            if ok != [r.is_ok()] && !never_began {
                 wrong.push(format!("R1: it ended with {r:?}, but said {ok:?}"));
             }
             if r.is_ok() && e.lock().iter().any(|e| e["type"] == "failed") {

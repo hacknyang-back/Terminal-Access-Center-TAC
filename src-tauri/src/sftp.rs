@@ -12,7 +12,7 @@ use russh::ChannelMsg;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -659,6 +659,8 @@ struct Job {
     size: u64,
     is_dir: bool,
     overwrite: bool,
+    /// Nothing had this name when the transfer began. What turns up later was in no question to the user.
+    new: bool,
     /// The time of the last change to the file on the server, and when the server said so (see `receive`).
     seen: Option<(Option<u32>, Instant)>,
 }
@@ -809,6 +811,7 @@ pub async fn transfer(
         // 2) run
         let mut up = Uploads { r: &c.r, server: &c.server, conns: &state.sftp, stop: &stop, folders: HashMap::new(), start: Vec::new(), shell: Shell::Ssh(&c), consent: &c.consent };
         if upload {
+            up.what_is_new(&mut jobs).await?;
             for it in &items {
                 let dir = parent(&rjoin(&it.dest_dir, "x")).to_string();
                 if !up.folders.contains_key(&dir) {
@@ -880,7 +883,9 @@ pub async fn transfer(
         for tmp in leftover {
             tmp.remove(&c.r, &ch).await;
         }
-        let lost = std::mem::take(&mut *c.r.lost.lock());
+        let mut lost = std::mem::take(&mut *c.r.lost.lock());
+        // the connection before may have given up on its own only after this one was there
+        lost.extend(orphans.lock().remove(&c.account).unwrap_or_default());
         for p in lost {
             match c.r.remove_file(&p).await {
                 Ok(()) => {}
@@ -939,7 +944,7 @@ fn plan_local(it: &TransferItem, jobs: &mut Vec<Job>, failures: &mut Vec<Failure
         };
         if md.file_type().is_symlink() {
             match exact(&p).metadata() {
-                Ok(t) if t.is_file() => jobs.push(Job { src: file, dest, size: t.len(), is_dir: false, overwrite, seen: None }),
+                Ok(t) if t.is_file() => jobs.push(Job { src: file, dest, size: t.len(), is_dir: false, overwrite, new: false, seen: None }),
                 t => {
                     let _ = ev.send(TransferEvent::Skipped { file, reason: link_reason(t.is_ok()).into() });
                 }
@@ -953,7 +958,7 @@ fn plan_local(it: &TransferItem, jobs: &mut Vec<Job>, failures: &mut Vec<Failure
                     continue;
                 }
             };
-            jobs.push(Job { src: file, dest: dest.clone(), size: 0, is_dir: true, overwrite, seen: None });
+            jobs.push(Job { src: file, dest: dest.clone(), size: 0, is_dir: true, overwrite, new: false, seen: None });
             children.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
             for e in children {
                 match e.file_name().to_str() {
@@ -967,7 +972,7 @@ fn plan_local(it: &TransferItem, jobs: &mut Vec<Job>, failures: &mut Vec<Failure
                 }
             }
         } else {
-            jobs.push(Job { src: file, dest, size: md.len(), is_dir: false, overwrite, seen: None });
+            jobs.push(Job { src: file, dest, size: md.len(), is_dir: false, overwrite, new: false, seen: None });
         }
     }
 }
@@ -1009,7 +1014,7 @@ async fn plan_remote(
             match stop.or(async { r.stat(&p).await.map_err(|e| map_err(&p, e)) }).await {
                 Err(e) if is_final(&e) => return Err(e),
                 Ok(t) if t.file_type().is_file() => {
-                    jobs.push(Job { src: p, dest: dest.to_string_lossy().into(), size: t.size.unwrap_or(0), is_dir: false, overwrite, seen: Some((t.mtime, Instant::now())) })
+                    jobs.push(Job { src: p, new: exact(&dest).symlink_metadata().is_err(), dest: dest.to_string_lossy().into(), size: t.size.unwrap_or(0), is_dir: false, overwrite, seen: Some((t.mtime, Instant::now())) })
                 }
                 t => {
                     let _ = ev.send(TransferEvent::Skipped { file: p, reason: link_reason(t.is_ok()).into() });
@@ -1025,7 +1030,7 @@ async fn plan_remote(
                     continue;
                 }
             };
-            jobs.push(Job { src: p.clone(), dest: dest.to_string_lossy().into(), size: 0, is_dir: true, overwrite, seen: None });
+            jobs.push(Job { src: p.clone(), dest: dest.to_string_lossy().into(), size: 0, is_dir: true, overwrite, new: false, seen: None });
             let mut kids = Vec::new();
             for (n, _) in rd {
                 match safe_local_name(&n) {
@@ -1037,7 +1042,7 @@ async fn plan_remote(
             kids.sort_by(|a, b| b.0.cmp(&a.0));
             stack.extend(kids);
         } else if ft.is_file() {
-            jobs.push(Job { src: p, dest: dest.to_string_lossy().into(), size: lmd.size.unwrap_or(0), is_dir: false, overwrite, seen: Some((lmd.mtime, Instant::now())) });
+            jobs.push(Job { src: p, new: exact(&dest).symlink_metadata().is_err(), dest: dest.to_string_lossy().into(), size: lmd.size.unwrap_or(0), is_dir: false, overwrite, seen: Some((lmd.mtime, Instant::now())) });
         } else {
             let _ = ev.send(TransferEvent::Skipped { file: p, reason: "일반 파일이 아님".into() });
         }
@@ -1082,6 +1087,11 @@ fn conflict(j: &Job, there: &Existing) -> Option<CmdError> {
 fn skip_existing(j: &Job, pr: &mut Progress<'_>) {
     pr.done += j.size;
     let _ = pr.ch.send(TransferEvent::Skipped { file: j.dest.clone(), reason: "이미 있음".into() });
+}
+
+/// Another program made a file of this name after the user was asked. It is left alone.
+fn turned_up(op: &str) -> CmdError {
+    CmdError::new("EXISTS", format!("{op}: 옮기는 사이에 같은 이름이 생겼습니다. 덮어쓰지 않았습니다"))
 }
 
 /// The path as a server may see it that tells neither upper from lower case nor the two ways to write Korean (macOS
@@ -1212,6 +1222,32 @@ impl Uploads<'_> {
         self.folders.retain(|p, _| start.contains(p) || holds(p));
     }
 
+    /// Whoever agrees to replace a folder agrees to replace what is in it at that time. The names on top were in the
+    /// question themselves. A folder that cannot be listed counts as before: everything in it may be replaced.
+    async fn what_is_new(&self, jobs: &mut [Job]) -> CmdResult<()> {
+        let mut known: HashMap<String, Option<HashSet<PathBuf>>> = HashMap::new();
+        for j in jobs.iter_mut().filter(|j| j.overwrite) {
+            let name = folded(j.dest.rsplit('/').next().unwrap_or(""));
+            // servers have more ways to write other letters (é), and a name that only looks new must not count as new
+            let sure = name.to_string_lossy().chars().all(|c| c.is_ascii() || ('가'..='힣').contains(&c));
+            j.new = sure && known.get(parent(&j.dest)).is_some_and(|l| l.as_ref().is_some_and(|l| !l.contains(&name)));
+            if j.is_dir {
+                let list = if j.new {
+                    Some(HashSet::new())
+                } else {
+                    match self.stop.or(async { Ok(self.r.list(&j.dest).await) }).await? {
+                        Ok(l) => Some(l.iter().map(|(n, _)| folded(n)).collect()),
+                        Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => Some(HashSet::new()),
+                        Err(SftpError::Status(_)) => None,
+                        Err(e) => return Err(map_err(&format!("폴더 읽기 {}", j.dest), e)),
+                    }
+                };
+                known.insert(j.dest.clone(), list);
+            }
+        }
+        Ok(())
+    }
+
     async fn job(&mut self, j: &Job, pr: &mut Progress<'_>) -> CmdResult<()> {
         let op = format!("{} {}", if j.is_dir { "폴더 만들기" } else { "업로드" }, j.dest);
         let folder = self.folders.get(parent(&j.dest)).cloned().ok_or_else(|| CmdError::new("NOT_FOUND", format!("{op}: 폴더가 없습니다")))?;
@@ -1224,10 +1260,8 @@ impl Uploads<'_> {
             (Ok(_), _) => Existing::File,
             // One question was refused, but the other answer says that something is there.
             (Err(_), Ok(l)) if !is_link(l) => if l.file_type().is_dir() { Existing::Dir } else { Existing::File },
-            // "You may not know" is not "there is nothing": the user was not asked about replacing it
-            (Err(SftpError::Status(s)), _) if s.status_code == StatusCode::PermissionDenied => {
-                return Err(CmdError::new("PERMISSION_DENIED", format!("{op}: 같은 이름이 이미 있는지 서버가 알려 주지 않습니다(권한 없음)")));
-            }
+            // Or "you may not know", as on a server that only takes files. Then the file gets its name in a way that
+            // fails if there is one already.
             (Err(_), _) => Existing::None,
         };
         if let Some(e) = conflict(j, &there) {
@@ -1250,6 +1284,9 @@ impl Uploads<'_> {
             if !j.overwrite {
                 skip_existing(j, pr);
                 return Ok(());
+            }
+            if j.new {
+                return Err(turned_up(&op));
             }
         }
         let to = self.stop.or(real_dest(self.r, folder, name, stat.ok(), link)).await?;
@@ -1429,8 +1466,12 @@ impl Uploads<'_> {
                         md => md,
                     };
                     match there {
-                        Ok(_) => return Err(CmdError::new("EXISTS", format!("{op}: 올리는 사이에 같은 이름이 생겼습니다"))),
+                        Ok(_) => return Err(turned_up(&op)),
                         Err(SftpError::Status(s)) if s.status_code != StatusCode::PermissionDenied => {}
+                        Err(SftpError::Status(_)) => {
+                            let text = format!("{op}: 같은 이름이 이미 있는지 서버가 알려 주지 않고, 새 파일에 그 이름을 주는 것도 거절했습니다 ({e})");
+                            return Err(CmdError::new("PERMISSION_DENIED", text));
+                        }
                         Err(e) => return Err(err(e)),
                     }
                     // some file systems cannot do it the careful way
@@ -2049,6 +2090,9 @@ async fn download_job(r: &Remote, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'_
             skip_existing(j, pr);
             return Ok(());
         }
+        if j.new {
+            return Err(turned_up(&format!("다운로드 {}", j.src)));
+        }
     }
     download_file(r, j, stop, pr).await?;
     pr.landed.insert(place(&j.dest), j.src.clone());
@@ -2234,6 +2278,8 @@ async fn receive(src: &mut Reader, dst: &mut tokio::fs::File, disk_too: &mut Flu
     let disk = |e: std::io::Error| write_err(&j.dest, e);
     let done = pr.done;
     let (mut last, mut seen): (Option<Passed>, _) = (None, j.seen);
+    // The kernel makes these up while they are read: they are new every time, and the size says nothing (0 or 4096).
+    let made_up = ["/proc/", "/sys/"].iter().any(|d| j.src.starts_with(d));
     for _ in 0..PASSES {
         pr.done = done;
         src.seek(0);
@@ -2277,13 +2323,13 @@ async fn receive(src: &mut Reader, dst: &mut tokio::fs::File, disk_too: &mut Flu
         dst.flush().await.map_err(disk)?;
         let got = meter.now();
         let short = size.or(Some(j.size).filter(|_| before.size.is_none())).is_some_and(|s| got.size < s);
-        if (before.size, before.mtime) == (after.size, after.mtime) {
-            // the kernel says 4096 for every file in /sys
-            if short && !["/proc/", "/sys/"].iter().any(|d| j.src.starts_with(d)) {
+        if (before.size, before.mtime) == (after.size, after.mtime) || made_up {
+            if short && !made_up {
                 let size = size.unwrap_or(j.size);
                 return Err(CmdError::new("INCOMPLETE", format!("{op}: 서버가 파일을 끝까지 보내지 않았습니다({size} 바이트 가운데 {} 바이트). 있던 파일은 그대로입니다", got.size)));
             }
-            if settled {
+            // "empty": either it is, or its content is made up as well, and then no two readings need to agree
+            if settled || made_up || after.size == Some(0) {
                 dst.set_len(got.size).await.map_err(disk)?;
                 return Ok(got.size);
             }
@@ -2291,7 +2337,7 @@ async fn receive(src: &mut Reader, dst: &mut tokio::fs::File, disk_too: &mut Flu
         if let Some(l) = last.filter(|l| meter.at_mark == Some(*l)) {
             // between the two readings all of this was in the file at the same time
             dst.set_len(l.size).await.map_err(disk)?;
-            if after.size.is_none_or(|now| now != l.size) {
+            if after.size.is_some_and(|now| now > l.size) {
                 let _ = pr.ch.send(TransferEvent::Note { file: j.dest.clone(), text: GREW.into() });
             }
             return Ok(l.size);
@@ -2348,34 +2394,42 @@ async fn download_file(r: &Remote, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'
     let src = stop.or(async { r.open(&j.src, OpenFlags::READ, None).await.map_err(|e| map_err(&op, e)) }).await?;
     let mut src = r.reader(src);
     let (dest, tmp) = (exact(&j.dest), exact(new_part_name(&j.dest, std::path::MAIN_SEPARATOR)));
-    let replaces = j.overwrite && dest.symlink_metadata().is_ok();
+    let replaces = j.overwrite && !j.new && dest.symlink_metadata().is_ok();
     let mut dst = tokio::fs::File::create_new(&tmp).await.map_err(|e| map_err(&j.dest, e))?;
     let mut disk_too = Flusher { path: tmp.clone(), upto: 0, running: None };
     let note = |text: String| drop(pr.ch.send(TransferEvent::Note { file: j.dest.clone(), text }));
     // before there is anything in it: no program finds the file without the mark, and nobody opens it who may not open
     // the old one
+    if mark_as_foreign(&tmp).is_err() && !std::mem::replace(&mut pr.unmarked, true) {
+        note("이 드라이브(FAT, exFAT 등)에는 인터넷에서 받은 파일이라는 표시를 남길 수 없습니다. Windows가 경고하지 않으니 실행 파일은 출처를 확인하고 여세요".into());
+    }
     if replaces {
+        // the last step before the content: with these rights it may not be possible to write the mark any more
         if let Err(e) = local::same_rights(&dest, &tmp) {
             note(format!("있던 파일의 접근 권한을 새 파일로 옮기지 못했습니다. 이 폴더의 권한을 따릅니다 ({e})"));
         }
     }
-    if mark_as_foreign(&tmp).is_err() && !std::mem::replace(&mut pr.unmarked, true) {
-        note("이 드라이브(FAT, exFAT 등)에는 인터넷에서 받은 파일이라는 표시를 남길 수 없습니다. Windows가 경고하지 않으니 실행 파일은 출처를 확인하고 여세요".into());
+    let mut got = stop.or(receive(&mut src, &mut dst, &mut disk_too, j, &op, pr, stop)).await;
+    let dst = dst.into_std().await;
+    // The new name must not be on the disk before the content is, or a power cut leaves an empty file. For small new
+    // files that would cost more than it is worth: they are fetched again. Unless the drive is another computer: that
+    // may only now say that it has no room left.
+    // Nothing gives up on this, not even a cancelled transfer: the file cannot be closed before the disk has answered.
+    disk_too.wait().await;
+    if let Ok(size) = got {
+        if replaces || size > 1024 * 1024 || local::far(&dest) {
+            let on_disk = tokio::task::spawn_blocking(move || local::on_disk(&dst)).await.unwrap_or_else(|e| Err(std::io::Error::other(e)));
+            got = match on_disk {
+                _ if stop.requested() => Err(cancelled()),
+                Err(e) => Err(write_err(&j.dest, e)),
+                Ok(()) => Ok(size),
+            };
+        } else {
+            drop(dst); // closed now, not at some time: Windows does not rename open files
+        }
+    } else {
+        drop(dst);
     }
-    let got = stop
-        .or(async {
-            let size = receive(&mut src, &mut dst, &mut disk_too, j, &op, pr, stop).await?;
-            // The new name must not be on the disk before the content is, or a power cut leaves an empty file. For
-            // small new files that would cost more than it is worth: they are fetched again. Unless the drive is another
-            // computer: that may only now say that it has no room left.
-            if replaces || size > 1024 * 1024 || local::far(&dest) {
-                disk_too.wait().await;
-                dst.sync_all().await.map_err(|e| write_err(&j.dest, e))?;
-            }
-            Ok(size)
-        })
-        .await;
-    drop(dst.into_std().await); // closed now, not at some time: Windows does not rename open files
     drop(src); // closes the remote handle without waiting for the reply
     let (from, to) = (tmp.clone(), dest.clone());
     let put = match got {
@@ -2383,7 +2437,7 @@ async fn download_file(r: &Remote, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'
         // that one, not even if the user agreed to replace what was there. If it fails, the old file is still there.
         Ok(size) => match tokio::task::spawn_blocking(move || if from.metadata()?.len() == size { local::put(&from, &to, replaces) } else { Err(std::io::ErrorKind::WriteZero.into()) }).await {
             Ok(Ok(())) => Ok(size),
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(CmdError::new("EXISTS", format!("{op}: 내려받는 사이에 같은 이름이 생겼습니다"))),
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(turned_up(&op)),
             Ok(Err(e)) => Err(map_err(&format!("저장 {}", j.dest), e)),
             Err(e) => Err(map_err(&format!("저장 {}", j.dest), e)),
         },
@@ -2532,6 +2586,8 @@ mod other_servers {
         fixed_mode: Option<u32>,
         /// somebody deletes the temporary file at the end
         loses_part: bool,
+        /// nobody may know what is there: it only takes files
+        only_takes: bool,
         /// nobody may look at a temporary file
         hides_part: bool,
         /// nor make one
@@ -2919,7 +2975,7 @@ mod other_servers {
         }
         async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, StatusCode> {
             let path = self.path(path);
-            if self.h.hides_part && path.ends_with(".tacpart") {
+            if self.h.only_takes && path != "/" || self.h.hides_part && path.ends_with(".tacpart") {
                 return Err(StatusCode::PermissionDenied);
             }
             self.attrs(id, &path, true)
@@ -2928,6 +2984,9 @@ mod other_servers {
             let path = self.path(path);
             if self.h.no_lstat {
                 return Err(StatusCode::OpUnsupported);
+            }
+            if self.h.only_takes && !matches!(&path[..], "/" | "/.") {
+                return Err(StatusCode::PermissionDenied);
             }
             self.attrs(id, if path == "/." { "/" } else { &path }, false) // the top has this name as well
         }
@@ -3164,6 +3223,50 @@ mod other_servers {
         run_all(h, start, &vec![(dest, is_dir); times]).await
     }
 
+    /// A letter box: new files go in, but nobody hears what is there. A file that is there stays as it is.
+    #[tokio::test]
+    async fn a_server_that_only_takes_files() {
+        for (posix, links) in [(false, false), (true, false), (true, true)] {
+            let h = Habits { only_takes: true, posix, links, ..Default::default() };
+            let (r, files, _) = run_all(h, &[], &[("/f", false)]).await;
+            r.unwrap();
+            assert_eq!(files["/f"].data, b"new");
+            let (r, files, _) = run_all(h, &[("/f", node(FILE | 0o644, ME, "old"))], &[("/f", false)]).await;
+            assert_eq!(r.unwrap_err().code, "PERMISSION_DENIED");
+            assert_eq!(files["/f"].data, b"old");
+        }
+    }
+
+    /// The user agreed to replace a folder. What is saved into it while other files are on their way is not part of that.
+    #[tokio::test]
+    async fn a_file_that_turned_up_after_the_question() {
+        let start = [("/d", node(DIR | 0o755, ME, "")), ("/d/a", node(FILE | 0o644, ME, "old")), ("/d/한", node(FILE | 0o644, ME, "old"))];
+        let files: Files = Arc::new(PMutex::new(start.iter().map(|(p, n)| (p.to_string(), n.clone())).collect()));
+        let (here, there) = tokio::io::duplex(1 << 20);
+        russh_sftp::server::run(there, server(&files, Habits::default(), &Log::default())).await;
+        let r = Remote::new(here, 10, Charset::Utf8).await.unwrap();
+        let src = std::env::temp_dir().join(format!("tac-up-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&src, "new").unwrap();
+        let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
+        let (ch, mut leftover) = (Channel::new(|_| Ok(())), Vec::new());
+        let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
+        let (conns, stop) = (SftpConns::default(), Stop { cancel: &cancel, closing: &closing });
+        let consent = consent(&Log::default(), || "ok");
+        let folders = HashMap::from([("/".to_string(), Arc::new(r.folder("/").await.unwrap()))]);
+        let mut up = Uploads { r: &r, server: "", conns: &conns, stop: &stop, folders, start: vec![], shell: Shell::Says(Box::new(|_| Acl::No)), consent: &consent };
+        let job = |dest: &str, is_dir| Job { src: src.to_string_lossy().into(), dest: dest.into(), size: 3, is_dir, overwrite: true, new: false, seen: None };
+        let mut jobs = vec![job("/d", true), job("/d/A", false), job("/d/a", false), job("/d/b", false), job("/d/n", true), job("/d/n/x", false), job("/d/é", false), job("/d/한", false)];
+        up.what_is_new(&mut jobs).await.unwrap();
+        // "A" may be the "a" that is there, and "é" may be there in another way of writing
+        assert_eq!(jobs.iter().filter(|j| j.new).map(|j| &j.dest[..]).collect::<Vec<_>>(), ["/d/b", "/d/n", "/d/n/x"]);
+        files.lock().insert("/d/b".into(), node(FILE | 0o644, ME, "theirs"));
+        up.job(&jobs[0], &mut pr).await.unwrap();
+        up.job(&jobs[2], &mut pr).await.unwrap();
+        assert_eq!(up.job(&jobs[3], &mut pr).await.unwrap_err().code, "EXISTS");
+        assert_eq!((&files.lock()["/d/a"].data[..], &files.lock()["/d/b"].data[..]), (&b"new"[..], &b"theirs"[..]));
+        std::fs::remove_file(src).unwrap();
+    }
+
     /// On such a server the second file would take the place of the first, and both would be "done".
     #[tokio::test]
     async fn two_names_that_are_one_on_the_server() {
@@ -3222,7 +3325,7 @@ mod other_servers {
             let (here, there) = tokio::io::duplex(1 << 20);
             russh_sftp::server::run(there, Busy(now, 0)).await;
             let r = Remote::new(here, 10, Charset::Utf8).await.unwrap();
-            let j = Job { src: "/f".into(), dest: dir.join("f").to_string_lossy().into(), size: 4, is_dir: false, overwrite: false, seen };
+            let j = Job { src: "/f".into(), dest: dir.join("f").to_string_lossy().into(), size: 4, is_dir: false, overwrite: false, new: false, seen };
             let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
             let (ch, mut leftover) = (Channel::new(|_| Ok(())), Vec::new());
             let mut pr = Progress { ch: &ch, total: 4, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
@@ -3279,7 +3382,7 @@ mod other_servers {
                 let mut up = Uploads { r: &remote, server: "", conns: &conns, stop: &stop, folders, start: vec![], shell, consent: &consent };
                 let mut r = Ok(());
                 for (dest, is_dir) in jobs {
-                    let j = Job { src: src.to_string_lossy().into(), dest: dest.to_string(), size: 3, is_dir: *is_dir, overwrite: true, seen: None };
+                    let j = Job { src: src.to_string_lossy().into(), dest: dest.to_string(), size: 3, is_dir: *is_dir, overwrite: true, new: false, seen: None };
                     r = r.and(up.job(&j, &mut pr).await);
                     for l in std::mem::take(pr.leftover) {
                         l.remove(&remote, &ch).await; // as `transfer` does
@@ -3612,7 +3715,7 @@ mod other_servers {
             let (here, there) = tokio::io::duplex(1 << 20);
             russh_sftp::server::run(there, Meanwhile(dest.clone())).await;
             let r = Remote::new(here, 10, Charset::Utf8).await.unwrap();
-            let j = Job { src: "/f".into(), dest: dest.clone(), size: 3, is_dir: false, overwrite, seen: None };
+            let j = Job { src: "/f".into(), dest: dest.clone(), size: 3, is_dir: false, overwrite, new: false, seen: None };
             let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
             let ch = Channel::new(|_| Ok(()));
             let mut leftover = Vec::new();
@@ -3624,6 +3727,33 @@ mod other_servers {
             if cfg!(windows) {
                 assert!(std::fs::read_to_string(format!("{dest}:Zone.Identifier")).is_err(), "the file of the other program is left as it is");
             }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Agreeing to replace a folder is not agreeing to replace what somebody saves into it afterwards. And who could not
+    /// read the old file must not read the new one.
+    #[tokio::test]
+    async fn a_download_over_a_file() {
+        for new in [true, false] {
+            let dir = std::env::temp_dir().join(format!("tac-down-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let dest = dir.join("f");
+            std::fs::write(&dest, "theirs").unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&dest, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+            let (here, there) = tokio::io::duplex(1 << 20);
+            russh_sftp::server::run(there, Paths).await;
+            let r = Remote::new(here, 10, Charset::Utf8).await.unwrap();
+            let j = Job { src: "/f".into(), dest: dest.to_string_lossy().into(), size: 2, is_dir: false, overwrite: true, new, seen: None };
+            let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
+            let (ch, mut leftover) = (Channel::new(|_| Ok(())), Vec::new());
+            let mut pr = Progress { ch: &ch, total: 2, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
+            let got = download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await;
+            assert_eq!(got.err().map(|e| e.code), new.then_some("EXISTS"));
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), if new { "theirs" } else { "/f" });
+            #[cfg(unix)]
+            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&dest.metadata().unwrap().permissions()) & 0o777, 0o600);
             std::fs::remove_dir_all(dir).unwrap();
         }
     }
@@ -3672,7 +3802,7 @@ mod other_servers {
                 let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
                 let mut got = Vec::new();
                 for src in [first, second] {
-                    let j = Job { src: src.into(), dest: dest(src), size: 3, is_dir: false, overwrite, seen: None };
+                    let j = Job { src: src.into(), dest: dest(src), size: 3, is_dir: false, overwrite, new: false, seen: None };
                     got.push(download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await);
                 }
                 let what = format!("{first} {second} old={old} overwrite={overwrite}");
@@ -3709,7 +3839,7 @@ mod other_servers {
         let (ch, mut leftover) = (Channel::new(|_| Ok(())), Vec::new());
         let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
         for n in ["a", "b"] {
-            let j = Job { src: format!("/{n}"), dest: dir.join(n).to_string_lossy().into(), size: 2, is_dir: false, overwrite: true, seen: None };
+            let j = Job { src: format!("/{n}"), dest: dir.join(n).to_string_lossy().into(), size: 2, is_dir: false, overwrite: true, new: false, seen: None };
             download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await.map_err(|e| e.message).unwrap();
         }
         assert_eq!(["a", "b"].map(|n| std::fs::read_to_string(dir.join(n)).unwrap()), ["/a", "/b"]);
@@ -3738,7 +3868,7 @@ mod other_servers {
         let mut pr = Progress { ch: &ch, total: 0, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: true, landed: HashMap::new() };
         for src in ["/d", "/d/a:b", "/d/c", "/d/a?b"] {
             let dest = src.split('/').skip(2).fold(dir.clone(), |d, n| d.join(safe_local_name(n).unwrap()));
-            let j = Job { src: src.into(), dest: dest.to_string_lossy().into(), size: 0, is_dir: true, overwrite: false, seen: None };
+            let j = Job { src: src.into(), dest: dest.to_string_lossy().into(), size: 0, is_dir: true, overwrite: false, new: false, seen: None };
             download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await.unwrap();
         }
         assert_eq!(*notes.lock(), ["/d/a?b"]);

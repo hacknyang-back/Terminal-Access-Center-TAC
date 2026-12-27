@@ -1805,6 +1805,13 @@ async fn e2e_34_same_names_and_a_link_to_the_top() {
     let (_, ev) = xfer(&st, "s", "5", "download", &format!("{d}/mix"), &path("got"), false).await;
     let failed: Vec<_> = ev.iter().filter(|e| e["type"] == "failed").map(|e| e["file"].clone()).collect();
     assert_eq!(failed, [format!("{d}/mix/a:b"), format!("{d}/mix/a?b")]);
+    // files that the kernel makes up: new every time, and without a size that means anything
+    for f in ["/proc/uptime", "/proc/meminfo", "/proc/version", "/sys/kernel/uevent_seqnum"] {
+        let (r, ev) = xfer(&st, "s", "6", "download", f, &path("got"), false).await;
+        r.unwrap_or_else(|e| panic!("{f}: {e}"));
+        assert!(!ev.iter().any(|e| e["type"] == "note"), "{f}: {ev:?}");
+        assert!(std::fs::metadata(local.join("got").join(f.rsplit('/').next().unwrap())).unwrap().len() > 0, "{f}");
+    }
     // an ordinary user may not write to "/": it has to fail, and not end up in the home folder
     sh(&format!("ln -s / '{d}/up'"));
     let before = names(&st, "s", &home).await;

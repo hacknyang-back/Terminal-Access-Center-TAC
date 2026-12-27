@@ -1376,6 +1376,41 @@ mod flow_tests {
         std::fs::remove_dir_all(&st.store.data_dir).ok();
     }
 
+    /// Another key than last time, or no way to know: never without the user.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn another_host_key_is_never_taken_in_silence() {
+        let (st, server) = (crate::e2e::state(), testserver::start(0).await);
+        let open = |answer: Option<bool>| {
+            let asked = Arc::new(PMutex::new(Vec::new()));
+            let (prompts, log, st) = (st.prompts.clone(), asked.clone(), st.clone());
+            let on_event = Channel::new(move |b| {
+                if let InvokeResponseBody::Json(s) = b {
+                    let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+                    if v["type"] == "hostKey" {
+                        log.lock().push(v["status"].as_str().unwrap().to_string());
+                        prompts.answer(v["requestId"].as_str().unwrap(), answer.expect("nobody should be asked"));
+                    }
+                }
+                Ok(())
+            });
+            let req = serde_json::json!({ "host": "127.0.0.1", "port": server.port, "username": "u", "auth": "password", "password": "p" });
+            async move {
+                let r = open_pane(&st, "p".into(), 1, serde_json::from_value(req).unwrap(), 80, 24, Channel::new(|_| Ok(())), on_event).await;
+                close_pane(&st, "p").await;
+                let asked = asked.lock().clone();
+                (r.is_ok(), asked)
+            }
+        };
+        assert_eq!(open(Some(true)).await, (true, vec!["new".into()]));
+        assert_eq!(open(None).await, (true, vec![]));
+        st.store.trust_host("127.0.0.1", server.port, "ssh-ed25519", "SHA256:other").unwrap();
+        assert_eq!(open(Some(false)).await, (false, vec!["changed".into()]));
+        assert_eq!(st.store.known_host("127.0.0.1", server.port).unwrap().unwrap().fingerprint, "SHA256:other");
+        st.store.break_known_hosts();
+        assert_eq!(open(None).await, (false, vec![]));
+        std::fs::remove_dir_all(&st.store.data_dir).ok();
+    }
+
     /// The limit is about messages as well: each one costs far more than the byte in it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn output_byte_by_byte_waits_for_the_screen_too() {

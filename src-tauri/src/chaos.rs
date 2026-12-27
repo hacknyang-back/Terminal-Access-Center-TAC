@@ -649,7 +649,8 @@ fn user(st: &Arc<AppState>, into: bool) -> Channel<PaneEvent> {
 
 async fn tab(st: &Arc<AppState>, id: &str, l: &Line, into: bool) -> Result<(), String> {
     let req = serde_json::json!({ "host": "127.0.0.1", "port": l.port, "username": "u", "auth": "password", "password": "p" });
-    sftp::open(st, id.into(), serde_json::from_value(req).unwrap(), None, user(st, into)).await.map(drop).map_err(|e| e.to_string())
+    let open = sftp::open(st, id.into(), serde_json::from_value(req).unwrap(), None, user(st, into));
+    tokio::time::timeout(Duration::from_secs(20), open).await.map_err(|_| "it hangs".to_string())?.map(drop).map_err(|e| e.to_string())
 }
 
 /// What is wrong, in words. Empty: every rule was kept.
@@ -836,7 +837,7 @@ async fn tell(s: &Story) -> (Vec<String>, BTreeSet<String>) {
             }
         }
     }
-    sftp::close(&st, "again").await;
+    let _ = tokio::time::timeout(Duration::from_secs(20), sftp::close(&st, "again")).await;
     let happened = world.lock().happened.clone();
     let _ = std::fs::remove_dir_all(&root);
     (wrong, happened)
@@ -867,7 +868,7 @@ fn files_in(root: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 /// The same trouble with less of everything, as long as it still goes wrong.
-async fn shorten(mut s: Story) -> Story {
+async fn shorten(mut s: Story, until: Instant) -> Story {
     let breaks = async |s: &Story| {
         for _ in 0..3 {
             if !tell(s).await.0.is_empty() {
@@ -915,6 +916,9 @@ async fn shorten(mut s: Story) -> Story {
         }
         let mut better = None;
         for t in tries {
+            if Instant::now() > until {
+                return s;
+            }
             if breaks(&t).await {
                 better = Some(t);
                 break;
@@ -955,6 +959,7 @@ async fn chaos_old_stories() {
 async fn chaos_new_stories() {
     let number = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let (minutes, first) = (number("TAC_CHAOS_MINUTES", 0), number("TAC_CHAOS_SEED", 1));
+    let started = Instant::now();
     let until = (minutes > 0).then(|| Instant::now() + Duration::from_secs(60 * minutes));
     let next = Arc::new(std::sync::atomic::AtomicU64::new(first));
     let (seen, broken) = (Arc::new(Mutex::new(BTreeMap::<String, usize>::new())), Arc::new(Mutex::new(Vec::new())));
@@ -987,7 +992,7 @@ async fn chaos_new_stories() {
         w.await.unwrap();
     }
     let seen = seen.lock().clone();
-    println!("[chaos] {seen:?}");
+    println!("[chaos] {seen:?} in {:.0} s", started.elapsed().as_secs_f64());
     // a test in which nothing goes wrong does not say anything
     for t in ["Cut", "Slow", "Refuse", "Cancel", "Close", "Kill", "Change", "Appears", "Loses", "Full", "Short", "Ends", "Long"] {
         assert!(seen.contains_key(t), "{t} never happened");
@@ -995,11 +1000,12 @@ async fn chaos_new_stories() {
     let broken = std::mem::take(&mut *broken.lock());
     let out = std::env::var("TAC_CHAOS_OUT").ok();
     let mut kinds = BTreeSet::new();
+    broken.iter().for_each(|(seed, _, wrong)| println!("[broken] seed {seed}: {wrong:?}"));
+    let until = Instant::now() + Duration::from_secs(600);
     for (seed, s, wrong) in &broken {
-        println!("[broken] seed {seed}: {wrong:?}");
         let kind = (s.upload, wrong[0].split("file").next().unwrap().to_string(), wrong[0].split(':').next_back().unwrap().replace(|c: char| c.is_ascii_digit(), ""));
         if kinds.len() < 12 && kinds.insert(kind) {
-            let short = shorten(s.clone()).await;
+            let short = shorten(s.clone(), until.min(Instant::now() + Duration::from_secs(120))).await;
             let text = serde_json::to_string_pretty(&short).unwrap();
             println!("[shortest] seed {seed}: {:?}\n{text}", tell(&short).await.0);
             if let Some(out) = &out {

@@ -79,6 +79,8 @@ class Key:
         it = {"step": self.sid, "side": self.src, "path": path, "kind": kind, "want": want, "dest": path if dest is None else dest, "mode": mode, **more}
         if kind == "file":
             it.update(self.blob(size))
+        elif kind == "link":
+            it["size"] = size
         self.items.append(it)
         return it
 

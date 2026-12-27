@@ -60,9 +60,14 @@ function processes(pid) {
 
 /** The page inside the window, over the debugging port of WebView2. */
 async function page(port) {
+  let seen = "";
   const target = await until("the window", async () => {
-    const list = await fetch(`http://127.0.0.1:${port}/json`).then((r) => r.json(), () => []);
+    const list = await fetch(`http://127.0.0.1:${port}/json`).then((r) => r.json(), (e) => ((seen = String(e.cause ?? e)), []));
+    if (list.length) seen = JSON.stringify(list);
     return list.find((t) => t.type === "page" && t.url.includes("tauri.localhost"));
+  }).catch((e) => {
+    const what = "Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'tac|webview' } | ForEach-Object { $_.CommandLine }";
+    throw new Error(`${e.message}\n${seen}\n${execFileSync("powershell", ["-NoProfile", "-Command", what], { encoding: "utf8" })}`);
   });
   const ws = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((ok, no) => Object.assign(ws, { onopen: ok, onerror: no }));

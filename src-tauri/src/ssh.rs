@@ -416,10 +416,10 @@ pub fn resolve(state: &AppState, req: &ConnectRequest) -> CmdResult<Resolved> {
                 if let Some(b) = pw {
                     match secret::unprotect_str(&b) {
                         Ok(p) => r.password = Some(p),
-                        Err(_) => {
-                            // e.g. portable copy on another PC: drop the useless blob and ask again
-                            let _ = state.store.clear_password(id);
-                        }
+                        // A portable copy on another PC, or Windows cannot do it at this moment (its keys are not
+                        // loaded yet, the profile is broken). Nobody can tell which, so what is stored stays: the user
+                        // is asked, and a new password that is saved takes its place.
+                        Err(_) => {}
                     }
                 }
             }

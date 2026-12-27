@@ -50,6 +50,8 @@ pub struct Remote {
     held: Mutex<HashMap<String, (Weak<OpenFile>, usize)>>,
     /// nobody else opens a folder while a new number is being looked for
     opening: tokio::sync::Mutex<()>,
+    /// files that TAC made for itself and could not delete, because the connection was gone
+    pub lost: Mutex<Vec<String>>,
 }
 
 impl Remote {
@@ -83,6 +85,7 @@ impl Remote {
             can_hold: Default::default(),
             held: Default::default(),
             opening: Default::default(),
+            lost: Default::default(),
         })
     }
 
@@ -639,15 +642,20 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// Waits until everything has arrived, on the disk if the server can tell.
-    pub async fn finish(mut self) -> SftpResult<()> {
+    /// Waits until everything has arrived, on the disk if the server can tell. Returns how long the file is there now,
+    /// if the server says so: some answer "written" to what they then lose.
+    pub async fn finish(mut self) -> SftpResult<Option<u64>> {
         while let Some(ack) = self.acks.pop_front() {
             ack.await?;
         }
-        if self.fsync {
-            self.file.raw.fsync(self.file.id()).await?;
+        let sync = async { if self.fsync { self.file.raw.fsync(self.file.id()).await.map(drop) } else { Ok(()) } };
+        let (synced, size) = tokio::join!(sync, self.file.stat());
+        synced?;
+        match size {
+            Ok(md) => Ok(md.size),
+            Err(SftpError::Status(_)) => Ok(None),
+            Err(e) => Err(e),
         }
-        Ok(())
     }
 }
 
@@ -661,6 +669,31 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// What the server says about the open file. Empty if it does not tell.
+    pub async fn stat(&self) -> SftpResult<FileAttributes> {
+        match self.file.stat().await {
+            Err(SftpError::Status(_)) => Ok(FileAttributes::empty()),
+            md => md,
+        }
+    }
+
+    /// The same, and the next part of the file.
+    pub async fn stat_and_next(&mut self) -> SftpResult<(FileAttributes, Option<Vec<u8>>)> {
+        let (raw, id) = (self.file.raw.clone(), self.file.id());
+        let (md, part) = tokio::join!(async move { raw.fstat(id).await }, self.next());
+        let md = match md {
+            Err(SftpError::Status(_)) => FileAttributes::empty(),
+            md => md?.attrs,
+        };
+        Ok((md, part?))
+    }
+
+    /// Goes on reading at `pos`.
+    pub fn seek(&mut self, pos: u64) {
+        self.queue = FuturesOrdered::new();
+        (self.pos, self.len) = (pos, None); // the last answer may have been short only because the file ended there
+    }
+
     /// The next part of the file, `None` at the end.
     pub async fn next(&mut self) -> SftpResult<Option<Vec<u8>>> {
         let (want, len) = self.len.map_or((1, self.max), |l| (READS, l));
@@ -677,6 +710,10 @@ impl Reader {
         };
         if data.is_empty() {
             return Ok(None);
+        }
+        if data.len() > asked as usize {
+            // the rest would come once more with the next answer
+            return Err(SftpError::UnexpectedBehavior("서버가 요청한 것보다 많이 보냈습니다".into()));
         }
         self.len.get_or_insert(data.len() as u32);
         if data.len() < asked as usize {

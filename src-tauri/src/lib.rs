@@ -4,6 +4,7 @@ mod charset;
 #[cfg(test)]
 mod e2e;
 mod import;
+mod local;
 mod remote;
 #[cfg(test)]
 mod score;
@@ -388,10 +389,13 @@ fn local_mkdir(path: String) -> CmdResult<()> {
 
 #[tauri::command]
 fn local_rename(from: String, to: String) -> CmdResult<()> {
-    if std::path::Path::new(&to).exists() {
-        return Err(CmdError::new("EXISTS", "같은 이름이 이미 있습니다"));
-    }
-    std::fs::rename(&from, &to).map_err(|e| CmdError::new("LOCAL_ERROR", format!("이름 바꾸기 실패: {e}")))
+    let failed = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => CmdError::new("EXISTS", "같은 이름이 이미 있습니다"),
+        _ => CmdError::new("LOCAL_ERROR", format!("이름 바꾸기 실패: {e}")),
+    };
+    // "absolute": what the user typed is read as Windows reads it ("a." is "a"), but the old name is what it is
+    let to = std::path::absolute(&to).map_err(failed)?;
+    local::rename_new(&local::exact(&from), &local::exact(to)).map_err(failed)
 }
 
 #[tauri::command]

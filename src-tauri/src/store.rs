@@ -179,7 +179,10 @@ impl Store {
     ) -> anyhow::Result<String> {
         let id = s.id.clone().filter(|x| !x.is_empty()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let group = clean_group(&s.group);
-        let c = self.conn.lock();
+        let mut conn = self.conn.lock();
+        // All or nothing. Otherwise a failure in the middle leaves the new address with the password of the old one, and
+        // "could not be saved" about something that is half there.
+        let c = conn.transaction()?;
         c.execute(
             "INSERT INTO sessions (id,name,host,port,username,auth,key_path,grp,description,encoding)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
@@ -205,11 +208,12 @@ impl Store {
         if let Some(b) = pp_blob {
             c.execute("UPDATE sessions SET passphrase_blob=?2 WHERE id=?1", params![id, b])?;
         }
-        if secrets {
-            scrub(&c);
-        }
         if !group.is_empty() {
             c.execute("INSERT OR IGNORE INTO groups(name) VALUES (?1)", [group])?;
+        }
+        c.commit()?;
+        if secrets {
+            scrub(&conn);
         }
         Ok(id)
     }
@@ -218,12 +222,13 @@ impl Store {
         let new_id = uuid::Uuid::new_v4().to_string();
         let c = self.conn.lock();
         // Credentials are copied as DPAPI blobs (same user, same PC) — never decrypted here.
-        c.execute(
+        let copied = c.execute(
             "INSERT INTO sessions (id,name,host,port,username,auth,key_path,grp,description,encoding,password_blob,passphrase_blob)
              SELECT ?2, name || ' (복사본)', host,port,username,auth,key_path,grp,description,encoding,password_blob,passphrase_blob
              FROM sessions WHERE id=?1",
             params![id, new_id],
         )?;
+        anyhow::ensure!(copied > 0, "세션이 없습니다");
         Ok(new_id)
     }
 
@@ -236,11 +241,14 @@ impl Store {
 
     pub fn move_session(&self, id: &str, group: &str) -> anyhow::Result<()> {
         let group = clean_group(group);
-        let c = self.conn.lock();
-        c.execute("UPDATE sessions SET grp=?2 WHERE id=?1", params![id, group])?;
+        let mut conn = self.conn.lock();
+        let c = conn.transaction()?;
+        let moved = c.execute("UPDATE sessions SET grp=?2 WHERE id=?1", params![id, group])?;
+        anyhow::ensure!(moved > 0, "세션이 없습니다");
         if !group.is_empty() {
             c.execute("INSERT OR IGNORE INTO groups(name) VALUES (?1)", [group])?;
         }
+        c.commit()?;
         Ok(())
     }
 
@@ -305,6 +313,12 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Lets the database refuse a change, wherever it comes from.
+    #[cfg(test)]
+    pub fn refuse(&self, change: &str, table: &str) {
+        self.conn.lock().execute_batch(&format!("CREATE TRIGGER no BEFORE {change} ON {table} BEGIN SELECT RAISE(ABORT, 'refused'); END")).unwrap();
     }
 
     /// stands in for a damaged database file
@@ -394,6 +408,67 @@ fn row_to_info(r: &rusqlite::Row) -> rusqlite::Result<SessionInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn input(id: Option<String>, host: &str, group: &str) -> SessionInput {
+        let s = serde_json::json!({ "id": id, "name": "s", "host": host, "port": 22, "username": "u", "auth": "password", "group": group, "description": "" });
+        serde_json::from_value(s).unwrap()
+    }
+    fn all(s: &Store) -> Vec<(String, String, bool, Option<Vec<u8>>)> {
+        let l = s.list_sessions().unwrap();
+        l.into_iter().map(|i| (i.host, i.group, i.has_password, s.get_secret_blobs(&i.id).unwrap().0)).collect()
+    }
+
+    /// Rule 11: a save that fails anywhere leaves everything as it was. Up to 1.4.2 the new address stayed, with the
+    /// password of the old one.
+    #[test]
+    fn a_save_that_fails_changes_nothing() {
+        // (what the database refuses, does moving fail as well?)
+        for (change, table, moving) in [
+            ("INSERT", "sessions", false),
+            ("UPDATE", "sessions", true),
+            ("UPDATE OF password_blob", "sessions", false),
+            ("UPDATE OF passphrase_blob", "sessions", false),
+            ("INSERT", "groups", true),
+        ] {
+            let s = Store::open(&std::env::temp_dir().join(format!("tac-test-{}", uuid::Uuid::new_v4()))).unwrap();
+            let id = s.save_session(&input(None, "old", ""), Some(Some(vec![1])), None).unwrap();
+            let before = all(&s);
+            s.refuse(change, table);
+            for one in [input(Some(id.clone()), "new", "G"), input(None, "another", "G")] {
+                assert!(s.save_session(&one, Some(Some(vec![2])), Some(Some(vec![3]))).is_err(), "{change} {table}");
+                assert_eq!(all(&s), before, "{change} {table}");
+            }
+            assert_eq!(s.move_session(&id, "G").is_err(), moving, "{change} {table}");
+            assert_eq!(all(&s) == before, moving, "{change} {table}");
+        }
+    }
+
+    /// Another TAC keeps the file locked: "saved" is not said, and nothing is lost.
+    #[test]
+    fn a_locked_database_says_so() {
+        let dir = std::env::temp_dir().join(format!("tac-test-{}", uuid::Uuid::new_v4()));
+        let s = Store::open(&dir).unwrap();
+        s.save_session(&input(None, "old", ""), Some(Some(vec![1])), None).unwrap();
+        s.conn.lock().busy_timeout(std::time::Duration::from_millis(50)).unwrap();
+        let before = all(&s);
+        let other = Connection::open(dir.join("tac.db")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE; UPDATE sessions SET name='x'").unwrap();
+        assert!(s.save_session(&input(None, "new", "G"), None, None).is_err());
+        assert!(s.trust_host("h", 22, "a", "b").is_err());
+        assert!(s.set_setting("k", "v").is_err());
+        assert_eq!(all(&s), before);
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(all(&s), before);
+        s.save_session(&input(None, "new", "G"), None, None).unwrap();
+        assert_eq!(all(&s).len(), 2);
+    }
+
+    #[test]
+    fn a_session_that_is_gone_cannot_be_copied_or_moved() {
+        let s = Store::open(&std::env::temp_dir().join(format!("tac-test-{}", uuid::Uuid::new_v4()))).unwrap();
+        assert!(s.duplicate_session("gone").is_err() && s.move_session("gone", "G").is_err());
+        assert!(s.list_groups().unwrap().is_empty());
+    }
 
     #[test]
     fn crud_and_groups() {

@@ -254,6 +254,8 @@ pub struct Fs {
     open: HashMap<String, usize>,
     listing: HashMap<String, Vec<(String, usize)>>,
     next: usize,
+    /// this connection was cut: nothing that still comes from it counts
+    dead: std::sync::atomic::AtomicBool,
 }
 
 /// What is wrong with the request that is being answered.
@@ -265,11 +267,14 @@ struct Wrong {
 
 impl Fs {
     pub fn new(world: Shared) -> Self {
-        Fs { world, open: HashMap::new(), listing: HashMap::new(), next: 0 }
+        Fs { world, open: HashMap::new(), listing: HashMap::new(), next: 0, dead: Default::default() }
     }
 
     /// Every request comes through here first.
     async fn gate(&mut self, read: bool) -> Result<Wrong, StatusCode> {
+        if self.dead.load(Ordering::SeqCst) {
+            return Err(StatusCode::ConnectionLost);
+        }
         let (mut wrong, mut sleep, mut cut, mut refuse) = (Wrong::default(), 0, false, false);
         let mut close = Vec::new();
         {
@@ -320,7 +325,7 @@ impl Fs {
             tokio::time::sleep(Duration::from_millis(sleep)).await;
         }
         if cut {
-            self.gone().await;
+            return Err(self.gone().await);
         }
         if refuse {
             return Err(StatusCode::PermissionDenied);
@@ -328,15 +333,19 @@ impl Fs {
         Ok(wrong)
     }
 
-    async fn gone(&self) {
+    /// The answer never comes. But this ends some time after the line was cut: a server that waits for ever keeps all of
+    /// its files in memory, and after an hour of stories the computer had none left.
+    async fn gone(&self) -> StatusCode {
         self.world.lock().hands.lines.iter().for_each(|l| l.store(true, Ordering::SeqCst));
-        std::future::pending::<()>().await
+        self.dead.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        StatusCode::ConnectionLost
     }
 
     /// Before the answer goes out.
     async fn done<T>(&self, wrong: Wrong, answer: Result<T, StatusCode>) -> Result<T, StatusCode> {
         if wrong.cut_after {
-            self.gone().await;
+            return Err(self.gone().await);
         }
         answer
     }
@@ -851,6 +860,7 @@ async fn tell(s: &Story) -> (Vec<String>, BTreeSet<String>) {
     let _ = tokio::time::timeout(Duration::from_secs(20), sftp::close(&st, "again")).await;
     let happened = world.lock().happened.clone();
     let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&st.store.data_dir);
     (wrong, happened)
 }
 
@@ -1034,9 +1044,19 @@ async fn chaos_new_stories() {
             }
         })
     }).collect();
+    let memory = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            // only Linux tells it so easily
+            let now = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let now = now.lines().find(|l| l.starts_with("VmRSS")).unwrap_or("VmRSS: unknown").to_string();
+            println!("[memory] {now} after {:.0} s", started.elapsed().as_secs_f64());
+        }
+    });
     for w in workers {
         w.await.unwrap();
     }
+    memory.abort();
     let seen = seen.lock().clone();
     println!("[chaos] {seen:?} in {:.0} s", started.elapsed().as_secs_f64());
     let mut slow = std::mem::take(&mut *slow.lock());

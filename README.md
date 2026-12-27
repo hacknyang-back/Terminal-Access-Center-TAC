@@ -13,7 +13,7 @@
 Xshell·Xftp 없이 TAC 하나로 매일 하는 서버 작업을 하는 것이 목표입니다.
 기능 수가 아니라 매일 쓰는 기능의 완성도를 기준으로 만듭니다. 설치 파일은 약 4.7MB입니다.
 
-> **현재 버전: v1.4.2**
+> **현재 버전: v1.5.0**
 > 알고 있던 약점 세 개를 고쳤습니다. 비밀번호를 저장하지 못하면 알리고, 한 번에 내려받는 파일끼리 덮어쓰지 않고, `/`를 가리키는 링크에 올려도 홈 폴더로 가지 않습니다. 새 기능은 없습니다. 바뀐 내용: [`CHANGELOG.md`](CHANGELOG.md)
 > 서버가 필요한 시험은 Linux에서 자동으로 하고, Windows에서 사람이 확인할 것은 [`docs/TO_VERIFY.md`](docs/TO_VERIFY.md)에 적어 둡니다.
 
@@ -58,7 +58,7 @@ WebView2 Runtime이 필요합니다(Windows 11은 기본 포함). 코드 서명�
 ## 문서
 - 규칙: [`CLAUDE.md`](CLAUDE.md) · 지시문 최종본: [`docs/MASTER_DIRECTIVE.md`](docs/MASTER_DIRECTIVE.md)
 - 요구사항: [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) · 테스트 현황: [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md) · 결정 기록: [`docs/DECISIONS.md`](docs/DECISIONS.md)
-- 보안 점검 기록(학습용): [`docs/SECURITY_LESSONS.md`](docs/SECURITY_LESSONS.md) · 로드맵: [`docs/ROADMAP.md`](docs/ROADMAP.md)
+- 보안 점검 기록(학습용): [`docs/SECURITY_LESSONS.md`](docs/SECURITY_LESSONS.md) · 지키는 규칙: [`docs/RULES.md`](docs/RULES.md) · 채점표: [`docs/SCORECARD.md`](docs/SCORECARD.md) · 로드맵: [`docs/ROADMAP.md`](docs/ROADMAP.md)
 - 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 직접 확인할 항목: [`docs/TO_VERIFY.md`](docs/TO_VERIFY.md)
 
 ## Windows에서 빌드

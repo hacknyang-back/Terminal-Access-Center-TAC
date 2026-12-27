@@ -18,6 +18,8 @@ SFTP, REMOTE, SSH, STORE, LOCAL = (f"src-tauri/src/{n}.rs" for n in ("sftp", "re
 RUST = ["cargo", "test", "--locked", "--lib", "--manifest-path", "src-tauri/Cargo.toml"]
 PAGE = ["npm", "test"]
 
+# Where two of them guard the same thing, taking out one shows nothing: those are not in the list (a file that turned up
+# on this PC after the question is refused before the download and once more when it gets its name).
 # (rule, what is taken out, file, text, what is there instead, tests)
 SAFEGUARDS = [
     ("R1", "내려받은 크기를 확인", SFTP, "if short && !", "if false && short && !", RUST),
@@ -40,7 +42,6 @@ SAFEGUARDS = [
     ("R5", "올리는 사이에 생긴 파일을 덮지 않음", SFTP, "Ok(_) => return Err(turned_up(&op)),", "Ok(_) => {}", RUST),
     ("R5", "내려받는 사이에 생긴 파일을 덮지 않음", SFTP, "local::put(&from, &to, replaces)", "local::put(&from, &to, true)", RUST),
     ("R5", "덮어쓰기에 동의한 뒤 서버에 생긴 파일을 덮지 않음", SFTP, "            if j.new {\n                return", "            if false {\n                return", RUST),
-    ("R5", "덮어쓰기에 동의한 뒤 PC에 생긴 파일을 덮지 않음", SFTP, "        if j.new {\n            return", "        if false {\n            return", RUST),
     ("R6", "바뀐 서버 지문을 막음", SSH, "Some(k) if k.fingerprint == fp => return Ok(true),", "Some(_) => return Ok(true),", RUST),
     ("R6", "지문을 못 읽으면 막음", SSH, "연결을 중단했습니다: {e}\"));\n                return Ok(false);", "연결을 중단했습니다: {e}\"));\n                return Ok(true);", RUST),
     ("R7", "저장하지 못한 비밀번호를 알림", SFTP, "let warning = ssh::maybe_save_password(state, &resolved, req);", "let _ = ssh::maybe_save_password(state, &resolved, req); let warning = None;", RUST),

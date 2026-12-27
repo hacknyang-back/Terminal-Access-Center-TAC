@@ -3370,6 +3370,48 @@ mod other_servers {
         }
     }
 
+    /// A server that says "the end" too early and stays with it: half a file is not a file.
+    #[tokio::test]
+    async fn a_file_that_ends_too_early_every_time() {
+        struct Half;
+        impl russh_sftp::server::Handler for Half {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> StatusCode {
+                StatusCode::OpUnsupported
+            }
+            async fn open(&mut self, id: u32, _: SftpString, _: OpenFlags, _: FileAttributes) -> Result<Handle, StatusCode> {
+                Ok(Handle { id, handle: "f".to_string().into() })
+            }
+            async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, StatusCode> {
+                ok(id)
+            }
+            async fn fstat(&mut self, id: u32, _: SftpHandle) -> Result<Attrs, StatusCode> {
+                Ok(Attrs { id, attrs: FileAttributes { size: Some(8), mtime: Some(1000), atime: Some(1000), ..FileAttributes::empty() } })
+            }
+            async fn read(&mut self, id: u32, _: SftpHandle, offset: u64, _: u32) -> Result<Data, StatusCode> {
+                if offset >= 4 { Err(StatusCode::Eof) } else { Ok(Data { id, data: b"half"[offset as usize..].to_vec() }) }
+            }
+        }
+        for old in [None, Some("old")] {
+            let dir = std::env::temp_dir().join(format!("tac-half-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let dest = dir.join("f");
+            old.map(|o| std::fs::write(&dest, o).unwrap());
+            let (here, there) = tokio::io::duplex(1 << 20);
+            russh_sftp::server::run(there, Half).await;
+            let r = Remote::new(here, 10, Charset::Utf8).await.unwrap();
+            let j = Job { src: "/f".into(), dest: dest.to_string_lossy().into(), size: 8, is_dir: false, overwrite: true, new: old.is_none(), seen: None };
+            let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
+            let (ch, mut leftover) = (Channel::new(|_| Ok(())), Vec::new());
+            let mut pr = Progress { ch: &ch, total: 8, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
+            let got = download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await;
+            assert_eq!(got.unwrap_err().code, "INCOMPLETE");
+            assert_eq!(std::fs::read_to_string(&dest).ok().as_deref(), old);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), old.iter().count(), "temporary file left");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// Programs empty a file before they write it. Who looks in between must not take that for the file.
     #[tokio::test]
     async fn a_file_that_is_being_saved_is_not_empty() {

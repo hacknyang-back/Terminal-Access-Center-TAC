@@ -6,19 +6,19 @@ TAC가 "완료"라고 한 말을 믿지 않고, **미리 적은 정답과 양쪽
 
 ## 1. 전송 채점
 
-[실행 52155147355](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/52155147355), 2026-12-27.
+[실행 52163978640](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/52163978640), 2026-12-27.
 
 자료는 씨앗(1, 2, 3)으로 무작위로 만들고, 이름, 크기, 내용의 해시, 권한, 링크, 끝나고 있어야 할 모습을 먼저 적습니다([answers.py](../tests/score/answers.py)). 두 버전에 똑같은 자료를 줍니다. 서버는 진짜 OpenSSH입니다.
 
 | | Linux v1.4.2 | Linux v1.5.0 | Windows v1.4.2 | Windows v1.5.0 |
 |---|---|---|---|---|
 | 채점한 파일과 폴더 | 21,378 | 21,378 | 21,276 | 21,276 |
-| 똑같이 옮긴 것 | 20,404 | 20,841 | 20,723 | 20,748 |
+| 똑같이 옮긴 것 | 20,405 | 20,841 | 20,724 | 20,748 |
 | 못 옮긴다고 맞게 말한 것 | 514 | 537 | 502 | 525 |
 | 옮길 수 있는데 못 옮겼다고 말한 것 | 0 | 0 | 9 | 3 |
 | **말없이 빠진 것** | 6 | 0 | 0 | 0 |
-| **내용이나 권한이 달라진 것** | 454 | 0 | 42 | 0 |
-| **"완료"인데 틀린 것** | 22 | 0 | 33 | 0 |
+| **내용이나 권한이 달라진 것** | 453 | 0 | 41 | 0 |
+| **"완료"인데 틀린 것** | 21 | 0 | 32 | 0 |
 | 됐는데 "실패"라고 한 것 | 0 | 0 | 0 | 0 |
 | **원래 파일이 상한 것** | 12 | 0 | 12 | 0 |
 | 임시 파일(`.tacpart`)이 남은 것 | 54 | 36 | 54 | 36 |
@@ -51,7 +51,7 @@ GitHub의 Windows에는 WSL 1만 있습니다. 그 파일 시스템은 UTF-8이 
 
 ## 2. 속도와 메모리
 
-GitHub의 일회용 Windows에서 진짜 `tac.exe`를 옛것과 새것을 번갈아 켜서 잽니다([measure.mjs](../tests/measure/measure.mjs)). 첫 바퀴는 버리고 다섯 바퀴의 가운데 값을 씁니다. 괄호는 가장 작은 값과 큰 값입니다. **두 범위가 겹치면 "오차 안"이고, 나아졌다고 하지 않습니다.** 바퀴마다의 값은 [v1.5.0.json](../tests/measure/v1.5.0.json)에 있습니다.
+GitHub의 일회용 Windows에서 진짜 `tac.exe`를 옛것과 새것을 번갈아 켜서 잽니다([measure.mjs](../tests/measure/measure.mjs)). 첫 바퀴는 버리고 다섯 바퀴의 가운데 값을 씁니다. 괄호는 가장 작은 값과 큰 값입니다. **두 범위가 겹치면 "오차 안"이고, 나아졌다고 하지 않습니다.** 바퀴마다의 값은 [v1.5.0.json](../tests/measure/v1.5.0.json)에 있습니다. 잰 뒤에 바뀐 제품 코드는 한 줄(읽는 동안 짧아진 파일을 다시 읽기)뿐이고, 원본이 바뀔 때만 돕니다.
 
 | 무엇 | v1.4.2 | v1.5.0 | 차이 |
 |---|---|---|---|
@@ -76,7 +76,7 @@ GitHub의 일회용 Windows에서 진짜 `tac.exe`를 옛것과 새것을 번갈
 
 안전장치를 하나씩 빼고 짧은 시험이 알아채는지 셌습니다([safeguards.py](../tests/safeguards.py)).
 
-**34개를 하나씩 뺐고, 34개 모두 시험이 알아챘습니다.**
+**35개를 하나씩 뺐고, 35개 모두 시험이 알아챘습니다.** [실행 52164907177](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/52164907177)
 
 | 규칙 | 뺀 안전장치 | 알아챈 시험 |
 |---|---|---|
@@ -92,6 +92,7 @@ GitHub의 일회용 Windows에서 진짜 `tac.exe`를 옛것과 새것을 번갈
 | R1 | 실패한 파일이 있으면 끝을 실패로 | chaos_old_stories 외 |
 | R1 | 올리는 동안 원본이 바뀌었는지 확인 | a_file_that_somebody_keeps_open_is_read_again 외 |
 | R1 | 읽는 동안 짧아진 파일을 전체로 치지 않음(내려받기) | the_beginning_of_a_remote_file_that_is_being_saved_is_not_the_file |
+| R1 | 읽는 동안 짧아진 파일을 전체로 치지 않음(올리기) | the_beginning_of_a_file_that_is_being_saved_is_not_the_file |
 | R1 | 저장하는 중인 파일의 앞부분을 전체로 치지 않음(올리기) | the_beginning_of_a_file_that_is_being_saved_is_not_the_file |
 | R1 | 크기를 답하지 않으면 이름으로 다시 물음 | no_answer_about_the_size_is_not_a_yes 외 |
 | R2 | 덮어쓰는 파일의 권한을 따라감 | a_download_over_a_file |
@@ -112,10 +113,10 @@ GitHub의 일회용 Windows에서 진짜 `tac.exe`를 옛것과 새것을 번갈
 | R8 | 붙여 넣는 글의 끝 표시를 지움 | pasted text cannot end the paste itself and go on as typed keys |
 | R9 | 끊긴 뒤의 입력을 이어 보내지 않음 | whatever is typed whenever: nothing is lost, doubled or out of order |
 | R9 | 입력을 한 번에 하나씩 보냄 | keystrokes reach the core in the order they were typed, one call at a time 외 |
-| R10 | 화면이 그릴 때까지 출력을 멈춤 | output_without_an_end_waits_for_the_screen 외 |
+| R10 | 화면이 그릴 때까지 출력을 멈춤 | output_without_an_end_waits_for_the_screen |
 | R11 | 세션 저장은 모두 되거나 하나도 안 됨 | a_save_that_fails_changes_nothing |
 
-세면서 고치는 동안 시험이 몰랐던 것은 일곱 개였습니다(지문 둘, 덮어쓰는 파일의 권한, 올리는 동안 바뀐 원본, 디스크에 쓰였다는 답, 다시 연결해 지우기, 내려받은 크기). 모두 시험을 붙였습니다.
+세면서 고치는 동안 시험이 몰랐던 것은 여덟 개였습니다(지문 둘, 덮어쓰는 파일의 권한, 올리는 동안 바뀐 원본, 디스크에 쓰였다는 답, 다시 연결해 지우기, 내려받은 크기, 읽는 동안 짧아진 파일). 모두 시험을 붙였습니다.
 
 ## 4. 직접 해 보기
 

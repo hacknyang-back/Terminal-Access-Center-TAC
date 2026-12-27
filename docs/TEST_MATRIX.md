@@ -119,12 +119,12 @@ Windows에서 직접 확인할 것은 [`TO_VERIFY.md`](TO_VERIFY.md)에 있다. 
 
 | 확인한 것 | 결과 | 어떻게 |
 |---|---|---|
-| 정답지 채점, 씨앗 셋, 두 버전에 같은 자료 (진짜 OpenSSH) | PASS | Linux와 Windows에서 "완료"인데 틀린 것 0, 원래 파일이 상한 것 0. v1.4.2는 둘 다 있었음. [실행 52155147355](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/52155147355) |
-| 겹친 장애로 깨 보기, 40분씩 | PASS | Linux 32,426개, Windows 13,230개의 이야기에서 어긴 규칙 0. 그 앞의 긴 판들이 찾은 셋은 고쳤음(SECURITY_LESSONS 36번). [실행 52158276273](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/52158276273) |
-| 안전장치 34개를 하나씩 빼기 | PASS | 34개 모두 시험이 알아챔. [실행 52159252684](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/52159252684) |
-| 새로 설치, v1.4.2에서 올리기, 지우기 (일회용 Windows) | PASS | 세션, 저장된 비밀번호, 호스트 키가 남고 그것으로 접속됨. 비밀번호가 파일에 그대로 없음. 설치된 파일 목록이 v1.4.2와 같음. 지워도 자료는 남음. [실행 52155158113](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/52155158113) |
+| 정답지 채점, 씨앗 셋, 두 버전에 같은 자료 (진짜 OpenSSH) | PASS | Linux와 Windows에서 "완료"인데 틀린 것 0, 원래 파일이 상한 것 0. v1.4.2는 둘 다 있었음. [실행 52163978640](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/52163978640) |
+| 겹친 장애로 깨 보기, 40분씩 | PASS | Linux 24,889개, Windows 12,463개의 이야기에서 어긴 규칙 0. 그 앞의 긴 판들이 찾은 셋은 고쳤음(SECURITY_LESSONS 36번). [실행 52163973072](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/52163973072) |
+| 안전장치 35개를 하나씩 빼기 | PASS | 35개 모두 시험이 알아챔. [실행 52164907177](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/52164907177) |
+| 새로 설치, v1.4.2에서 올리기, 지우기 (일회용 Windows) | PASS | 세션, 저장된 비밀번호, 호스트 키가 남고 그것으로 접속됨. 비밀번호가 파일에 그대로 없음. 설치된 파일 목록이 v1.4.2와 같음. 지워도 자료는 남음. [실행 52163984461](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/52163984461) |
 | 전체 자동 시험 (Linux) | PASS | 화면 69개, Rust 131개, 그 밖에 진짜 서버로 e2e 34개. 건너뛴 것 없음 |
-| Windows의 Rust 시험과 빌드 | @@WIN@@ | @@WINHOW@@ |
+| Windows의 Rust 시험과 빌드 | PASS | Rust 125개와 설치 파일 빌드. Linux에만 있는 것은 빼고 센 수. [실행 52165914254](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/52165914254) |
 | UTF-8이 아닌 이름, 접근 제어 목록이 있는 파일을 Windows의 TAC로 옮기기 | NOT RUN | GitHub의 WSL 1이 담지 못한다. Linux에서는 PASS |
 | Windows 채점이 한 번 멈춤(12-27, 실행 52130070337) | 까닭 모름 | 내려받기 하나가 끝난 뒤 27분 동안 아무 말이 없어 손으로 멈췄다. 그 뒤 같은 조건과 다른 씨앗으로 20대에서 되풀이했지만 다시 나오지 않았다. 제품인지 시험 환경(WSL 1)인지 가리지 못했다. 이제 7분 넘게 멈추면 어느 단계인지 스스로 말하고 끝난다 |
 | 네트워크 드라이브, 가상 머신의 공유 폴더, 느린 USB로 내려받기 | NOT RUN | 그런 드라이브가 없다. [TO_VERIFY](TO_VERIFY.md) 0번 |

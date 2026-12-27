@@ -3452,10 +3452,11 @@ mod other_servers {
     }
 
     /// Sends `letters()` with `send_whole`; `meanwhile` happens when the first 256 KB are read, and, with 1, when they are
-    /// read once more. Returns what the server has if that worked.
-    async fn send_while(saves: bool, meanwhile: impl Fn(&str, usize) + Send + Sync + 'static) -> CmdResult<Vec<u8>> {
+    /// read once more. Only the first `there` bytes are in the file at the beginning, although there were 600,000 when the
+    /// transfer was planned. Returns what the server has if that worked.
+    async fn send_while(saves: bool, there: usize, meanwhile: impl Fn(&str, usize) + Send + Sync + 'static) -> CmdResult<Vec<u8>> {
         let src = std::env::temp_dir().join(format!("tac-save-{}", uuid::Uuid::new_v4())).to_string_lossy().into_owned();
-        std::fs::write(&src, letters()).unwrap();
+        std::fs::write(&src, &letters()[..there]).unwrap();
         let files: Files = Default::default();
         let (here, there) = tokio::io::duplex(1 << 20);
         let h = Habits { saves: saves.then(|| &*Box::leak(src.clone().into_boxed_str())), ..Default::default() };
@@ -3487,7 +3488,7 @@ mod other_servers {
         let empties = |src: &str| std::fs::File::options().write(true).open(src).unwrap().set_len(256 * 1024).unwrap();
         // it is written again before TAC looks once more, or only after that
         for soon in [true, false] {
-            let there = send_while(soon, move |src, n| match n {
+            let there = send_while(soon, 600_000, move |src, n| match n {
                 0 => empties(src),
                 1 if !soon => std::fs::write(src, [&letters()[..], b"more"].concat()).unwrap(),
                 _ => {}
@@ -3496,6 +3497,9 @@ mod other_servers {
             assert_eq!(there.len(), 600_004, "{soon}");
             assert!(there == [&letters()[..], b"more"].concat());
         }
+        // or it was emptied before TAC began to read
+        let there = send_while(true, 256 * 1024, |_, _| {}).await.unwrap();
+        assert_eq!(there.len(), 600_004);
     }
 
     /// Half of the old and half of the new content, and the program that wrote it still has the file open. Windows says that
@@ -3504,7 +3508,7 @@ mod other_servers {
     async fn a_file_that_somebody_keeps_open_is_read_again() {
         let open = Arc::new(PMutex::new(None));
         let keep = open.clone();
-        let there = send_while(false, move |src, n| {
+        let there = send_while(false, 600_000, move |src, n| {
             if n > 0 {
                 return;
             }

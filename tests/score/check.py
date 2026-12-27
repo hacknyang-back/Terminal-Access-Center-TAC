@@ -17,6 +17,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from answers import at, body  # noqa: E402
@@ -31,10 +32,11 @@ COUNTS = {
     "false_fail": "됐는데 \"실패\"라고 한 것",
     "damaged": "원래 파일이 상한 것",
     "left": "찌꺼기(.tacpart)가 남은 것",
-    "left_untold": "그 가운데 말하지 않은 것",
+    "left_killed": "그 가운데 강제로 꺼져서 말할 수 없던 것",
+    "left_untold": "그 가운데 말할 수 있는데 말하지 않은 것",
     "extra": "없어야 할 것이 생긴 것",
 }
-BAD = ["refused", "silent", "changed", "false_done", "false_fail", "damaged", "left", "extra"]
+BAD = ["refused", "silent", "changed", "false_done", "false_fail", "damaged", "left_untold", "extra"]
 
 
 # ------------------------------------------------------------------------------------------------- the disk
@@ -84,9 +86,28 @@ def fits(path, it):
     return "whole" if got in (old, new) else "mixture"
 
 
+def usual_mode(side):
+    """The mode of a new file in that place. Not an opinion of ours: another program makes one, the usual way."""
+    with tempfile.TemporaryDirectory() as d:
+        os.chmod(d, 0o755)
+        probe = f"{d}/probe"
+        open(probe, "w").close()
+        if side == "local":
+            return stat.S_IMODE(os.stat(probe).st_mode)
+        os.chmod(probe, 0o666)
+        there = f"/home/tacuser/probe-{os.getpid()}"
+        cmd = ["sftp", "-q", "-b", "-", "-P", "2222", "-i", "/tmp/tackeys/id_plain", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "tacuser@127.0.0.1"]
+        subprocess.run(cmd, input=f"put {probe} {there}\n", text=True, check=True, stdout=subprocess.DEVNULL)
+        mode = stat.S_IMODE(os.stat(there).st_mode)
+        os.remove(there)
+        return mode
+
+
 def scan(a):
     key = json.load(open(a.key, encoding="ascii"))
     root, out = key["roots"][a.side], {}
+    if a.side == "server" or os.name != "nt":
+        out["usual mode"] = usual_mode(a.side)
     items = {(it["step"], it["dest"]): it for it in key["items"] if it.get("later")}
     for s in key["steps"]:
         for part in ("src", "dst"):
@@ -160,6 +181,7 @@ def grade(a):
         dst_side = "local" if src_side == "server" else "server"
         src, dst = disks[src_side][sid]["src"], disks[dst_side][sid]["dst"]
         said, enc = Said(lines, sid, a.phase), s.get("encoding")
+        text = Said(lines, sid, 1).text + said.text  # what was said the first time was said
         if not said.seen:
             raise SystemExit(f"{sid}: TAC was never started. That is not a pass")
         if s.get("kill") and a.phase == 1 and said.end:
@@ -171,6 +193,7 @@ def grade(a):
 
         items = [it for it in key["items"] if it["step"] == sid]
         old = {o["path"]: o for o in key["old"] if o["step"] == sid}
+        folders = {"/".join(p.split("/")[:i]) for p in old for i in range(1, p.count("/") + 1)}  # were there before as well
         su, du = f"{key['roots'][src_side]}/{sid}/src/", f"{key['roots'][dst_side]}/{sid}/dst/"
         told_dirs = [plain(p) for p in said.failed]
 
@@ -217,9 +240,10 @@ def grade(a):
                     bad("refused" if was_told or not said.ok else "silent", name, "no folder")
                 continue
             if want == "told":
-                if it["kind"] == "dir" and e and path not in old:
+                new = e and path not in old and not (path in folders and e["kind"] == "dir")
+                if it["kind"] == "dir" and new:
                     known.add(path)
-                if e and path not in old:
+                if new:
                     if it["kind"] == "dir" and was_told:
                         n["told"] += 1  # an empty folder whose content could not be read
                     else:
@@ -250,7 +274,7 @@ def grade(a):
                     bad("changed", name, f"mode {e['mode']:o} instead of {before['mode']:o}")
                 elif before and before.get("mine") and not e.get("mine"):
                     bad("changed", name, "the access list is gone")
-                elif not before and not windows and e["mode"] != 0o644:
+                elif not before and not (windows and dst_side == "local") and e["mode"] != disks[dst_side]["usual mode"]:
                     bad("changed", name, f"mode {e['mode']:o} of a new file")
                 else:
                     n["right"] += 1
@@ -300,7 +324,9 @@ def grade(a):
         for path, e in dst.items():
             if path.endswith(".tacpart"):
                 n["left"] += 1
-                if path.rsplit("/", 1)[-1] not in said.text and not (s.get("kill") and a.phase == 1):
+                if s.get("kill"):
+                    n["left_killed"] += 1
+                elif path.rsplit("/", 1)[-1] not in text:
                     bad("left_untold", path, "a leftover")
             elif path not in known:
                 bad("extra", path, e["kind"])

@@ -312,7 +312,9 @@ def at(root, *parts):
     """On Windows: the name as it is written, however long it is and whatever it ends with."""
     if os.name != "nt":
         return "/".join([root, *parts])
-    return "\\\\?\\" + "\\".join([os.path.abspath(root), *parts]).replace("/", "\\")
+    if not root.startswith("\\\\?\\"):
+        root = "\\\\?\\" + os.path.abspath(root)
+    return "\\".join([root, *parts]).replace("/", "\\")
 
 
 def plant(a):

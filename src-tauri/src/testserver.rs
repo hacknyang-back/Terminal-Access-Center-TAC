@@ -32,6 +32,13 @@ pub struct Seen {
 pub struct TestServer {
     pub port: u16,
     pub seen: Arc<Seen>,
+    listening: tokio::task::JoinHandle<()>,
+}
+/// Otherwise each of them keeps its port to the end, and after some thousands there is none left.
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.listening.abort();
+    }
 }
 
 pub async fn start(port: u16) -> TestServer {
@@ -41,7 +48,7 @@ pub async fn start(port: u16) -> TestServer {
     let port = socket.local_addr().unwrap().port();
     let seen = Arc::new(Seen::default());
     let s = seen.clone();
-    tokio::spawn(async move {
+    let listening = tokio::spawn(async move {
         while let Ok((tcp, _)) = socket.accept().await {
             let (config, seen) = (config.clone(), s.clone());
             tokio::spawn(async move {
@@ -53,7 +60,7 @@ pub async fn start(port: u16) -> TestServer {
             });
         }
     });
-    TestServer { port, seen }
+    TestServer { port, seen, listening }
 }
 
 struct Client {

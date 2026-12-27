@@ -2261,6 +2261,13 @@ fn safe_mode(old: u32, same_group: bool) -> u32 {
     }
 }
 
+/// As if a connection to the same account had been lost before this file could be deleted.
+#[cfg(test)]
+pub fn left_behind(state: &AppState, sftp_id: &str, path: &str) {
+    let account = state.sftp.get(sftp_id).unwrap().account.clone();
+    state.sftp.orphans.lock().entry(account).or_default().push(path.into());
+}
+
 #[cfg(test)]
 pub async fn create_through(state: &AppState, sftp_id: &str, path: &str) -> CmdResult<()> {
     let c = state.sftp.get(sftp_id)?;
@@ -2631,6 +2638,8 @@ mod other_servers {
         links: bool,
         /// can say whether everything is on the disk
         syncs: bool,
+        /// it can, but the disk is full: the size looks right all the same
+        never_syncs: bool,
         /// can copy by itself
         copies: bool,
         /// the disk is full, and the server only says so at the very end: when it is asked, or when the file is closed
@@ -2886,7 +2895,7 @@ mod other_servers {
             };
             match &request[..] {
                 "fsync@openssh.com" => {
-                    if self.cut_short(&string(0).0) {
+                    if self.h.never_syncs || self.cut_short(&string(0).0) {
                         return Err(StatusCode::Failure);
                     }
                     return ok(id).map(Packet::Status);
@@ -4109,6 +4118,11 @@ mod other_servers {
                 assert_eq!(r.unwrap_err().code, "WRITE_FAILED", "{what}, list: {acl}");
                 assert_eq!(files, HashMap::from([("/f".to_string(), start[0].1.clone())]), "{what}");
             }
+        }
+        for old in [&[][..], &[("/f", node(FILE | 0o644, ME, "old"))]] {
+            let (r, files) = run(Habits { syncs: true, never_syncs: true, ..swaps()[0].1 }, old, "/f", false).await;
+            assert_eq!(r.unwrap_err().code, "WRITE_FAILED", "the server says that it is not on the disk");
+            assert_eq!(files, old.iter().map(|(p, n)| (p.to_string(), n.clone())).collect());
         }
         // and if it cannot get its place back, or an answer does not come, the message says where it is
         for (what, h) in swaps() {

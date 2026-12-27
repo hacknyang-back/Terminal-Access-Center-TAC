@@ -942,6 +942,38 @@ async fn shorten(mut s: Story, until: Instant) -> Story {
 // ---------------------------------------------------------------- the tests
 
 /// Stories that went wrong once. Their names say what was wrong.
+/// Rule 3: what could not be deleted because the connection was gone goes with the next one, even without a transfer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_next_connection_deletes_what_the_last_one_left() {
+    let mut w = World {
+        story: Story::default(), names: HashMap::new(), inodes: vec![], clock: 1000, requests: 0, reads: 0, written: 0, calm: true,
+        hands: Hands::default(), versions: vec![], foreign: BTreeMap::new(), happened: BTreeSet::new(),
+    };
+    for d in ["/", "/home", "/dst"] {
+        w.put(d, true, vec![]);
+    }
+    let (left, kept) = ("/dst/.a.12345678.tacpart", "/dst/.b.12345678.tacpart");
+    for f in [left, kept] {
+        w.put(f, false, vec![1]);
+    }
+    let world: Shared = Arc::new(Mutex::new(w));
+    let (st, server) = (crate::e2e::state(), crate::testserver::start(0).await);
+    *server.seen.files.lock() = Some(world.clone());
+    let l = line(server.port, None).await;
+    tab(&st, "a", &l, false).await.unwrap();
+    sftp::left_behind(&st, "a", left);
+    sftp::close(&st, "a").await;
+    tab(&st, "b", &l, false).await.unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while world.lock().names.contains_key(left) {
+        assert!(Instant::now() < end, "it is still there");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(world.lock().names.contains_key(kept), "this may belong to another TAC");
+    sftp::close(&st, "b").await;
+    std::fs::remove_dir_all(&st.store.data_dir).ok();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn chaos_old_stories() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/stories");

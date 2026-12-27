@@ -1175,10 +1175,16 @@ impl Uploads<'_> {
         let at = folder.join(&name);
         // both at once: on a slow link every round trip counts when a folder has many small files
         let (stat, link) = self.stop.or(async { Ok(tokio::join!(self.r.stat(&at), self.r.lstat(&at))) }).await?;
-        let there = match &stat {
-            Ok(m) if m.file_type().is_dir() => Existing::Dir,
-            Ok(_) => Existing::File,
-            Err(_) => Existing::None,
+        let there = match (&stat, &link) {
+            (Ok(m), _) if m.file_type().is_dir() => Existing::Dir,
+            (Ok(_), _) => Existing::File,
+            // One question was refused, but the other answer says that something is there.
+            (Err(_), Ok(l)) if !is_link(l) => if l.file_type().is_dir() { Existing::Dir } else { Existing::File },
+            // "You may not know" is not "there is nothing": the user was not asked about replacing it
+            (Err(SftpError::Status(s)), _) if s.status_code == StatusCode::PermissionDenied => {
+                return Err(CmdError::new("PERMISSION_DENIED", format!("{op}: 같은 이름이 이미 있는지 서버가 알려 주지 않습니다(권한 없음)")));
+            }
+            (Err(_), _) => Existing::None,
         };
         if let Some(e) = conflict(j, &there) {
             return Err(e);
@@ -1351,7 +1357,7 @@ impl Uploads<'_> {
                     };
                     match there {
                         Ok(_) => return Err(CmdError::new("EXISTS", format!("{op}: 올리는 사이에 같은 이름이 생겼습니다"))),
-                        Err(SftpError::Status(_)) => {}
+                        Err(SftpError::Status(s)) if s.status_code != StatusCode::PermissionDenied => {}
                         Err(e) => return Err(err(e)),
                     }
                     // some file systems cannot do it the careful way

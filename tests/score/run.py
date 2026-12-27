@@ -8,6 +8,7 @@
 The server's Python sees this folder as `--server-here` and DIR as `--server-work` (they differ with WSL).
 """
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -22,6 +23,9 @@ def main(a):
     server = json.loads(a.server_python)
     look = json.loads(a.server_look or a.server_python)
     here, table = a.server_here or HERE, {}
+    prints = {hashlib.sha256(open(exe, "rb").read()).hexdigest() for _, exe in exes}
+    if len(prints) != len(exes):
+        sys.exit("Two versions are the same file: this would compare a version with itself")
     env = {**os.environ, "PYTHONUTF8": "1", "RUST_BACKTRACE": "1"}
     os.makedirs(a.out, exist_ok=True)
 

@@ -12,5 +12,11 @@ if [ "$1" != . ]; then
   cd "$there"
 fi
 cd src-tauri
-CARGO_TARGET_DIR="$here/src-tauri/target" cargo test --locked --lib --no-run --message-format=json |
-  jq -r 'select(.executable != null) | .executable' | tail -n 1
+exe=$(CARGO_TARGET_DIR="$here/src-tauri/target" cargo test --locked --lib --no-run --message-format=json |
+  jq -r 'select(.executable != null) | .executable' | tail -n 1)
+# Cargo gives every version the same name: without a copy, the next one takes its place.
+name=$1
+[ "$name" != . ] || name=here
+mkdir -p "$here/src-tauri/target/score"
+cp "$exe" "$here/src-tauri/target/score/tac-$name.exe"
+if command -v cygpath >/dev/null; then cygpath -m "$here/src-tauri/target/score/tac-$name.exe"; else echo "$here/src-tauri/target/score/tac-$name.exe"; fi

@@ -85,8 +85,7 @@ impl Handler for Client {
     }
     async fn subsystem_request(&mut self, id: ChannelId, name: &str, s: &mut Session) -> Result<(), Self::Error> {
         if self.seen.no_sftp.load(Ordering::SeqCst) || name != "sftp" {
-            s.channel_failure(id)?;
-            return s.close(id);
+            return s.channel_failure(id); // and the channel stays open, which is the harder case for TAC
         }
         s.channel_success(id)?;
         if let Some(ch) = self.channel.take() {

@@ -8,6 +8,7 @@ use crate::local::{self, exact};
 use crate::ssh::{self, CmdError, CmdResult, ConnectRequest, PaneEvent};
 use crate::AppState;
 use parking_lot::Mutex as PMutex;
+use russh::ChannelMsg;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -304,13 +305,26 @@ async fn open_session(
     let ssh::Connected { handle, resolved } = ssh::connect(state, target, Some(on_event.clone()), request_id.to_string()).await?;
     let warning = ssh::maybe_save_password(state, &resolved, req);
     let failed = |code, text| CmdError::new(code, ssh::with_warning(text, &warning));
-    let ch = handle
+    let mut ch = handle
         .channel_open_session()
         .await
         .map_err(|e| failed("CHANNEL_FAILED", format!("SFTP 채널을 열 수 없습니다: {e}")))?;
     ch.request_subsystem(true, "sftp")
         .await
         .map_err(|e| failed("CHANNEL_FAILED", format!("SFTP 서브시스템 요청 실패: {e}")))?;
+    // Some servers refuse without closing the channel: without a look at the answer, nobody would hear of it for long.
+    let answer = async {
+        loop {
+            match ch.wait().await {
+                Some(ChannelMsg::Success) => return true,
+                None | Some(ChannelMsg::Failure | ChannelMsg::Eof | ChannelMsg::Close) => return false,
+                _ => {}
+            }
+        }
+    };
+    if let Ok(false) = tokio::time::timeout(Duration::from_secs(REPLY_TIMEOUT_SECS), answer).await {
+        return Err(failed("CHANNEL_FAILED", "이 서버는 SFTP를 허락하지 않습니다".into()));
+    }
     let r = Remote::new(ch.into_stream(), REPLY_TIMEOUT_SECS, resolved.charset)
         .await
         .map_err(|e| failed("SFTP_ERROR", format!("SFTP 초기화 실패: {e}")))?;
@@ -2269,11 +2283,14 @@ mod tests {
                 Ok(())
             });
             let req = serde_json::json!({ "sessionId": id, "password": "p", "savePassword": true });
+            let asked = Instant::now();
             let told = match open(&st, "s".into(), serde_json::from_value(req).unwrap(), None, events).await {
                 Ok(r) => r.warning.unwrap_or_default(),
                 Err(e) => e.message,
             };
             assert!(told.contains(ssh::NOT_STORED), "no_sftp={no_sftp}: {told:?}");
+            assert_eq!(told.contains("SFTP를 허락하지"), no_sftp, "{told:?}");
+            assert!(asked.elapsed() < Duration::from_secs(5), "a refusal has to be told at once");
         }
         close(&st, "s").await;
     }
@@ -2326,6 +2343,13 @@ mod tests {
         assert!(safe_local_name("a\\b").is_err());
         assert_eq!(safe_local_name("CON").unwrap(), "_CON");
         assert_eq!(safe_local_name("nul.txt").unwrap(), "_nul.txt");
+        for device in ["CON .txt", "com1.log", "COM¹", "lpt³.a.b", "CONIN$", "conout$", "Aux"] {
+            assert_eq!(safe_local_name(device).unwrap(), format!("_{device}"));
+        }
+        for file in ["CONFIG", "COM", "COM0", "COM10", "LPT", "console.txt", "nul_", "한COM1"] {
+            assert_eq!(safe_local_name(file).unwrap(), file);
+        }
+        assert_eq!(safe_local_name("x..").unwrap(), "x._");
         assert_eq!(safe_local_name("a:b?.txt").unwrap(), "a_b_.txt");
         assert_eq!(safe_local_name("trail.").unwrap(), "trail_");
         assert_eq!(safe_local_name("한글 파일.txt").unwrap(), "한글 파일.txt");

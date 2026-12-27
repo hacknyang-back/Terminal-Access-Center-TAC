@@ -547,10 +547,28 @@ fn is_tac(url: &tauri::Url) -> bool {
     }
 }
 
+/// There is no window yet, and a program that does not start without a word helps nobody.
+fn cannot_start(text: &str) {
+    eprintln!("{text}");
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        // SAFETY: two strings with a zero at the end
+        unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("HackNyang TAC").as_ptr(), MB_ICONERROR) };
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let (dir, portable) = data_dir();
-    let store = Arc::new(Store::open(&dir).expect("cannot open TAC data directory"));
+    let store = match Store::open(&dir) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            cannot_start(&format!("세션 저장소를 열 수 없어 TAC를 시작하지 못했습니다. 파일은 건드리지 않았습니다.\n\n{}\n{e}", dir.join("tac.db").display()));
+            std::process::exit(1);
+        }
+    };
     let state = AppState {
         store,
         prompts: Arc::new(ssh::HostKeyPrompts::default()),

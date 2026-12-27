@@ -1,6 +1,6 @@
 [package]
 name = "tac"
-version = "1.4.2"
+version = "1.5.0"
 description = "HackNyang TAC - Terminal Access Center"
 license = "Apache-2.0"
 edition = "2021"
@@ -32,7 +32,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 encoding_rs = "0.8"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Memory", "Win32_System_Registry"] }
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Memory", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = 3

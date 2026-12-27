@@ -407,7 +407,7 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
                   </div>
                   <span className="xfer-info" title={plain(tildify(t.notes.join("\n")), true)}>
                     {t.state === "running" && `${fmtSize(t.bytes)} / ${fmtSize(t.total)} · ${fmtSize(t.speed)}/s`}
-                    {t.state === "done" && `완료 · ${fmtSize(t.total)}${t.speed ? ` · ${fmtSize(t.speed)}/s` : ""}${t.skipped ? ` · ${t.skipped}개 건너뜀` : ""}`}
+                    {t.state === "done" && `${t.skipped ? "끝남" : "완료"} · ${fmtSize(t.total)}${t.speed ? ` · ${fmtSize(t.speed)}/s` : ""}${t.skipped ? ` · ${t.skipped}개 건너뜀` : ""}`}
                     {t.state === "cancelled" && "취소됨"}
                     {t.state === "failed" && <span className="err" title={plain(tildify(t.error ?? ""), true)}>실패: {plain(t.error ?? "", true)}</span>}
                   </span>

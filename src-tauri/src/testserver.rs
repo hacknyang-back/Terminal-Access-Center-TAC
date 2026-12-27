@@ -25,11 +25,20 @@ pub struct Seen {
     pub env: Mutex<Vec<(String, String)>>,
     /// refuses SFTP
     pub no_sftp: AtomicBool,
+    /// the files that it has (default: none, it only says where the user starts)
+    pub files: Mutex<Option<Arc<Mutex<crate::chaos::World>>>>,
 }
 
 pub struct TestServer {
     pub port: u16,
     pub seen: Arc<Seen>,
+    listening: tokio::task::JoinHandle<()>,
+}
+/// Otherwise each of them keeps its port to the end, and after some thousands there is none left.
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.listening.abort();
+    }
 }
 
 pub async fn start(port: u16) -> TestServer {
@@ -39,7 +48,7 @@ pub async fn start(port: u16) -> TestServer {
     let port = socket.local_addr().unwrap().port();
     let seen = Arc::new(Seen::default());
     let s = seen.clone();
-    tokio::spawn(async move {
+    let listening = tokio::spawn(async move {
         while let Ok((tcp, _)) = socket.accept().await {
             let (config, seen) = (config.clone(), s.clone());
             tokio::spawn(async move {
@@ -51,7 +60,7 @@ pub async fn start(port: u16) -> TestServer {
             });
         }
     });
-    TestServer { port, seen }
+    TestServer { port, seen, listening }
 }
 
 struct Client {
@@ -76,14 +85,22 @@ impl Handler for Client {
     async fn pty_request(&mut self, id: ChannelId, _: &str, _: u32, _: u32, _: u32, _: u32, _: &[(russh::Pty, u32)], s: &mut Session) -> Result<(), Self::Error> {
         s.channel_success(id)
     }
+    /// No commands here: whether a file has an access control list, nobody can tell. Said at once, or TAC waits for 20 s.
+    async fn exec_request(&mut self, id: ChannelId, _: &[u8], s: &mut Session) -> Result<(), Self::Error> {
+        s.channel_failure(id)?;
+        s.close(id)
+    }
     async fn subsystem_request(&mut self, id: ChannelId, name: &str, s: &mut Session) -> Result<(), Self::Error> {
         if self.seen.no_sftp.load(Ordering::SeqCst) || name != "sftp" {
-            s.channel_failure(id)?;
-            return s.close(id);
+            return s.channel_failure(id); // and the channel stays open, which is the harder case for TAC
         }
         s.channel_success(id)?;
         if let Some(ch) = self.channel.take() {
-            russh_sftp::server::run(ch.into_stream(), Home).await;
+            let files = self.seen.files.lock().clone();
+            match files {
+                Some(files) => russh_sftp::server::run(ch.into_stream(), crate::chaos::Fs::new(files)).await,
+                None => russh_sftp::server::run(ch.into_stream(), Home).await,
+            }
         }
         Ok(())
     }

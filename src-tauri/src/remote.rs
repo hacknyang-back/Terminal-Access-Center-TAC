@@ -6,6 +6,7 @@
 
 use crate::charset::Charset;
 use futures_util::future::join_all;
+use futures_util::FutureExt;
 use futures_util::stream::{FuturesOrdered, StreamExt};
 use parking_lot::Mutex;
 use russh_sftp::client::error::Error as SftpError;
@@ -22,6 +23,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 /// a slow link. Writes are 32 KB each, so at most 2 MB wait in line.
 const READS: usize = 16;
 const WRITES: usize = 64;
+/// with so few on the way, `Writer::finish` does not wait for the answers before it goes on
+const FEW: usize = 8;
 const READ_LEN: u32 = 256 * 1024 - 1024;
 const WRITE_LEN: usize = 32 * 1024 - 256;
 
@@ -50,6 +53,8 @@ pub struct Remote {
     held: Mutex<HashMap<String, (Weak<OpenFile>, usize)>>,
     /// nobody else opens a folder while a new number is being looked for
     opening: tokio::sync::Mutex<()>,
+    /// files that TAC made for itself and that may still be there
+    pub lost: Mutex<Vec<String>>,
 }
 
 impl Remote {
@@ -83,6 +88,7 @@ impl Remote {
             can_hold: Default::default(),
             held: Default::default(),
             opening: Default::default(),
+            lost: Default::default(),
         })
     }
 
@@ -334,13 +340,24 @@ impl Remote {
 
     async fn uid_from_file(&self, dir: &str) -> Option<u32> {
         let probe = rjoin(dir, &format!(".tac.{}.tacpart", uuid::Uuid::new_v4().simple()));
-        let f = self.open(&probe, OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE, Some(0o600)).await.ok()?;
+        // Written down first: the tab may be closed at any of these steps, and then `transfer` deletes it.
+        self.lost.lock().push(probe.clone());
+        let f = match self.open(&probe, OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE, Some(0o600)).await {
+            Ok(f) => f,
+            Err(SftpError::Status(_)) => {
+                self.lost.lock().retain(|p| *p != probe);
+                return None;
+            }
+            Err(_) => return None,
+        };
         let uid = match f.stat().await {
             Ok(md) => md.uid,
             Err(_) => self.lstat(&probe).await.ok().and_then(|md| md.uid),
         };
         drop(f);
-        let _ = self.remove_file(&probe).await;
+        if self.remove_file(&probe).await.is_ok() {
+            self.lost.lock().retain(|p| *p != probe);
+        }
         uid
     }
 
@@ -581,8 +598,17 @@ pub fn rjoin(dir: &str, name: &str) -> String {
 
 /// Waits for the answer to an "open" request in a task of its own. If the user cancels in the meantime, the answer still
 /// arrives and the file is closed; otherwise it would stay open on the server as long as the connection.
+///
+/// The request itself goes out here and not in that task. A task may start late, and who gives up deletes the file at
+/// once: "delete" came before "create" then, and the file stayed.
 async fn opened(raw: Arc<RawSftpSession>, answer: impl Future<Output = SftpResult<Handle>> + Send + 'static) -> SftpResult<OpenFile> {
-    tokio::spawn(async move { Ok(OpenFile { raw, id: Some(answer.await?.handle) }) }).await.map_err(|e| SftpError::IO(e.to_string()))?
+    let mut answer = Box::pin(answer);
+    let sent = std::future::poll_fn(|cx| std::task::Poll::Ready(answer.poll_unpin(cx))).await;
+    let file = move |h: Handle| OpenFile { raw, id: Some(h.handle) };
+    match sent {
+        std::task::Poll::Ready(h) => h.map(file),
+        std::task::Poll::Pending => tokio::spawn(async move { answer.await.map(file) }).await.map_err(|e| SftpError::IO(e.to_string()))?,
+    }
 }
 
 type Pending<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -639,15 +665,31 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// Waits until everything has arrived, on the disk if the server can tell.
-    pub async fn finish(mut self) -> SftpResult<()> {
-        while let Some(ack) = self.acks.pop_front() {
-            ack.await?;
+    /// Waits until everything has arrived, on the disk if the server can tell. Returns how long the file is there now,
+    /// if the server says so: some answer "written" to what they then lose.
+    pub async fn finish(mut self) -> SftpResult<Option<u64>> {
+        // A server answers questions about one file in their order. So for a small file all of them go at once: with many
+        // small files most of the time is spent waiting for answers.
+        while self.acks.len() > FEW {
+            self.acks.pop_front().expect("not empty").await?;
         }
-        if self.fsync {
-            self.file.raw.fsync(self.file.id()).await?;
+        let sync = async { if self.fsync { self.file.raw.fsync(self.file.id()).await.map(drop) } else { Ok(()) } };
+        let acks = async {
+            for ack in std::mem::take(&mut self.acks) {
+                ack.await?;
+            }
+            Ok::<(), SftpError>(())
+        };
+        let (written, synced, size) = tokio::join!(acks, sync, self.file.stat());
+        written?;
+        synced?;
+        match size {
+            // or it does not keep the order: then this is the answer to an early question
+            Ok(md) if md.size.is_some_and(|s| s < self.pos) => Ok(self.file.stat().await?.size),
+            Ok(md) => Ok(md.size),
+            Err(SftpError::Status(_)) => Ok(None),
+            Err(e) => Err(e),
         }
-        Ok(())
     }
 }
 
@@ -661,6 +703,29 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// What the server says about the open file. Empty if it does not tell.
+    pub fn stat(&self) -> impl Future<Output = SftpResult<FileAttributes>> + Send + use<> {
+        let (raw, id) = (self.file.raw.clone(), self.file.id());
+        async move {
+            match raw.fstat(id).await {
+                Err(SftpError::Status(_)) => Ok(FileAttributes::empty()),
+                md => Ok(md?.attrs),
+            }
+        }
+    }
+
+    /// The same, and the next part of the file.
+    pub async fn stat_and_next(&mut self) -> SftpResult<(FileAttributes, Option<Vec<u8>>)> {
+        let (md, part) = tokio::join!(self.stat(), self.next());
+        Ok((md?, part?))
+    }
+
+    /// Goes on reading at `pos`.
+    pub fn seek(&mut self, pos: u64) {
+        self.queue = FuturesOrdered::new();
+        (self.pos, self.len) = (pos, None); // the last answer may have been short only because the file ended there
+    }
+
     /// The next part of the file, `None` at the end.
     pub async fn next(&mut self) -> SftpResult<Option<Vec<u8>>> {
         let (want, len) = self.len.map_or((1, self.max), |l| (READS, l));
@@ -677,6 +742,10 @@ impl Reader {
         };
         if data.is_empty() {
             return Ok(None);
+        }
+        if data.len() > asked as usize {
+            // the rest would come once more with the next answer
+            return Err(SftpError::UnexpectedBehavior("서버가 요청한 것보다 많이 보냈습니다".into()));
         }
         self.len.get_or_insert(data.len() as u32);
         if data.len() < asked as usize {

@@ -1674,7 +1674,7 @@ async fn e2e_31_a_server_with_euc_kr() {
     assert_eq!(sftp::mkdir(&st, "a", &format!("{dir}/🐱")).await.unwrap_err().code, "BAD_NAME");
     assert_eq!(names(&st, "a", &format!("{dir}/보고서")).await, ["똠방각하.txt"]);
     sftp::remove(&st, "a", vec![dir.clone()]).await.unwrap();
-    assert!(sftp::list(&st, "a", &dir).await.is_err());
+    assert_eq!(sftp::list(&st, "a", &dir).await.unwrap_err().code, "NOT_FOUND");
     ssh::close_pane(&st, "t").await;
     std::fs::remove_dir_all(&l).ok();
 }
@@ -1805,6 +1805,13 @@ async fn e2e_34_same_names_and_a_link_to_the_top() {
     let (_, ev) = xfer(&st, "s", "5", "download", &format!("{d}/mix"), &path("got"), false).await;
     let failed: Vec<_> = ev.iter().filter(|e| e["type"] == "failed").map(|e| e["file"].clone()).collect();
     assert_eq!(failed, [format!("{d}/mix/a:b"), format!("{d}/mix/a?b")]);
+    // files that the kernel makes up: new every time, and without a size that means anything
+    for f in ["/proc/uptime", "/proc/meminfo", "/proc/version", "/sys/kernel/uevent_seqnum"] {
+        let (r, ev) = xfer(&st, "s", "6", "download", f, &path("got"), false).await;
+        r.unwrap_or_else(|e| panic!("{f}: {e}"));
+        assert!(!ev.iter().any(|e| e["type"] == "note"), "{f}: {ev:?}");
+        assert!(std::fs::metadata(local.join("got").join(f.rsplit('/').next().unwrap())).unwrap().len() > 0, "{f}");
+    }
     // an ordinary user may not write to "/": it has to fail, and not end up in the home folder
     sh(&format!("ln -s / '{d}/up'"));
     let before = names(&st, "s", &home).await;

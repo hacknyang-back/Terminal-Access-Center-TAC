@@ -1,0 +1,69 @@
+name: Chaos
+
+# The long version of src-tauri/src/chaos.rs: random transfers with several troubles at once. The short one runs with
+# every `cargo test`. Pushing to a branch `chaos/...` starts it. Nothing is published here.
+
+on:
+  push:
+    branches: ["chaos/**"]
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: How long
+        default: "40"
+
+permissions:
+  contents: read
+
+jobs:
+  chaos:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Libraries for the window
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev librsvg2-dev
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: score-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+
+      - name: Break it
+        working-directory: src-tauri
+        env:
+          TAC_CHAOS_OUT: ../broken
+          MINUTES: ${{ inputs.minutes || '40' }}
+          REF: ${{ github.ref_name }}
+        run: |
+          case $REF in chaos/short*) MINUTES=0 ;; esac
+          export TAC_CHAOS_MINUTES=$MINUTES TAC_CHAOS_SEED=$GITHUB_RUN_NUMBER"000000"
+          cargo test --locked --lib chaos -- --nocapture
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: broken-${{ matrix.os }}
+          path: broken
+          if-no-files-found: ignore

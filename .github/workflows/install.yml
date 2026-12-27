@@ -1,0 +1,66 @@
+name: Install
+
+# Installs, updates from the last release and removes TAC on a Windows that GitHub throws away (tests/install.mjs).
+# Pushing to a branch `install/...` starts it. Nothing is published here.
+
+on:
+  push:
+    branches: ["install/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BEFORE: v1.4.2
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: measure-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+
+      - run: npm ci
+
+      - name: Build the installer
+        run: npm run tauri build
+
+      - name: The last release, as people have it
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$BEFORE" -R "$GITHUB_REPOSITORY" -p '*-setup.exe' -D before
+          mv before/*-setup.exe before/setup.exe
+          rm -f new/setup.exe; mkdir -p new
+          v=$(node -p "require('./package.json').version")
+          cp src-tauri/target/release/bundle/nsis/*_"$v"_*-setup.exe new/setup.exe
+          echo "VERSION=$v" >>"$GITHUB_ENV"
+
+      - name: A Linux server on the same machine
+        shell: pwsh
+        run: ./tests/score/wsl.ps1
+
+      - name: Install, update, remove
+        run: node tests/install.mjs --old before/setup.exe --new new/setup.exe --version $env:VERSION

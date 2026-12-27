@@ -25,7 +25,9 @@ export class InputQueue {
       try {
         await this.send(data);
       } catch {
-        /* closed meanwhile: the "closed" event tells the user */
+        // Closed meanwhile: the "closed" event tells the user. What was typed after it must not arrive without it: the
+        // end of a command alone can be another command.
+        this.pending = "";
       }
     }
     this.busy = false;

@@ -12,7 +12,7 @@ export interface Transfer {
   state: "running" | "done" | "failed" | "cancelled";
   error?: string;
   skipped: number;
-  /** which files were skipped, and why (shown as a tooltip) */
+  /** which files were skipped, and why (shown as a tooltip). If the user did not choose that, also in `toKnow` */
   notes: string[];
   /** files that failed. Always shown */
   failed: string[];
@@ -29,7 +29,12 @@ export function applyTransferEvent(t: Transfer, ev: TransferEvent): Transfer {
     case "progress":
       return { ...t, bytes: ev.bytes, total: ev.total, speed: ev.speed, file: ev.file };
     case "skipped":
-      return { ...t, skipped: t.skipped + 1, notes: add(t.notes, 20, ev.file, ev.reason) };
+      return {
+        ...t,
+        skipped: t.skipped + 1,
+        notes: add(t.notes, 20, ev.file, ev.reason),
+        toKnow: ev.reason === "이미 있음" ? t.toKnow : add(t.toKnow, 200, ev.file, `옮기지 않음: ${ev.reason}`),
+      };
     case "failed":
       return { ...t, failed: add(t.failed, 200, ev.file, ev.error) };
     case "note":

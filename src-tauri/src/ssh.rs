@@ -416,10 +416,10 @@ pub fn resolve(state: &AppState, req: &ConnectRequest) -> CmdResult<Resolved> {
                 if let Some(b) = pw {
                     match secret::unprotect_str(&b) {
                         Ok(p) => r.password = Some(p),
-                        Err(_) => {
-                            // e.g. portable copy on another PC: drop the useless blob and ask again
-                            let _ = state.store.clear_password(id);
-                        }
+                        // A portable copy on another PC, or Windows cannot do it at this moment (its keys are not
+                        // loaded yet, the profile is broken). Nobody can tell which, so what is stored stays: the user
+                        // is asked, and a new password that is saved takes its place.
+                        Err(_) => {}
                     }
                 }
             }
@@ -1339,6 +1339,7 @@ mod flow_tests {
         async fn quiet(&self) -> usize {
             loop {
                 let n = self.len();
+                assert!(n < 100 * MOST, "this never ends, and all of it is in the memory");
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 if n == self.len() {
                     return n;
@@ -1373,6 +1374,41 @@ mod flow_tests {
         soon("UTF-8", || server.seen.typed.lock().ends_with("한".as_bytes())).await;
         close_pane(&st, "p").await;
         assert_eq!(set_charset(&st, "p", Charset::EucKr).unwrap_err().code, "NOT_CONNECTED");
+        std::fs::remove_dir_all(&st.store.data_dir).ok();
+    }
+
+    /// Another key than last time, or no way to know: never without the user.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn another_host_key_is_never_taken_in_silence() {
+        let (st, server) = (crate::e2e::state(), testserver::start(0).await);
+        let open = |answer: Option<bool>| {
+            let asked = Arc::new(PMutex::new(Vec::new()));
+            let (prompts, log, st) = (st.prompts.clone(), asked.clone(), st.clone());
+            let on_event = Channel::new(move |b| {
+                if let InvokeResponseBody::Json(s) = b {
+                    let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+                    if v["type"] == "hostKey" {
+                        log.lock().push(v["status"].as_str().unwrap().to_string());
+                        prompts.answer(v["requestId"].as_str().unwrap(), answer.expect("nobody should be asked"));
+                    }
+                }
+                Ok(())
+            });
+            let req = serde_json::json!({ "host": "127.0.0.1", "port": server.port, "username": "u", "auth": "password", "password": "p" });
+            async move {
+                let r = open_pane(&st, "p".into(), 1, serde_json::from_value(req).unwrap(), 80, 24, Channel::new(|_| Ok(())), on_event).await;
+                close_pane(&st, "p").await;
+                let asked = asked.lock().clone();
+                (r.is_ok(), asked)
+            }
+        };
+        assert_eq!(open(Some(true)).await, (true, vec!["new".into()]));
+        assert_eq!(open(None).await, (true, vec![]));
+        st.store.trust_host("127.0.0.1", server.port, "ssh-ed25519", "SHA256:other").unwrap();
+        assert_eq!(open(Some(false)).await, (false, vec!["changed".into()]));
+        assert_eq!(st.store.known_host("127.0.0.1", server.port).unwrap().unwrap().fingerprint, "SHA256:other");
+        st.store.break_known_hosts();
+        assert_eq!(open(None).await, (false, vec![]));
         std::fs::remove_dir_all(&st.store.data_dir).ok();
     }
 

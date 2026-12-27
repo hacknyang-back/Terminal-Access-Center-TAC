@@ -1,0 +1,26 @@
+{
+  "upload": true,
+  "overwrite": true,
+  "posix": false,
+  "links": true,
+  "syncs": false,
+  "copies": false,
+  "into": false,
+  "evil": false,
+  "files": [
+    {
+      "size": 261120,
+      "old": 400000
+    }
+  ],
+  "troubles": [
+    {
+      "what": "loses",
+      "from": 0
+    },
+    {
+      "what": "refuse",
+      "at": 28
+    }
+  ]
+}

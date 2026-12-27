@@ -1,0 +1,121 @@
+name: Score
+
+# Marks the last release and the code here against the same answer key (tests/score), on machines that GitHub throws
+# away afterwards. Pushing to a branch `score/...` starts it. Nothing is published here.
+
+on:
+  push:
+    branches: ["score/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BEFORE: v1.4.2
+  SEEDS: "1 2 3"
+  PYTHONUTF8: "1"
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Libraries for the window, and the servers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev librsvg2-dev openssh-server acl dosfstools
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: score-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+
+      - name: Build both
+        run: |
+          bash tests/score/build.sh "$BEFORE" >old.txt
+          bash tests/score/build.sh . >new.txt
+          cat old.txt new.txt
+
+      - name: Mark both
+        run: |
+          sudo TAC_THROWAWAY=1 tests/sshd.sh /tmp/tackeys
+          chmod o+x "$HOME" # the server's side reads its scripts here
+          python3 tests/score/run.py --exe "$BEFORE=$(cat old.txt)" --exe "new=$(cat new.txt)" --seed $SEEDS \
+            --work /tmp/score --out marks --server-root /home/tacuser/score --big 1024 --small '["sh", "tests/score/small.sh"]' --fold '["sh", "tests/score/fold.sh"]' \
+            --server-python '["sudo", "-u", "tacuser", "env", "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1", "python3"]' \
+            --server-look '["sudo", "env", "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1", "python3"]' \
+            --local-look '["sudo", "env", "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1", "python3"]'
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: marks-linux
+          path: marks
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: score-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+
+      # WSL 1 cannot hold a name that is not UTF-8, on no kind of disk. Those are left out here (--wsl) and only marked
+      # on Linux.
+      - name: A Linux server on the same machine
+        shell: pwsh
+        run: ./tests/score/wsl.ps1
+
+      - name: Build both
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          bash tests/score/build.sh "$BEFORE" >old.txt
+          bash tests/score/build.sh . >new.txt
+          cat old.txt new.txt
+
+      - name: Mark both
+        shell: pwsh
+        run: |
+          $here = (wsl -d score -- wslpath -u ("$PWD\tests\score" -replace '\\', '/')).Trim()
+          $work = (wsl -d score -- wslpath -u 'C:/score-work').Trim()
+          $env:MSYS_NO_PATHCONV = 1
+          python tests/score/run.py --exe "$env:BEFORE=$(Get-Content old.txt)" --exe "new=$(Get-Content new.txt)" --seed $env:SEEDS.Split(' ') `
+            --work C:\score-work --out marks --server-root /home/tacuser/score --server-here $here --server-work $work --big 1024 --wsl `
+            --server-python '["wsl", "-d", "score", "-u", "tacuser", "--", "env", "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1", "python3"]' `
+            --server-look '["wsl", "-d", "score", "-u", "root", "--", "env", "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1", "python3"]'
+          exit $LASTEXITCODE
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: marks-windows
+          path: marks

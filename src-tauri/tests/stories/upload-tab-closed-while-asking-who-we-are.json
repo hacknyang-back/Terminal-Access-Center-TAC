@@ -1,0 +1,1 @@
+{"posix": false, "links": false, "copies": false, "into": true, "files": [{"size": 262144, "old": null}], "troubles": [{"what": "slow", "at": 8, "ms": 32}, {"what": "close", "at": 14}, {"what": "twice"}]}

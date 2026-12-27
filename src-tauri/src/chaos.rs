@@ -234,6 +234,9 @@ impl World {
     fn appears(&mut self, file: usize) {
         let foreign = b"of somebody else".to_vec();
         if self.story.upload {
+            if !self.names.contains_key("/dst/d") {
+                return; // no file without its folder
+            }
             self.put(&format!("/dst/d/{}", file_name(file)), false, foreign.clone());
         } else {
             let dir = self.hands.local.join("dst").join("d");

@@ -6,6 +6,7 @@
 
 use crate::charset::Charset;
 use futures_util::future::join_all;
+use futures_util::FutureExt;
 use futures_util::stream::{FuturesOrdered, StreamExt};
 use parking_lot::Mutex;
 use russh_sftp::client::error::Error as SftpError;
@@ -597,8 +598,17 @@ pub fn rjoin(dir: &str, name: &str) -> String {
 
 /// Waits for the answer to an "open" request in a task of its own. If the user cancels in the meantime, the answer still
 /// arrives and the file is closed; otherwise it would stay open on the server as long as the connection.
+///
+/// The request itself goes out here and not in that task. A task may start late, and who gives up deletes the file at
+/// once: "delete" came before "create" then, and the file stayed.
 async fn opened(raw: Arc<RawSftpSession>, answer: impl Future<Output = SftpResult<Handle>> + Send + 'static) -> SftpResult<OpenFile> {
-    tokio::spawn(async move { Ok(OpenFile { raw, id: Some(answer.await?.handle) }) }).await.map_err(|e| SftpError::IO(e.to_string()))?
+    let mut answer = Box::pin(answer);
+    let sent = std::future::poll_fn(|cx| std::task::Poll::Ready(answer.poll_unpin(cx))).await;
+    let file = move |h: Handle| OpenFile { raw, id: Some(h.handle) };
+    match sent {
+        std::task::Poll::Ready(h) => h.map(file),
+        std::task::Poll::Pending => tokio::spawn(async move { answer.await.map(file) }).await.map_err(|e| SftpError::IO(e.to_string()))?,
+    }
 }
 
 type Pending<T> = Pin<Box<dyn Future<Output = T> + Send>>;

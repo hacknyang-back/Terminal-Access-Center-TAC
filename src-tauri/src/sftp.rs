@@ -1446,7 +1446,7 @@ impl Uploads<'_> {
         }
         let sent = stop
             .or(async {
-                let sent = send_whole(&mut src, r, &file, j, &op, pr, stop).await?;
+                let sent = send_whole(&mut src, r, &file, &tmp, j, &op, pr, stop).await?;
                 Ok((sent, file))
             })
             .await;
@@ -1932,7 +1932,8 @@ const GREW: &str = "옮기는 동안 원본 파일에 내용이 더 붙었습니
 /// Sends the local file as it was at one moment. If somebody writes to it while it is read, the parts may never have
 /// been in it together: then it is read again. Either nothing in what was sent has changed (a log that only grows), or
 /// it is sent again.
-async fn send_whole(src: &mut tokio::fs::File, r: &Remote, to: &OpenFile, j: &Job, op: &str, pr: &mut Progress<'_>, stop: &Stop<'_>) -> CmdResult<Passed> {
+#[allow(clippy::too_many_arguments)]
+async fn send_whole(src: &mut tokio::fs::File, r: &Remote, to: &OpenFile, at: &str, j: &Job, op: &str, pr: &mut Progress<'_>, stop: &Stop<'_>) -> CmdResult<Passed> {
     async fn looks(f: &tokio::fs::File, j: &Job) -> CmdResult<(u64, Option<std::time::SystemTime>)> {
         let md = f.metadata().await.map_err(|e| map_err(&j.src, e))?;
         Ok((md.len(), md.modified().ok()))
@@ -1943,7 +1944,11 @@ async fn send_whole(src: &mut tokio::fs::File, r: &Remote, to: &OpenFile, j: &Jo
     for _ in 0..PASSES {
         pr.done = done;
         let before = looks(src, j).await?;
-        let (sent, there) = send(src, r, to, j, op, pr, Some(stop)).await?;
+        let (sent, mut there) = send(src, r, to, j, op, pr, Some(stop)).await?;
+        if there.is_none() {
+            // "It did not say" is not "it is all there": asked once more, and by name.
+            there = fstat(r, to, at).await.map_err(|e| map_err(op, e))?.size;
+        }
         if let Some(there) = there.filter(|there| *there < sent.size) {
             return Err(write_err(op, format!("{} 바이트를 보냈는데 서버에는 {there} 바이트만 있습니다", sent.size)));
         }
@@ -2604,6 +2609,8 @@ mod other_servers {
         no_modes: bool,
         no_uids: bool,
         no_fstat: bool,
+        /// says "written", but the last byte of every WRITE is lost
+        loses_bytes: bool,
         refuses_setstat: bool,
         refuses_remove: bool,
         /// new files always get this mode
@@ -2985,6 +2992,9 @@ mod other_servers {
                 n.data[offset as usize..offset as usize + data.len()].copy_from_slice(&data);
                 Ok(at.ends_with(".tacpart"))
             })?;
+            if self.h.loses_bytes {
+                self.with(&h, |_, n| Ok(n.data.pop()))?;
+            }
             if part && self.h.chmods_target {
                 self.files.lock().get_mut("/f").unwrap().mode = FILE | 0o600;
             }
@@ -4181,6 +4191,37 @@ mod other_servers {
         let (r, files) = run(Habits { close_fails: true, ..swaps()[0].1 }, &[("/f", node(FILE | 0o644, ME, "old"))], "/f", false).await;
         r.unwrap();
         assert_eq!(files["/f"].data, b"new");
+    }
+
+    /// Found by the long run of chaos.rs: the server lost what it was sent, and refused to say how long the file is.
+    /// TAC took that for "all there". Written into the old file, even the size was right: it was that of the old one.
+    #[tokio::test]
+    async fn no_answer_about_the_size_is_not_a_yes() {
+        for (what, h) in swaps() {
+            for start in [vec![], vec![("/f", node(FILE | 0o644, ME, "older"))], vec![("/f", Node { acl: true, ..node(FILE | 0o644, ME, "older") })]] {
+                let (r, files) = run(Habits { loses_bytes: true, no_fstat: true, ..h }, &start, "/f", false).await;
+                assert_eq!(r.map_err(|e| e.code), Err("WRITE_FAILED"), "{what}, {start:?}");
+                assert_eq!(files, start.iter().map(|(p, n)| (p.to_string(), n.clone())).collect(), "{what}");
+            }
+        }
+    }
+
+    /// Found by the long run of chaos.rs: the tab was closed at the moment when TAC made a file. "Delete it" went out
+    /// before "make it", and the file stayed for ever.
+    #[tokio::test]
+    async fn a_file_is_asked_for_before_anybody_can_give_up() {
+        let files: Files = Default::default();
+        let (here, there) = tokio::io::duplex(1 << 20);
+        russh_sftp::server::run(there, server(&files, Habits::default(), &Log::default())).await;
+        let r = Remote::new(here, 10, Charset::Utf8).await.unwrap();
+        tokio::select! {
+            biased;
+            _ = create_remote(&r, "/.a.12345678.tacpart", None) => panic!("that was fast"),
+            _ = async {} => {}
+        }
+        let _ = r.remove_file("/.a.12345678.tacpart").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(files.lock().is_empty(), "it is still there");
     }
 
     /// A temporary name that the server does not want to delete is no secret.

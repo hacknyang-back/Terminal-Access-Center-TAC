@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod chaos;
 mod charset;
 #[cfg(test)]
 mod e2e;

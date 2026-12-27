@@ -25,6 +25,8 @@ pub struct Seen {
     pub env: Mutex<Vec<(String, String)>>,
     /// refuses SFTP
     pub no_sftp: AtomicBool,
+    /// the files that it has (default: none, it only says where the user starts)
+    pub files: Mutex<Option<Arc<Mutex<crate::chaos::World>>>>,
 }
 
 pub struct TestServer {
@@ -83,7 +85,11 @@ impl Handler for Client {
         }
         s.channel_success(id)?;
         if let Some(ch) = self.channel.take() {
-            russh_sftp::server::run(ch.into_stream(), Home).await;
+            let files = self.seen.files.lock().clone();
+            match files {
+                Some(files) => russh_sftp::server::run(ch.into_stream(), crate::chaos::Fs::new(files)).await,
+                None => russh_sftp::server::run(ch.into_stream(), Home).await,
+            }
         }
         Ok(())
     }

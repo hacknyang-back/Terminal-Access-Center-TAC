@@ -62,19 +62,19 @@ fn env(k: &str, d: &str) -> String {
 }
 
 /// A line to the server that counts, can be slow and can break.
-struct Line {
-    port: u16,
-    bytes: Arc<AtomicU64>,
-    cut: Arc<AtomicBool>,
+pub struct Line {
+    pub port: u16,
+    pub bytes: Arc<AtomicU64>,
+    pub cut: Arc<AtomicBool>,
 }
 
-async fn line(rate: Option<u64>) -> Line {
+pub async fn line(server: u16, rate: Option<u64>) -> Line {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let line = Line { port: l.local_addr().unwrap().port(), bytes: Default::default(), cut: Default::default() };
     let (bytes, cut) = (line.bytes.clone(), line.cut.clone());
     tokio::spawn(async move {
         while let Ok((c, _)) = l.accept().await {
-            let s = TcpStream::connect((env("TAC_E2E_HOST", "127.0.0.1"), env("TAC_E2E_PORT", "2222").parse::<u16>().unwrap())).await.unwrap();
+            let s = TcpStream::connect((env("TAC_E2E_HOST", "127.0.0.1"), server)).await.unwrap();
             let (_, _) = (c.set_nodelay(true), s.set_nodelay(true));
             let ((cr, cw), (sr, sw)) = (c.into_split(), s.into_split());
             for (mut from, mut to) in [(cr, sw), (sr, cw)] {
@@ -150,7 +150,7 @@ fn locked(path: &str) -> std::fs::File {
 
 async fn run(st: &Arc<AppState>, plan: &Plan, s: &Step, phase: u32, said: &Said) {
     let first = phase == 1;
-    let l = line(s.rate.filter(|_| first)).await;
+    let l = line(env("TAC_E2E_PORT", "2222").parse().unwrap(), s.rate.filter(|_| first)).await;
     let id = format!("{}-{phase}", s.id);
     let req = serde_json::json!({
         "host": "127.0.0.1", "port": l.port, "username": env("TAC_E2E_USER", "tacuser"), "auth": "password",

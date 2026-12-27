@@ -227,7 +227,8 @@ class Key:
             p = f"덮기/{i:02d} {mode:o}"
             readonly = self.dst == "local" and self.windows and not mode & 0o200
             self.add(p, size=size, mode=0o644, want="either" if readonly else "same", keeps=mode)
-            self.before(p, [200, 0, 90 * KB, 5000][i // 4 % 4], mode)
+            old = [200, 0, 90 * KB, 5000][i // 4 % 4]
+            self.before(p, old if old != size else 1, mode)  # nobody could tell two empty files apart
         if self.dst == "local" and self.windows:
             self.add("덮기/나만 읽는 파일", size=700)
             self.before("덮기/나만 읽는 파일", 600, mine=True)  # an access list that says: only me
@@ -347,6 +348,8 @@ def plant(a):
                 subprocess.run(["icacls", p[4:], "/inheritance:r", "/grant:r", f"{os.environ['USERNAME']}:F"], check=True, stdout=subprocess.DEVNULL)
             if it["mode"] is not None and it["kind"] != "link":
                 modes.append((p, it["mode"]))
+            if os.name != "nt" and "\udc" in ascii(p) and os.fsencode(os.path.basename(p)) not in os.listdir(os.fsencode(os.path.dirname(p))):
+                sys.exit(f"{p!a}: this disk stores another name than the one it is given, so it cannot hold this server's files")
     for p, mode in reversed(modes):  # last: a closed folder takes no more files
         os.chmod(p, mode if os.name != "nt" else (stat.S_IREAD if not mode & 0o200 else stat.S_IREAD | stat.S_IWRITE))
     print(f"planted for {a.side}")

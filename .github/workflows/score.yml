@@ -88,7 +88,7 @@ jobs:
             src-tauri/target
           key: score-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock') }}
 
-      # A real Linux file system: Windows itself could not even hold the names that this is about.
+      # WSL 1 keeps its files on NTFS, which holds no name that is not UTF-8. Those folders are disks in memory (--raw).
       - name: A Linux server on the same machine
         shell: pwsh
         run: ./tests/score/wsl.ps1
@@ -109,6 +109,7 @@ jobs:
           $env:MSYS_NO_PATHCONV = 1
           python tests/score/run.py --exe "$env:BEFORE=$(Get-Content old.txt)" --exe "new=$(Get-Content new.txt)" --seed $env:SEEDS.Split(' ') `
             --work C:\score-work --out marks --server-root /home/tacuser/score --server-here $here --server-work $work --big 1024 `
+            --raw ('["wsl", "-d", "score", "-u", "root", "--", "sh", "' + $here + '/small.sh"]') `
             --server-python '["wsl", "-d", "score", "-u", "tacuser", "--", "env", "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1", "python3"]' `
             --server-look '["wsl", "-d", "score", "-u", "root", "--", "env", "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1", "python3"]'
           exit $LASTEXITCODE

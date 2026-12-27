@@ -1,4 +1,4 @@
-# A Linux server inside this Windows, for tests/score and tests/chaos: Ubuntu in WSL 1, which shares the network with
+# A Linux server inside this Windows, for tests/score: Ubuntu in WSL 1, which shares the network with
 # Windows and needs no virtual machine. Only on a machine that GitHub throws away.
 $ErrorActionPreference = 'Stop'
 if (-not $env:GITHUB_ACTIONS) { throw 'Only on a machine of GitHub Actions.' }
@@ -12,6 +12,9 @@ if ($LASTEXITCODE) { throw 'WSL does not work here.' }
 $tests = (wsl -d score -- wslpath -u ("$PWD\tests" -replace '\\', '/')).Trim()
 wsl -d score -u root -- bash -c "export DEBIAN_FRONTEND=noninteractive; apt-get update -q && apt-get install -qy --no-install-recommends openssh-server acl python3 sudo"
 if ($LASTEXITCODE) { throw 'The packages could not be installed.' }
+# The names of an EUC-KR server need a disk that takes every byte. Better to know now than after an hour.
+wsl -d score -u root -- env PYTHONUTF8=1 python3 -c "import os,subprocess;os.mkdir('/raw');subprocess.run(['mount','-t','tmpfs','tmpfs','/raw'],check=True);open(b'/raw/'+bytes([0xc7,0xd1]),'w').close();print(os.listdir(b'/raw'));assert os.listdir(b'/raw')==[bytes([0xc7,0xd1])]"
+if ($LASTEXITCODE) { throw 'No disk here can hold a name that is not UTF-8.' }
 # holds the Linux side awake
 Start-Process wsl -ArgumentList '-d', 'score', '-u', 'root', '--', 'sleep', '86400' -WindowStyle Hidden
 wsl -d score -u root -- env TAC_THROWAWAY=1 TAC_NO_ACL=1 bash "$tests/sshd.sh" /tmp/tackeys

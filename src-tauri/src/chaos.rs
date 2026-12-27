@@ -119,7 +119,8 @@ impl Dice {
 fn story(seed: u64) -> Story {
     let mut d = Dice(seed.wrapping_mul(7919));
     let upload = d.chance(50);
-    let size = |d: &mut Dice| d.one(&[0, 1, 700, 32_512, 32_513, 100_000, 261_120, 262_144, 300_000, 700_000]);
+    // The last one is more than TAC has on the way at once: only then a file can change while the rest is still unread.
+    let size = |d: &mut Dice| d.one(&[0, 1, 700, 32_512, 32_513, 100_000, 261_120, 262_144, 300_000, 700_000, 3_000_000]);
     let files: Vec<_> = (0..1 + d.below(3)).map(|_| Planted { size: size(&mut d), old: if d.chance(60) { Some(d.one(&[0, 5, 40_000, 400_000])) } else { None } }).collect();
     let data: usize = files.iter().map(|f| f.size).sum();
     let requests = if upload { 8 + files.len() * 14 + data / 32_512 } else { 6 + files.len() * 6 + data / 261_120 * 2 };

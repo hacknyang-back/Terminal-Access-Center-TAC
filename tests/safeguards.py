@@ -26,7 +26,7 @@ SAFEGUARDS = [
     ("R1", "서버에 다 올라갔는지 크기를 확인", SFTP, "there.filter(|there| *there < sent.size)", "there.filter(|_| false)", RUST),
     ("R1", "서버가 달라는 것보다 많이 보내면 거절", REMOTE, "if data.len() > asked as usize {", "if false {", RUST),
     ("R1", "실패한 파일이 있으면 끝을 실패로", SFTP, "1 => Err(failures.remove(0).error),", "1 => Ok(pr.done),", RUST),
-    ("R1", "디스크에 쓰였다는 서버의 답을 기다림", REMOTE, "self.file.raw.fsync(self.file.id()).await.map(drop)", "{ let _ = self.file.raw.fsync(self.file.id()).await; Ok(()) }", RUST),
+    ("R1", "디스크에 쓰였다는 서버의 답을 기다림", REMOTE, "self.file.raw.fsync(self.file.id()).await.map(drop)", "{ let _ = self.file.raw.fsync(self.file.id()).await; Ok::<(), SftpError>(()) }", RUST),
     ("R2", "원래 파일 안에 쓰기 전에 원래 내용을 복사", SFTP, "now.size.filter(|len| tmp.is_some() &&", "now.size.filter(|len| false && tmp.is_some() &&", RUST),
     ("R2", "덮어쓰는 파일의 권한을 따라감", SFTP, "if let Err(e) = local::same_rights(&dest, &tmp) {", "if let Err(e) = Ok::<(), std::io::Error>(()) {", RUST),
     ("R2", "임시 파일에 받고 이름을 바꿈", SFTP, "exact(new_part_name(&j.dest, std::path::MAIN_SEPARATOR))", "{ let _ = std::fs::remove_file(&dest); dest.clone() }", RUST),
@@ -81,9 +81,9 @@ def main(a):
                 f.write(text)
         by = failed(out)
         if code and not by:
-            sys.exit(f"{what}: this did not even compile, so it says nothing:\n" + out[-4000:])
+            print(f"{what}: this did not even compile, so it says nothing:\n" + out[-3000:])
         result.append({"rule": rule, "safeguard": what, "noticed": bool(by), "by": by})
-        print(f"{'알아챔' if by else '모름  '} {rule} {what} ({time.time() - start:.0f} s) {', '.join(by[:4])}", flush=True)
+        print(f"{'알아챔' if by else '컴파일 안 됨' if code else '모름  '} {rule} {what} ({time.time() - start:.0f} s) {', '.join(by[:4])}", flush=True)
     seen = sum(r["noticed"] for r in result)
     print(f"안전장치 {len(result)}개를 하나씩 뺐을 때 시험이 알아챈 것: {seen}개")
     if os.environ.get("GITHUB_STEP_SUMMARY"):

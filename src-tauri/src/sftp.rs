@@ -279,8 +279,12 @@ pub async fn open(
         if !old.is_empty() {
             tokio::spawn(async move {
                 for p in old {
-                    if !matches!(conn.r.remove_file(&p).await, Ok(()) | Err(SftpError::Status(_))) {
-                        orphans.lock().entry(conn.account.clone()).or_default().push(p); // gone again
+                    match conn.r.remove_file(&p).await {
+                        Ok(()) => {}
+                        Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {}
+                        // the server refuses: the end of the next transfer tries again, and tells the user
+                        Err(SftpError::Status(_)) => conn.r.lost.lock().push(p),
+                        Err(_) => orphans.lock().entry(conn.account.clone()).or_default().push(p), // gone again
                     }
                 }
             });
@@ -655,6 +659,8 @@ struct Job {
     size: u64,
     is_dir: bool,
     overwrite: bool,
+    /// The time of the last change to the file on the server, and when the server said so (see `receive`).
+    seen: Option<(Option<u32>, Instant)>,
 }
 
 /// Something that could not be transferred. One unreadable file must not stop a whole folder.
@@ -678,7 +684,9 @@ struct Progress<'a> {
     leftover: &'a mut Vec<Leftover>,
     /// the user knows that this drive cannot mark downloads
     unmarked: bool,
-    /// what this download has been through on this PC (see `place`), and what it is on the server
+    /// What this transfer has been through, and where that came from. For a download: the place on this PC (see
+    /// `place`) and the path on the server. For an upload: the name without what some servers ignore (see `folded`),
+    /// and the exact one.
     landed: HashMap<PathBuf, String>,
 }
 
@@ -931,7 +939,7 @@ fn plan_local(it: &TransferItem, jobs: &mut Vec<Job>, failures: &mut Vec<Failure
         };
         if md.file_type().is_symlink() {
             match exact(&p).metadata() {
-                Ok(t) if t.is_file() => jobs.push(Job { src: file, dest, size: t.len(), is_dir: false, overwrite }),
+                Ok(t) if t.is_file() => jobs.push(Job { src: file, dest, size: t.len(), is_dir: false, overwrite, seen: None }),
                 t => {
                     let _ = ev.send(TransferEvent::Skipped { file, reason: link_reason(t.is_ok()).into() });
                 }
@@ -945,14 +953,21 @@ fn plan_local(it: &TransferItem, jobs: &mut Vec<Job>, failures: &mut Vec<Failure
                     continue;
                 }
             };
-            jobs.push(Job { src: file, dest: dest.clone(), size: 0, is_dir: true, overwrite });
+            jobs.push(Job { src: file, dest: dest.clone(), size: 0, is_dir: true, overwrite, seen: None });
             children.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
             for e in children {
-                let n = e.file_name().to_string_lossy().to_string();
-                stack.push((p.join(e.file_name()), rjoin(&dest, &n)));
+                match e.file_name().to_str() {
+                    Some(n) => stack.push((p.join(n), rjoin(&dest, n))),
+                    // with the broken part replaced it would be another name, over there and in every message
+                    None => {
+                        let file = e.path().to_string_lossy().to_string();
+                        let error = CmdError::new("BAD_NAME", format!("{file}: 이름에 글자가 아닌 것이 있어 옮길 수 없습니다"));
+                        failures.push(Failure { file, error });
+                    }
+                }
             }
         } else {
-            jobs.push(Job { src: file, dest, size: md.len(), is_dir: false, overwrite });
+            jobs.push(Job { src: file, dest, size: md.len(), is_dir: false, overwrite, seen: None });
         }
     }
 }
@@ -994,7 +1009,7 @@ async fn plan_remote(
             match stop.or(async { r.stat(&p).await.map_err(|e| map_err(&p, e)) }).await {
                 Err(e) if is_final(&e) => return Err(e),
                 Ok(t) if t.file_type().is_file() => {
-                    jobs.push(Job { src: p, dest: dest.to_string_lossy().into(), size: t.size.unwrap_or(0), is_dir: false, overwrite })
+                    jobs.push(Job { src: p, dest: dest.to_string_lossy().into(), size: t.size.unwrap_or(0), is_dir: false, overwrite, seen: Some((t.mtime, Instant::now())) })
                 }
                 t => {
                     let _ = ev.send(TransferEvent::Skipped { file: p, reason: link_reason(t.is_ok()).into() });
@@ -1010,7 +1025,7 @@ async fn plan_remote(
                     continue;
                 }
             };
-            jobs.push(Job { src: p.clone(), dest: dest.to_string_lossy().into(), size: 0, is_dir: true, overwrite });
+            jobs.push(Job { src: p.clone(), dest: dest.to_string_lossy().into(), size: 0, is_dir: true, overwrite, seen: None });
             let mut kids = Vec::new();
             for (n, _) in rd {
                 match safe_local_name(&n) {
@@ -1022,7 +1037,7 @@ async fn plan_remote(
             kids.sort_by(|a, b| b.0.cmp(&a.0));
             stack.extend(kids);
         } else if ft.is_file() {
-            jobs.push(Job { src: p, dest: dest.to_string_lossy().into(), size: lmd.size.unwrap_or(0), is_dir: false, overwrite });
+            jobs.push(Job { src: p, dest: dest.to_string_lossy().into(), size: lmd.size.unwrap_or(0), is_dir: false, overwrite, seen: Some((lmd.mtime, Instant::now())) });
         } else {
             let _ = ev.send(TransferEvent::Skipped { file: p, reason: "일반 파일이 아님".into() });
         }
@@ -1067,6 +1082,28 @@ fn conflict(j: &Job, there: &Existing) -> Option<CmdError> {
 fn skip_existing(j: &Job, pr: &mut Progress<'_>) {
     pr.done += j.size;
     let _ = pr.ch.send(TransferEvent::Skipped { file: j.dest.clone(), reason: "이미 있음".into() });
+}
+
+/// The path as a server may see it that tells neither upper from lower case nor the two ways to write Korean (macOS
+/// writes each syllable in its parts). Two paths that are the same like this can be two files or one.
+fn folded(path: &str) -> PathBuf {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars().flat_map(char::to_lowercase) {
+        let last = out.chars().next_back().map_or(0, u32::from);
+        let whole = match (last, u32::from(c)) {
+            (l @ 0x1100..=0x1112, v @ 0x1161..=0x1175) => Some(0xac00 + ((l - 0x1100) * 21 + v - 0x1161) * 28),
+            (s @ 0xac00..=0xd7a3, t @ 0x11a8..=0x11c2) if (s - 0xac00) % 28 == 0 => Some(s + t - 0x11a7),
+            _ => None,
+        };
+        match whole.and_then(char::from_u32) {
+            Some(syllable) => {
+                out.pop();
+                out.push(syllable);
+            }
+            None => out.push(c),
+        }
+    }
+    out.into()
 }
 
 /// Everything an upload needs to know besides the file itself.
@@ -1202,15 +1239,35 @@ impl Uploads<'_> {
             self.folders.insert(j.dest.clone(), Arc::new(f));
             return Ok(());
         }
-        if matches!(there, Existing::File) && !j.overwrite {
-            skip_existing(j, pr);
-            return Ok(());
+        if matches!(there, Existing::File) {
+            if let Some(first) = pr.landed.get(&folded(&j.dest)).filter(|first| **first != j.dest) {
+                if !self.stop.or(self.both_there(&op, first, &j.dest)).await? {
+                    // whatever the user agreed to replace, it was not a file of this upload
+                    let text = format!("{op}: 이 서버에서는 방금 올린 {first} 파일과 이름이 같아져 올리지 않았습니다. 다른 폴더에 따로 올리세요");
+                    return Err(CmdError::new("SAME_NAME", text));
+                }
+            }
+            if !j.overwrite {
+                skip_existing(j, pr);
+                return Ok(());
+            }
         }
         let to = self.stop.or(real_dest(self.r, folder, name, stat.ok(), link)).await?;
         self.stop.or(self.consent.folder(self.r, &to.folder)).await?; // a link may have led somewhere else
         self.file(j, to, pr).await?;
+        pr.landed.entry(folded(&j.dest)).or_insert_with(|| j.dest.clone());
         let _ = pr.ch.send(TransferEvent::FileDone { file: j.dest.clone() });
         Ok(())
+    }
+
+    /// Are these two files on the server, or is it one that answers to both names? macOS, Windows and some drives do not
+    /// tell upper from lower case. Their lists of a folder show the one name that there is.
+    async fn both_there(&self, op: &str, a: &str, b: &str) -> CmdResult<bool> {
+        let Some((x, y)) = a.split('/').zip(b.split('/')).find(|(x, y)| x != y) else { return Ok(false) };
+        let same = a.split('/').zip(b.split('/')).take_while(|(x, y)| x == y).fold(String::new(), |at, (x, _)| at + x + "/");
+        let at = if same.is_empty() { "." } else { &same };
+        let list = self.r.list(at).await.map_err(|e| map_err(&format!("{op}: 폴더 읽기 {at}"), e))?;
+        Ok([x, y].iter().all(|n| list.iter().any(|(name, _)| name == n)))
     }
 
     /// Makes the folder `name` if there is none.
@@ -1252,6 +1309,7 @@ impl Uploads<'_> {
     async fn file(&self, j: &Job, to: Target, pr: &mut Progress<'_>) -> CmdResult<()> {
         let (r, stop, folder) = (self.r, self.stop, &to.folder);
         let (at, real) = (folder.join(&to.name), folder.show(&to.name));
+        let other_owner = AtomicBool::new(false);
         let op = if real == j.dest { format!("업로드 {real}") } else { format!("업로드 {} (실제 위치 {real})", j.dest) };
         let err = |e: SftpError| map_err(&op, e);
         let mut src = tokio::fs::File::open(exact(&j.src)).await.map_err(|e| map_err(&j.src, e))?;
@@ -1310,7 +1368,9 @@ impl Uploads<'_> {
                 (acl, into)
             };
             if !into {
-                return Ok((create_replacement(r, &tmp, file, old, &op).await?, How::Swap, acl));
+                let (file, owner_kept) = create_replacement(r, &tmp, file, old, &op).await?;
+                other_owner.store(!owner_kept, Ordering::SeqCst);
+                return Ok((file, How::Swap, acl));
             }
             if !writable {
                 return Err(CmdError::new(
@@ -1381,6 +1441,10 @@ impl Uploads<'_> {
                     return Err(changed_meanwhile(&op));
                 }
                 self.swap(&to, &tmp_name, file, acl, &op, pr).await?;
+                if other_owner.load(Ordering::SeqCst) {
+                    let text = "올렸지만 서버가 원래 소유자나 그룹을 유지해 주지 않아 바뀌었습니다. 이 파일을 쓰는 프로그램이 읽을 수 있는지 확인하세요";
+                    let _ = pr.ch.send(TransferEvent::Note { file: j.dest.clone(), text: text.into() });
+                }
             }
             How::Into => {
                 self.write_into(j, &to, &tmp_name, file, &mut src, sent, &op, pr).await?;
@@ -2090,18 +2154,20 @@ async fn keep_private(r: &Remote, f: &OpenFile, path: &str, old: &FileAttributes
 
 /// Prepares `f`, the new empty file at `path`, to take the place of `old`: the same mode, and the same owner and group
 /// as far as the server lets us. Settled before any data, and through the open handle: by name, somebody else who can
-/// write to the folder could swap the file for a link and have the mode of another file changed.
-async fn create_replacement(r: &Remote, path: &str, f: OpenFile, old: &FileAttributes, op: &str) -> CmdResult<OpenFile> {
+/// write to the folder could swap the file for a link and have the mode of another file changed. `false`: the owner or the
+/// group is another one now.
+async fn create_replacement(r: &Remote, path: &str, f: OpenFile, old: &FileAttributes, op: &str) -> CmdResult<(OpenFile, bool)> {
     let err = |e: SftpError| map_err(op, e);
-    let Some(old_mode) = old.permissions else { return Ok(f) }; // the server does not tell modes
+    let Some(old_mode) = old.permissions else { return Ok((f, true)) }; // the server does not tell modes
     let mut now = fstat(r, &f, path).await.map_err(err)?;
     if take_owner(&f, old, &now).await {
         now = fstat(r, &f, path).await.map_err(err)?;
     }
     let mode = safe_mode(old_mode, now.gid == old.gid);
+    let owner_kept = (now.uid, now.gid) == (old.uid, old.gid);
     match f.set(only_mode(mode)).await {
-        Ok(()) => return Ok(f),
-        Err(SftpError::Status(_)) if now.permissions.unwrap_or(0o600) & 0o777 == mode => return Ok(f),
+        Ok(()) => return Ok((f, owner_kept)),
+        Err(SftpError::Status(_)) if now.permissions.unwrap_or(0o600) & 0o777 == mode => return Ok((f, owner_kept)),
         Err(SftpError::Status(_)) => {}
         Err(e) => return Err(err(e)),
     }
@@ -2116,7 +2182,7 @@ async fn create_replacement(r: &Remote, path: &str, f: OpenFile, old: &FileAttri
     if got & 0o077 & !mode != 0 {
         return Err(not_kept(op, mode));
     }
-    Ok(f)
+    Ok((f, owner_kept))
 }
 
 /// The mode of `old` for its replacement. Set-uid and set-gid are dropped, as after any write. If the group could not be
@@ -2154,17 +2220,25 @@ fn mark_as_foreign(_: &Path) -> std::io::Result<()> {
 /// Writes the file as it was at one moment to `dst`, and returns how long it is. SFTP cannot say "somebody wrote to it
 /// while you were reading", but the size and the time of the file can: if they changed, it is read again, until two
 /// readings agree or it was left alone for once.
+///
+/// That time is in whole seconds. If the file was changed a moment ago, another change in the same second does not show.
+/// So the time only counts if it was the same at least a second earlier; without that, two readings have to agree.
 async fn receive(src: &mut Reader, dst: &mut tokio::fs::File, j: &Job, op: &str, pr: &mut Progress<'_>, stop: &Stop<'_>) -> CmdResult<u64> {
     let err = |e: SftpError| map_err(op, e);
     let disk = |e: std::io::Error| write_err(&j.dest, e);
     let done = pr.done;
-    let mut last: Option<Passed> = None;
+    let (mut last, mut seen): (Option<Passed>, _) = (None, j.seen);
     for _ in 0..PASSES {
         pr.done = done;
         src.seek(0);
+        let asked = Instant::now();
         dst.rewind().await.map_err(disk)?;
         let mut meter = Meter::at(last.map_or(u64::MAX, |l| l.size));
         let (before, mut part) = src.stat_and_next().await.map_err(err)?; // both at once: a small file is as fast as ever
+        let settled = !fresh(before.mtime) || seen.is_some_and(|(time, at)| time == before.mtime && asked.saturating_duration_since(at) > SECOND);
+        if seen.is_none_or(|(time, _)| time != before.mtime) {
+            seen = Some((before.mtime, Instant::now()));
+        }
         // files such as /proc/cpuinfo have a content but no size
         let size = before.size.filter(|s| *s > 0);
         let mut asked_again = false;
@@ -2202,13 +2276,17 @@ async fn receive(src: &mut Reader, dst: &mut tokio::fs::File, j: &Job, op: &str,
                 let size = size.unwrap_or(j.size);
                 return Err(CmdError::new("INCOMPLETE", format!("{op}: 서버가 파일을 끝까지 보내지 않았습니다({size} 바이트 가운데 {} 바이트). 있던 파일은 그대로입니다", got.size)));
             }
-            dst.set_len(got.size).await.map_err(disk)?;
-            return Ok(got.size);
+            if settled {
+                dst.set_len(got.size).await.map_err(disk)?;
+                return Ok(got.size);
+            }
         }
         if let Some(l) = last.filter(|l| meter.at_mark == Some(*l)) {
             // between the two readings all of this was in the file at the same time
             dst.set_len(l.size).await.map_err(disk)?;
-            let _ = pr.ch.send(TransferEvent::Note { file: j.dest.clone(), text: GREW.into() });
+            if after.size.is_none_or(|now| now != l.size) {
+                let _ = pr.ch.send(TransferEvent::Note { file: j.dest.clone(), text: GREW.into() });
+            }
             return Ok(l.size);
         }
         last = Some(got);
@@ -2216,8 +2294,21 @@ async fn receive(src: &mut Reader, dst: &mut tokio::fs::File, j: &Job, op: &str,
     Err(changing(op))
 }
 
+/// Longer than the second in which a change does not show.
+const SECOND: Duration = Duration::from_millis(1100);
+
+/// Was the file changed a moment ago? The clock of the server may be a few minutes off.
+fn fresh(mtime: Option<u32>) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    mtime.is_some_and(|m| u64::from(m) + 600 > now)
+}
+
 async fn download_file(r: &Remote, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'_>) -> CmdResult<()> {
     let op = format!("다운로드 {}", j.src);
+    if let Some((_, at)) = j.seen.filter(|(time, _)| fresh(*time) && j.size > 4 * CHUNK as u64) {
+        // shorter than reading a big file twice
+        stop.or(async { Ok(tokio::time::sleep((SECOND + Duration::from_millis(10)).saturating_sub(at.elapsed())).await) }).await?;
+    }
     let src = stop.or(async { r.open(&j.src, OpenFlags::READ, None).await.map_err(|e| map_err(&op, e)) }).await?;
     let mut src = r.reader(src);
     let (dest, tmp) = (exact(&j.dest), exact(new_part_name(&j.dest, std::path::MAIN_SEPARATOR)));
@@ -2238,8 +2329,9 @@ async fn download_file(r: &Remote, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'
         .or(async {
             let size = receive(&mut src, &mut dst, j, &op, pr, stop).await?;
             // The new name must not be on the disk before the content is, or a power cut leaves an empty file. For
-            // small new files that would cost more than it is worth: they are fetched again.
-            if replaces || size > 1024 * 1024 {
+            // small new files that would cost more than it is worth: they are fetched again. Unless the drive is another
+            // computer: that may only now say that it has no room left.
+            if replaces || size > 1024 * 1024 || local::far(&dest) {
                 dst.sync_all().await.map_err(|e| write_err(&j.dest, e))?;
             }
             Ok(size)
@@ -2247,11 +2339,11 @@ async fn download_file(r: &Remote, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'
         .await;
     drop(dst.into_std().await); // closed now, not at some time: Windows does not rename open files
     drop(src); // closes the remote handle without waiting for the reply
-    let (from, to, overwrite) = (tmp.clone(), dest.clone(), j.overwrite);
+    let (from, to) = (tmp.clone(), dest.clone());
     let put = match got {
         // A long download leaves time for another program to save a file under this name, and nobody was asked about
-        // that one. If it fails, the old file is still there.
-        Ok(size) => match tokio::task::spawn_blocking(move || local::put(&from, &to, overwrite)).await {
+        // that one, not even if the user agreed to replace what was there. If it fails, the old file is still there.
+        Ok(size) => match tokio::task::spawn_blocking(move || if from.metadata()?.len() == size { local::put(&from, &to, replaces) } else { Err(std::io::ErrorKind::WriteZero.into()) }).await {
             Ok(Ok(())) => Ok(size),
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(CmdError::new("EXISTS", format!("{op}: 내려받는 사이에 같은 이름이 생겼습니다"))),
             Ok(Err(e)) => Err(map_err(&format!("저장 {}", j.dest), e)),
@@ -2442,6 +2534,8 @@ mod other_servers {
         refuses_name: usize,
         /// the target cannot get another name
         refuses_move: bool,
+        /// tells neither upper from lower case nor the two ways to write Korean, like macOS
+        folds: bool,
         /// what goes wrong on the way
         line: Line,
         /// what the user answers to every question ("": cancels)
@@ -2577,7 +2671,8 @@ mod other_servers {
         fn path(&self, p: SftpString) -> String {
             let text = self.h.charset.text(&p);
             assert_eq!(self.h.charset.name(&text).as_deref(), Some(&p[..]), "not in this server's character set: {p:?}");
-            text
+            let there = self.files.lock().keys().find(|k| self.h.folds && folded(k) == folded(&text)).cloned();
+            there.unwrap_or(text)
         }
         fn missing(&self) -> StatusCode {
             self.h.missing.unwrap_or(StatusCode::NoSuchFile)
@@ -3031,6 +3126,74 @@ mod other_servers {
         run_all(h, start, &vec![(dest, is_dir); times]).await
     }
 
+    /// On such a server the second file would take the place of the first, and both would be "done".
+    #[tokio::test]
+    async fn two_names_that_are_one_on_the_server() {
+        let nfd = "/\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}.txt";
+        assert_eq!((folded(nfd), folded("/A/가각힣")), (PathBuf::from("/한글.txt"), PathBuf::from("/a/가각힣")));
+        for (a, b) in [("/Readme", "/README"), ("/한글.txt", nfd), (nfd, "/한글.txt")] {
+            for posix in [true, false] {
+                let h = |folds| Habits { folds, posix, links: posix, ..Default::default() };
+                let (r, files, _) = run_all(h(true), &[], &[(a, false), (b, false)]).await;
+                assert_eq!(r.unwrap_err().code, "SAME_NAME");
+                assert_eq!(files.into_keys().collect::<Vec<_>>(), [a]);
+                let (r, files, _) = run_all(h(false), &[], &[(a, false), (b, false), (b, false)]).await;
+                r.unwrap();
+                assert_eq!(files.len(), 2);
+            }
+        }
+        // the folders are one as well, and the files in them
+        let (r, files, _) = run_all(Habits { folds: true, ..Default::default() }, &[], &[("/A", true), ("/A/x", false), ("/a", true), ("/a/x", false), ("/a/y", false)]).await;
+        assert_eq!(r.unwrap_err().code, "SAME_NAME");
+        assert!(files.len() == 3, "{:?}", files.keys());
+    }
+
+    /// The time of a file on a server is in whole seconds. A program that saves twice in one leaves no trace of the
+    /// second time, and what was read in between is neither the one nor the other.
+    #[tokio::test]
+    async fn a_file_that_changes_twice_in_a_second() {
+        struct Busy(u32, usize);
+        impl russh_sftp::server::Handler for Busy {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> StatusCode {
+                StatusCode::OpUnsupported
+            }
+            async fn open(&mut self, id: u32, _: SftpString, _: OpenFlags, _: FileAttributes) -> Result<Handle, StatusCode> {
+                Ok(Handle { id, handle: "f".to_string().into() })
+            }
+            async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, StatusCode> {
+                ok(id)
+            }
+            async fn fstat(&mut self, id: u32, _: SftpHandle) -> Result<Attrs, StatusCode> {
+                Ok(Attrs { id, attrs: FileAttributes { size: Some(4), mtime: Some(self.0), atime: Some(self.0), ..FileAttributes::empty() } })
+            }
+            async fn read(&mut self, id: u32, _: SftpHandle, offset: u64, _: u32) -> Result<Data, StatusCode> {
+                if offset >= 4 {
+                    return Err(StatusCode::Eof);
+                }
+                // two bytes at a time: the first half of what was there, the second half of what is there now
+                let data = if self.1 == 0 { b"oldd" } else { b"newe" };
+                self.1 += 1;
+                Ok(Data { id, data: data[offset as usize..][..2].to_vec() })
+            }
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32;
+        for seen in [None, Some((Some(now), Instant::now()))] {
+            let dir = std::env::temp_dir().join(format!("tac-busy-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let (here, there) = tokio::io::duplex(1 << 20);
+            russh_sftp::server::run(there, Busy(now, 0)).await;
+            let r = Remote::new(here, 10, Charset::Utf8).await.unwrap();
+            let j = Job { src: "/f".into(), dest: dir.join("f").to_string_lossy().into(), size: 4, is_dir: false, overwrite: false, seen };
+            let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
+            let (ch, mut leftover) = (Channel::new(|_| Ok(())), Vec::new());
+            let mut pr = Progress { ch: &ch, total: 4, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
+            download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&j.dest).unwrap(), "newe");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// The same for several files and folders, one after the other. The first one is where the user is.
     async fn run_all(h: Habits, start: &[(&str, Node)], jobs: &[(&str, bool)]) -> (CmdResult<()>, HashMap<String, Node>, Vec<String>) {
         let files: Files = Arc::new(PMutex::new(start.iter().map(|(p, n)| (p.to_string(), n.clone())).collect()));
@@ -3078,7 +3241,7 @@ mod other_servers {
                 let mut up = Uploads { r: &remote, server: "", conns: &conns, stop: &stop, folders, start: vec![], shell, consent: &consent };
                 let mut r = Ok(());
                 for (dest, is_dir) in jobs {
-                    let j = Job { src: src.to_string_lossy().into(), dest: dest.to_string(), size: 3, is_dir: *is_dir, overwrite: true };
+                    let j = Job { src: src.to_string_lossy().into(), dest: dest.to_string(), size: 3, is_dir: *is_dir, overwrite: true, seen: None };
                     r = r.and(up.job(&j, &mut pr).await);
                     for l in std::mem::take(pr.leftover) {
                         l.remove(&remote, &ch).await; // as `transfer` does
@@ -3404,26 +3567,24 @@ mod other_servers {
     /// A file that turns up while a download runs was in no question to the user: it must not be replaced.
     #[tokio::test]
     async fn a_file_that_turns_up_during_a_download_is_left_alone() {
-        for (overwrite, code, content) in [(false, Err("EXISTS"), "theirs"), (true, Ok(()), "new")] {
+        for overwrite in [false, true] {
             let dir = std::env::temp_dir().join(format!("tac-down-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&dir).unwrap();
             let dest = dir.join("f").to_string_lossy().to_string();
             let (here, there) = tokio::io::duplex(1 << 20);
             russh_sftp::server::run(there, Meanwhile(dest.clone())).await;
             let r = Remote::new(here, 10, Charset::Utf8).await.unwrap();
-            let j = Job { src: "/f".into(), dest: dest.clone(), size: 3, is_dir: false, overwrite };
+            let j = Job { src: "/f".into(), dest: dest.clone(), size: 3, is_dir: false, overwrite, seen: None };
             let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
             let ch = Channel::new(|_| Ok(()));
             let mut leftover = Vec::new();
             let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
             let got = download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await;
-            assert_eq!(got.map_err(|e| e.code), code);
-            assert_eq!(std::fs::read_to_string(&dest).unwrap(), content);
+            assert_eq!(got.map_err(|e| e.code), Err("EXISTS"));
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), "theirs");
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "temporary file left");
             if cfg!(windows) {
-                // the file that TAC downloaded is marked, the one of the other program is left as it is
-                let mark = std::fs::read_to_string(format!("{dest}:Zone.Identifier")).ok();
-                assert_eq!(mark.as_deref(), overwrite.then_some("[ZoneTransfer]\r\nZoneId=3\r\n"));
+                assert!(std::fs::read_to_string(format!("{dest}:Zone.Identifier")).is_err(), "the file of the other program is left as it is");
             }
             std::fs::remove_dir_all(dir).unwrap();
         }
@@ -3473,7 +3634,7 @@ mod other_servers {
                 let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
                 let mut got = Vec::new();
                 for src in [first, second] {
-                    let j = Job { src: src.into(), dest: dest(src), size: 3, is_dir: false, overwrite };
+                    let j = Job { src: src.into(), dest: dest(src), size: 3, is_dir: false, overwrite, seen: None };
                     got.push(download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await);
                 }
                 let what = format!("{first} {second} old={old} overwrite={overwrite}");
@@ -3510,7 +3671,7 @@ mod other_servers {
         let (ch, mut leftover) = (Channel::new(|_| Ok(())), Vec::new());
         let mut pr = Progress { ch: &ch, total: 3, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
         for n in ["a", "b"] {
-            let j = Job { src: format!("/{n}"), dest: dir.join(n).to_string_lossy().into(), size: 2, is_dir: false, overwrite: true };
+            let j = Job { src: format!("/{n}"), dest: dir.join(n).to_string_lossy().into(), size: 2, is_dir: false, overwrite: true, seen: None };
             download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await.map_err(|e| e.message).unwrap();
         }
         assert_eq!(["a", "b"].map(|n| std::fs::read_to_string(dir.join(n)).unwrap()), ["/a", "/b"]);
@@ -3539,7 +3700,7 @@ mod other_servers {
         let mut pr = Progress { ch: &ch, total: 0, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: true, landed: HashMap::new() };
         for src in ["/d", "/d/a:b", "/d/c", "/d/a?b"] {
             let dest = src.split('/').skip(2).fold(dir.clone(), |d, n| d.join(safe_local_name(n).unwrap()));
-            let j = Job { src: src.into(), dest: dest.to_string_lossy().into(), size: 0, is_dir: true, overwrite: false };
+            let j = Job { src: src.into(), dest: dest.to_string_lossy().into(), size: 0, is_dir: true, overwrite: false, seen: None };
             download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await.unwrap();
         }
         assert_eq!(*notes.lock(), ["/d/a?b"]);

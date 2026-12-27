@@ -99,6 +99,28 @@ fn wide(p: &Path) -> Vec<u16> {
     p.as_os_str().encode_wide().chain([0]).collect()
 }
 
+/// Is this place on another computer (a network drive)?
+#[cfg(windows)]
+pub fn far(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    match path.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                let root = wide(Path::new(&format!("{}:\\", d as char)));
+                // SAFETY: a string with a zero at the end. 4: DRIVE_REMOTE
+                unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) == 4 }
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+#[cfg(not(windows))]
+pub fn far(_: &Path) -> bool {
+    false
+}
+
 /// `new` will take the place of `old`: whoever could not open the old one must not be able to open the new one.
 #[cfg(windows)]
 pub fn same_rights(old: &Path, new: &Path) -> io::Result<()> {

@@ -22,6 +22,9 @@ PAGE = ["npm", "test"]
 SAFEGUARDS = [
     ("R1", "내려받은 크기를 확인", SFTP, "if short && !", "if false && short && !", RUST),
     ("R1", "내려받는 동안 원본이 바뀌었는지 확인", SFTP, "if (before.size, before.mtime) == (after.size, after.mtime) {", "if true {", RUST),
+    ("R1", "1초 안에 두 번 바뀐 파일을 다시 읽음", SFTP, "            if settled {", "            if true {", RUST),
+    ("R1", "서버에서 이름이 같아지는 두 파일을 알아챔", SFTP, "if !self.stop.or(self.both_there(&op, first, &j.dest)).await? {", "if false {", RUST),
+    ("R1", "건너뛴 것이 있으면 완료라고 하지 않음", "src/SftpView.tsx", '${t.skipped ? "끝남" : "완료"}', "완료", PAGE),
     ("R1", "올리는 동안 원본이 바뀌었는지 확인", SFTP, "if looks(src, j).await? == before && sent.size == before.0 {", "if true {", RUST),
     ("R1", "서버에 다 올라갔는지 크기를 확인", SFTP, "there.filter(|there| *there < sent.size)", "there.filter(|_| false)", RUST),
     ("R1", "서버가 달라는 것보다 많이 보내면 거절", REMOTE, "if data.len() > asked as usize {", "if false {", RUST),
@@ -35,7 +38,7 @@ SAFEGUARDS = [
     ("R4", "폴더 밖으로 나가는 이름을 거절", SFTP, "name.is_empty() || name == \".\" || name == \"..\" || name.contains('/') || name.contains('\\\\')", "name.is_empty()", RUST),
     ("R4", "장치 이름(CON)을 바꿈", SFTP, "    if is_device(&n) {", "    if false && is_device(&n) {", RUST),
     ("R5", "올리는 사이에 생긴 파일을 덮지 않음", SFTP, "Ok(_) => return Err(CmdError::new(\"EXISTS\", format!(\"{op}: 올리는 사이에 같은 이름이 생겼습니다\"))),", "Ok(_) => {}", RUST),
-    ("R5", "내려받는 사이에 생긴 파일을 덮지 않음", SFTP, "local::put(&from, &to, overwrite)", "local::put(&from, &to, overwrite || true)", RUST),
+    ("R5", "내려받는 사이에 생긴 파일을 덮지 않음", SFTP, "local::put(&from, &to, replaces)", "local::put(&from, &to, true)", RUST),
     ("R6", "바뀐 서버 지문을 막음", SSH, "Some(k) if k.fingerprint == fp => return Ok(true),", "Some(_) => return Ok(true),", RUST),
     ("R6", "지문을 못 읽으면 막음", SSH, "연결을 중단했습니다: {e}\"));\n                return Ok(false);", "연결을 중단했습니다: {e}\"));\n                return Ok(true);", RUST),
     ("R7", "저장하지 못한 비밀번호를 알림", SFTP, "let warning = ssh::maybe_save_password(state, &resolved, req);", "let _ = ssh::maybe_save_password(state, &resolved, req); let warning = None;", RUST),

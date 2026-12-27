@@ -218,6 +218,26 @@ test("what is left on the server is shown, whatever else happened and however it
   await v.unmount();
 });
 
+test("a transfer that left something out is not called done, and says what is missing", async () => {
+  core.handlers = { local_list: () => [], sftp_open: () => opened, sftp_list: () => [file("a.txt")], sftp_transfer: () => null };
+  const v = await render(sftp());
+  await settle();
+  for (const [reason, lines] of [["이미 있음", 0], ["심볼릭 링크 폴더는 따라가지 않음", 1]]) {
+    await click(byText(v.host, ".file-row", "a.txt"), "dblclick");
+    const ch = calls("sftp_transfer").at(-1).onEvent;
+    await act(async () => {
+      ch.onmessage({ type: "skipped", file: "/srv/link", reason });
+      ch.onmessage({ type: "finished", ok: true, cancelled: false, bytes: 0, seconds: 1 });
+    });
+    await settle();
+    const text = v.host.querySelector(".xfer-info").textContent;
+    assert.ok(text.includes("1개 건너뜀") && !text.includes("완료"), text);
+    assert.equal(v.host.querySelectorAll(".xfers-list .xfer-notes > div").length, lines);
+    await click(byText(v.host, ".xfers-head button", "완료 항목 지우기"));
+  }
+  await v.unmount();
+});
+
 test("a slow transfer has a speed that people can read", () => {
   assert.deepEqual([0, 0.5910977632698086, 326.772690789299, 1023.4, 1023.7, 1536, 5e9].map(fmtSize), ["0 B", "1 B", "327 B", "1023 B", "1.0 KB", "1.5 KB", "4.7 GB"]);
 });

@@ -3263,7 +3263,8 @@ mod other_servers {
         up.job(&jobs[0], &mut pr).await.unwrap();
         up.job(&jobs[2], &mut pr).await.unwrap();
         assert_eq!(up.job(&jobs[3], &mut pr).await.unwrap_err().code, "EXISTS");
-        assert_eq!((&files.lock()["/d/a"].data[..], &files.lock()["/d/b"].data[..]), (&b"new"[..], &b"theirs"[..]));
+        let now = files.lock().clone();
+        assert_eq!((&now["/d/a"].data[..], &now["/d/b"].data[..]), (&b"new"[..], &b"theirs"[..]));
         std::fs::remove_file(src).unwrap();
     }
 

@@ -21,8 +21,8 @@ PAGE = ["npm", "test"]
 # (rule, what is taken out, file, text, what is there instead, tests)
 SAFEGUARDS = [
     ("R1", "내려받은 크기를 확인", SFTP, "if short && !", "if false && short && !", RUST),
-    ("R1", "내려받는 동안 원본이 바뀌었는지 확인", SFTP, "if (before.size, before.mtime) == (after.size, after.mtime) {", "if true {", RUST),
-    ("R1", "1초 안에 두 번 바뀐 파일을 다시 읽음", SFTP, "            if settled {", "            if true {", RUST),
+    ("R1", "내려받는 동안 원본이 바뀌었는지 확인", SFTP, "if (before.size, before.mtime) == (after.size, after.mtime) || made_up {", "if true {", RUST),
+    ("R1", "1초 안에 두 번 바뀐 파일을 다시 읽음", SFTP, "            if settled || made_up", "            if true || made_up", RUST),
     ("R1", "서버에서 이름이 같아지는 두 파일을 알아챔", SFTP, "if !self.stop.or(self.both_there(&op, first, &j.dest)).await? {", "if false {", RUST),
     ("R1", "건너뛴 것이 있으면 완료라고 하지 않음", "src/SftpView.tsx", '${t.skipped ? "끝남" : "완료"}', "완료", PAGE),
     ("R1", "올리는 동안 원본이 바뀌었는지 확인", SFTP, "if looks(src, j).await? == before && sent.size == before.0 {", "if true {", RUST),
@@ -37,7 +37,7 @@ SAFEGUARDS = [
     ("R3", "끊겨서 못 지운 임시 파일을 다시 연결하면 지움", SFTP, "unwrap_or_default();\n        if !old.is_empty() {", "unwrap_or_default();\n        if false && !old.is_empty() {", RUST),
     ("R4", "폴더 밖으로 나가는 이름을 거절", SFTP, "name.is_empty() || name == \".\" || name == \"..\" || name.contains('/') || name.contains('\\\\')", "name.is_empty()", RUST),
     ("R4", "장치 이름(CON)을 바꿈", SFTP, "    if is_device(&n) {", "    if false && is_device(&n) {", RUST),
-    ("R5", "올리는 사이에 생긴 파일을 덮지 않음", SFTP, "Ok(_) => return Err(CmdError::new(\"EXISTS\", format!(\"{op}: 올리는 사이에 같은 이름이 생겼습니다\"))),", "Ok(_) => {}", RUST),
+    ("R5", "올리는 사이에 생긴 파일을 덮지 않음", SFTP, "Ok(_) => return Err(turned_up(&op)),", "Ok(_) => {}", RUST),
     ("R5", "내려받는 사이에 생긴 파일을 덮지 않음", SFTP, "local::put(&from, &to, replaces)", "local::put(&from, &to, true)", RUST),
     ("R5", "덮어쓰기에 동의한 뒤 서버에 생긴 파일을 덮지 않음", SFTP, "            if j.new {\n                return", "            if false {\n                return", RUST),
     ("R5", "덮어쓰기에 동의한 뒤 PC에 생긴 파일을 덮지 않음", SFTP, "        if j.new {\n            return", "        if false {\n            return", RUST),

@@ -113,6 +113,24 @@ Windows에서 직접 확인할 것은 [`TO_VERIFY.md`](TO_VERIFY.md)에 있다. 
 
 자동 테스트 실행: `npm test`, 그리고 `cd src-tauri && TAC_E2E=1 cargo test e2e -- --nocapture --test-threads=1` (환경 변수는 `src/e2e.rs` 상단 참고)
 
+## v1.5.0 변경 확인 (2026-12-28): "완료"는 확인된 파일에만
+
+숫자는 [채점표](SCORECARD.md)에, 규칙은 [RULES](RULES.md)에 있다. 모두 GitHub Actions에서 돌렸다.
+
+| 확인한 것 | 결과 | 어떻게 |
+|---|---|---|
+| 정답지 채점, 씨앗 셋, 두 버전에 같은 자료 (진짜 OpenSSH) | PASS | Linux와 Windows에서 "완료"인데 틀린 것 0, 원래 파일이 상한 것 0. v1.4.2는 둘 다 있었음. [실행 52130070337](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/52130070337) |
+| 겹친 장애로 깨 보기, 40분씩 | @@LONG@@ | @@LONGHOW@@ |
+| 안전장치 29개를 하나씩 빼기 | PASS | 29개 모두 시험이 알아챔. [실행 52131406922](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/52131406922) |
+| 새로 설치, v1.4.2에서 올리기, 지우기 (일회용 Windows) | PASS | 세션, 저장된 비밀번호, 호스트 키가 남고 그것으로 접속됨. 비밀번호가 파일에 그대로 없음. 설치된 파일 목록이 v1.4.2와 같음. 지워도 자료는 남음. [실행 52130088820](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/actions/runs/52130088820) |
+| 전체 자동 시험 (Linux) | PASS | 화면 69개, Rust 126개, 그 밖에 진짜 서버로 e2e 34개. 건너뛴 것 없음 |
+| Windows의 Rust 시험과 빌드 | @@WIN@@ | @@WINHOW@@ |
+| UTF-8이 아닌 이름, 접근 제어 목록이 있는 파일을 Windows의 TAC로 옮기기 | NOT RUN | GitHub의 WSL 1이 담지 못한다. Linux에서는 PASS |
+| 네트워크 드라이브, 가상 머신의 공유 폴더, 느린 USB로 내려받기 | NOT RUN | 그런 드라이브가 없다. [TO_VERIFY](TO_VERIFY.md) 0번 |
+| macOS와 Windows가 서버일 때 | NOT RUN | 이름의 대소문자를 가리지 않는 디스크(FAT)를 붙인 Linux 서버와 흉내 낸 서버로만 PASS |
+| PC의 전원이 나가는 것 | NOT RUN | 해 볼 방법이 없다. 디스크에 쓰인 뒤에 이름을 주는 순서만 코드로 확인 |
+| 사람의 눈으로 새 문구 보기 | NOT TESTED | [TO_VERIFY](TO_VERIFY.md) 0번 |
+
 ## v1.4.2 변경 확인 (2026-12-26): 저장 실패, 이름이 같아지는 파일, "/" 링크
 
 | 확인한 것 | 결과 | 어떻게 |

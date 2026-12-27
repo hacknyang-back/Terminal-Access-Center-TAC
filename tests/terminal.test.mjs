@@ -66,8 +66,10 @@ test("whatever is typed whenever: nothing is lost, doubled or out of order", asy
         q.push(text);
         if (r() < 0.4) await tick(r() * 3);
       }
-      await tick(30);
-      assert.equal(open, 0);
+      // until it has sent everything, not for some time: on a busy machine no time is long enough
+      for (const end = Date.now() + 20_000; q.busy && Date.now() < end; ) await tick(5);
+      await tick(5);
+      assert.deepEqual([q.busy, open], [false, 0], `seed ${seed}: it never ends`);
       if (lost === null) {
         count.whole++;
         assert.equal(got, typed, `seed ${seed}`);

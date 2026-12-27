@@ -1674,7 +1674,7 @@ async fn e2e_31_a_server_with_euc_kr() {
     assert_eq!(sftp::mkdir(&st, "a", &format!("{dir}/🐱")).await.unwrap_err().code, "BAD_NAME");
     assert_eq!(names(&st, "a", &format!("{dir}/보고서")).await, ["똠방각하.txt"]);
     sftp::remove(&st, "a", vec![dir.clone()]).await.unwrap();
-    assert!(sftp::list(&st, "a", &dir).await.is_err());
+    assert_eq!(sftp::list(&st, "a", &dir).await.unwrap_err().code, "NOT_FOUND");
     ssh::close_pane(&st, "t").await;
     std::fs::remove_dir_all(&l).ok();
 }

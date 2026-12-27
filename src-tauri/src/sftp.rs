@@ -4017,7 +4017,7 @@ mod other_servers {
             "go"
         })
         .await;
-        assert!(r.is_err());
+        assert_eq!(r.unwrap_err().code, "CHANGED");
         assert_eq!(files["/s/p/f"].data, b"important");
         // mv /s/p /s/old; mv /s/q /s/p: a real folder of the user, with the same rights
         let (r, files, _) = delete(Habits::default(), &start, "/s/p/f", |files| {
@@ -4036,7 +4036,7 @@ mod other_servers {
             files.insert("/s/p".into(), node(LINK | 0o777, OTHER, "/docs"));
             "go"
         };
-        assert!(split(Habits::default(), &start, "/s/p/new", false, link).await.0.is_err());
+        assert_eq!(split(Habits::default(), &start, "/s/p/new", false, link).await.0.unwrap_err().code, "CHANGED");
         split(Habits::default(), &start, "/s/p/new", false, |_| "go").await.0.unwrap();
         // nothing happens to the folder: the same answer deletes the file
         let (r, files, _) = delete(Habits::default(), &start, "/s/p/f", |_| "go").await;

@@ -157,10 +157,46 @@ fn locked(path: &str) -> std::fs::File {
     std::fs::File::open(path).unwrap()
 }
 
+/// What is going on, since when, and how many bytes the line has moved: for `watch`.
+static NOW: parking_lot::Mutex<Option<(String, Instant, Arc<AtomicU64>)>> = parking_lot::Mutex::new(None);
+static TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Everything that TAC waits for has a limit. If one step takes far longer, this says which, and ends it all: otherwise
+/// nobody would know more than "it stopped". Not a task: that would stand still with the rest.
+fn watch() {
+    tokio::spawn(async {
+        loop {
+            TICKS.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+    let limit = Duration::from_secs(env("TAC_SCORE_LIMIT", "400").parse().unwrap());
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let Some((what, since, bytes)) = NOW.lock().clone() else { continue };
+        if since.elapsed() < limit {
+            continue;
+        }
+        let (moved, ticks) = (bytes.load(Ordering::SeqCst), TICKS.load(Ordering::SeqCst));
+        std::thread::sleep(Duration::from_secs(5));
+        let (more, alive) = (bytes.load(Ordering::SeqCst) - moved, TICKS.load(Ordering::SeqCst) > ticks);
+        println!("IT HANGS: {what} for {:.0} s; {moved} bytes so far, {more} in the last 5 s; the runtime is alive: {alive}", since.elapsed().as_secs_f64());
+        let server = if cfg!(windows) { ("wsl", vec!["-d", "score", "-u", "root", "--exec", "ps", "axfo", "pid,stat,etimes,wchan,args"]) } else { ("ps", vec!["axfo", "pid,stat,etimes,wchan,args"]) };
+        for (cmd, args) in [server, ("netstat", vec!["-an"])] {
+            let out = std::process::Command::new(cmd).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+            out.lines().filter(|l| ["sshd", "sftp", "2222"].iter().any(|w| l.contains(w))).take(60).for_each(|l| println!("  {l}"));
+        }
+        std::io::stdout().flush().ok();
+        std::process::exit(3);
+    });
+}
+
 async fn run(st: &Arc<AppState>, plan: &Plan, s: &Step, phase: u32, said: &Said) {
     let first = phase == 1;
     let l = line(env("TAC_E2E_PORT", "2222").parse().unwrap(), s.rate.filter(|_| first)).await;
     let id = format!("{}-{phase}", s.id);
+    let now = |what: &str| *NOW.lock() = Some((format!("{id}, {what}"), Instant::now(), l.bytes.clone()));
+    now("open");
     let req = serde_json::json!({
         "host": "127.0.0.1", "port": l.port, "username": env("TAC_E2E_USER", "tacuser"), "auth": "password",
         "password": env("TAC_E2E_PASS", "Tac!test123"), "encoding": s.encoding,
@@ -221,11 +257,15 @@ async fn run(st: &Arc<AppState>, plan: &Plan, s: &Step, phase: u32, said: &Said)
         }
     });
     let t = Instant::now();
+    now("transfer");
     let r = sftp::transfer(st, id.clone(), id.clone(), s.direction.clone(), items.collect(), events).await;
+    now("the trouble from outside");
     ended.store(true, Ordering::SeqCst);
     trouble.await.unwrap();
     println!("{:28} phase {phase} {:7.2} s  {}", s.id, t.elapsed().as_secs_f64(), r.map_or_else(|e| format!("{}: {}", e.code, e.message), |_| "done".into()));
+    now("close");
     sftp::close(st, &id).await;
+    *NOW.lock() = None;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -235,6 +275,7 @@ async fn score_drive() {
     let file = std::fs::OpenOptions::new().create(true).append(true).open(env("TAC_SCORE_SAID", "said.jsonl")).unwrap();
     let said = Said(Arc::new(parking_lot::Mutex::new(file)));
     let st = crate::e2e::state();
+    watch();
     if let Ok(only) = std::env::var("TAC_SCORE_KILL") {
         let s = plan.steps.iter().find(|s| s.id == only).unwrap();
         run(&st, &plan, s, 1, &said).await;

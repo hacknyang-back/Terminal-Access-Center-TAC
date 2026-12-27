@@ -1,6 +1,6 @@
 # 로드맵
 
-2026-12-26 기준. 개발 단계의 원래 정의는 [MASTER_DIRECTIVE](MASTER_DIRECTIVE.md) 9절, 요구사항은 [REQUIREMENTS](REQUIREMENTS.md)에 있다. 이 문서는 **지금 어디까지 왔고 다음에 무엇을 하나**만 적는다.
+2026-12-27 기준. 개발 단계의 원래 정의는 [MASTER_DIRECTIVE](MASTER_DIRECTIVE.md) 9절, 요구사항은 [REQUIREMENTS](REQUIREMENTS.md)에 있다. 이 문서는 **지금 어디까지 왔고 다음에 무엇을 하나**만 적는다.
 
 ## 지금
 
@@ -11,13 +11,14 @@
 | 02 세션, 인증정보 | 구현, Linux에서 확인. DPAPI 저장과 DB는 Windows에서 확인(12-24), 저장한 비밀번호로 시험용 서버에 접속(12-25) | Windows에서 실제 서버에 접속 |
 | 03 SFTP, 가져오기 | 구현, Linux에서 확인 | 실제 Xshell 파일과 실제 PuTTY 세션으로 가져오기 |
 | 04 화면 다듬기 | 진행 중 | DPI, 모니터, 단축키 충돌 |
-| 05 보안 점검, 회귀 시험 | 1차(12-23), 2차(12-24), 3차(12-25) 점검 끝. 서버 시험은 GitHub에서 자동 | 8시간 사용, 메모리, Windows 확인 |
-| 06 설치 파일, Portable | 설치 파일 배포 중 | 깨끗한 PC에서 설치·제거, 다른 PC에서 Portable |
+| 05 보안 점검, 회귀 시험 | 1차(12-23)부터 5차(12-27)까지 점검 끝. 서버 시험은 GitHub에서 자동 | 8시간 사용, 메모리, Windows 확인 |
+| 06 설치 파일, Portable | 설치 파일 배포 중 | 다른 PC에서 Portable. 설치, 올리기, 제거는 GitHub의 일회용 Windows에서 자동으로 확인(12-27) |
 
 ## 끝난 것
 
 | 버전 | 무엇을 | 왜 |
 |---|---|---|
+| v1.5.0 (12-27) | 전송, 덮어쓰기, 세션 저장, 입력에서 "안 된 것을 됐다고 하던" 결함 아홉 가지. 정답지 채점, 겹친 장애로 깨 보기, 안전장치 빼 보기 | 전송이 어디서 끊겨도 "완료"를 믿을 수 있게: [RULES](RULES.md), [채점표](SCORECARD.md), [SECURITY_LESSONS](SECURITY_LESSONS.md) 27~35번 |
 | v1.4.2 (12-26) | 아무 말 없이 틀리던 약점 세 개: 비밀번호 저장 실패, 이름이 같아지는 파일, `/` 링크 | 되지 않은 일을 된 것으로 알면 자료를 잃고도 모른다: [SECURITY_LESSONS](SECURITY_LESSONS.md) 24~26번 |
 | v1.4.1 (12-26) | 마스코트를 홈페이지 카드의 액세스 그림으로 | 홈페이지와 제품에서 같은 고양이가 보이게: [brand/PROVENANCE.md](brand/PROVENANCE.md) |
 | v1.4.1 (12-26) | 라이선스 Apache-2.0, 부품 338개의 라이선스 글, 발행 문(`git gate`) | 누구나 마음 놓고 쓰고 고치게 하고, 기록이나 점검이 빠진 버전이 나가지 않게 하려고: [DECISIONS](DECISIONS.md) D44, D45 |
@@ -32,6 +33,7 @@
 2. Windows 벤치마크를 재고 스택(D01)과 SFTP 엔진(D05)을 확정
 3. 고정한 GitHub 액션을 Node.js 24용 새 버전으로 올리기(GitHub이 지금 버전에 경고를 띄운다)
 4. v1.4.1 이후 판을 설치한 폴더에 라이선스 글 세 개가 있는지, 업데이트한 PC의 작업 표시줄과 시작 메뉴 아이콘이 바뀌는지 본다([TO_VERIFY](TO_VERIFY.md))
-5. 보안 점검을 큰 변경 뒤마다 되풀이하고 SECURITY_LESSONS에 이어 적기
+5. 사용량 제한(쿼터)이 빠듯한 서버에서 접근 제어 목록이 있는 파일을 덮어쓸 때, 원래 내용의 복사본 없이 한 번 더 해 볼지 정하기([RULES](RULES.md)의 "막지 못하는 것")
+6. 보안 점검을 큰 변경 뒤마다 되풀이하고 SECURITY_LESSONS에 이어 적기
 
 LATER 항목(IPv6, 다단계 인증, 탐색기에서 바로 끌어 놓기 등)은 [REQUIREMENTS](REQUIREMENTS.md)에 있고, 승인 없이 시작하지 않는다.

@@ -670,22 +670,20 @@ pub struct Reader {
 
 impl Reader {
     /// What the server says about the open file. Empty if it does not tell.
-    pub async fn stat(&self) -> SftpResult<FileAttributes> {
-        match self.file.stat().await {
-            Err(SftpError::Status(_)) => Ok(FileAttributes::empty()),
-            md => md,
+    pub fn stat(&self) -> impl Future<Output = SftpResult<FileAttributes>> + Send + use<> {
+        let (raw, id) = (self.file.raw.clone(), self.file.id());
+        async move {
+            match raw.fstat(id).await {
+                Err(SftpError::Status(_)) => Ok(FileAttributes::empty()),
+                md => Ok(md?.attrs),
+            }
         }
     }
 
     /// The same, and the next part of the file.
     pub async fn stat_and_next(&mut self) -> SftpResult<(FileAttributes, Option<Vec<u8>>)> {
-        let (raw, id) = (self.file.raw.clone(), self.file.id());
-        let (md, part) = tokio::join!(async move { raw.fstat(id).await }, self.next());
-        let md = match md {
-            Err(SftpError::Status(_)) => FileAttributes::empty(),
-            md => md?.attrs,
-        };
-        Ok((md, part?))
+        let (md, part) = tokio::join!(self.stat(), self.next());
+        Ok((md?, part?))
     }
 
     /// Goes on reading at `pos`.

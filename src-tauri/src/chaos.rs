@@ -964,8 +964,9 @@ async fn chaos_new_stories() {
     let next = Arc::new(std::sync::atomic::AtomicU64::new(first));
     let (seen, broken) = (Arc::new(Mutex::new(BTreeMap::<String, usize>::new())), Arc::new(Mutex::new(Vec::new())));
     let short = number("TAC_CHAOS_STORIES", 250);
+    let slow = Arc::new(Mutex::new(Vec::new()));
     let workers: Vec<_> = (0..8).map(|_| {
-        let (next, seen, broken) = (next.clone(), seen.clone(), broken.clone());
+        let (next, seen, broken, slow) = (next.clone(), seen.clone(), broken.clone(), slow.clone());
         tokio::spawn(async move {
             loop {
                 let seed = next.fetch_add(1, Ordering::SeqCst);
@@ -973,7 +974,9 @@ async fn chaos_new_stories() {
                     return;
                 }
                 let s = story(seed);
+                let t = Instant::now();
                 let (wrong, happened) = tell(&s).await;
+                slow.lock().push((t.elapsed().as_millis(), seed, format!("{happened:?}")));
                 {
                     let mut seen = seen.lock();
                     *seen.entry("stories".into()).or_default() += 1;
@@ -993,6 +996,9 @@ async fn chaos_new_stories() {
     }
     let seen = seen.lock().clone();
     println!("[chaos] {seen:?} in {:.0} s", started.elapsed().as_secs_f64());
+    let mut slow = std::mem::take(&mut *slow.lock());
+    slow.sort();
+    println!("[slow] half of them took {} ms or less; the slowest: {:?}", slow[slow.len() / 2].0, slow.iter().rev().take(6).collect::<Vec<_>>());
     // a test in which nothing goes wrong does not say anything
     for t in ["Cut", "Slow", "Refuse", "Cancel", "Close", "Kill", "Change", "Appears", "Loses", "Full", "Short", "Ends", "Long"] {
         assert!(seen.contains_key(t), "{t} never happened");

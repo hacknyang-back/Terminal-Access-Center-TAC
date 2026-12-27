@@ -1674,7 +1674,7 @@ impl Drop for Finishing<'_> {
 
 /// What went by when a file was read once: how much, and a number that shows whether two times were the same. Files that
 /// change by themselves are meant, not somebody who wants to deceive.
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
 struct Passed {
     size: u64,
     sum: u64,

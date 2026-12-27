@@ -18,6 +18,7 @@ const rounds = Number(all("--rounds")[0] ?? 5);
 const WORK = "C:\\tac-measure";
 const HOME = "/home/tacuser/measure";
 const MB = 1024 * 1024;
+const PORT = 9333;
 
 const names = {
   start: "켜서 첫 화면까지 (ms)",
@@ -148,16 +149,16 @@ stty echo
 END`);
 }
 
-async function round(v, port) {
+async function round(v) {
   const dir = path.join(WORK, "app");
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 });
   fs.mkdirSync(dir, { recursive: true });
   fs.copyFileSync(v.exe, path.join(dir, "tac.exe"));
   fs.writeFileSync(path.join(dir, "portable.flag"), "");
-  const app = spawn(path.join(dir, "tac.exe"), { env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}` }, stdio: "ignore" });
+  const app = spawn(path.join(dir, "tac.exe"), { stdio: "ignore" });
   const r = { size: fs.statSync(v.exe).size / MB };
   try {
-    const p = await page(port);
+    const p = await page(PORT);
     const painted = await until("the first picture", () => p.run(() => {
       const e = performance.getEntriesByName("first-contentful-paint")[0];
       return e && document.querySelector("#root")?.childElementCount ? performance.timeOrigin + e.startTime : 0;
@@ -223,10 +224,12 @@ async function round(v, port) {
   return r;
 }
 
+// The environment variable for this is ignored in a program that runs as an administrator, as everything does here.
+execFileSync("reg", ["add", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments", "/v", "tac.exe", "/t", "REG_SZ", "/d", `--remote-debugging-port=${PORT}`, "/f"]);
 prepare();
 for (let i = 0; i <= rounds; i++) {
   for (const v of i % 2 ? versions : [...versions].reverse()) {
-    const r = await round(v, 9300 + i * 2 + versions.indexOf(v));
+    const r = await round(v);
     console.log(i ? `round ${i}` : "not counted", v.label, JSON.stringify(Object.fromEntries(Object.entries(r).map(([k, x]) => [k, Math.round(x * 100) / 100]))));
     if (i) v.runs.push(r);
   }

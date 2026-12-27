@@ -2611,6 +2611,8 @@ mod other_servers {
         no_fstat: bool,
         /// says "written", but the last byte of every WRITE is lost
         loses_bytes: bool,
+        /// a program on this PC has written the rest of this file by the time the server is asked how long its own is
+        saves: Option<&'static str>,
         refuses_setstat: bool,
         refuses_remove: bool,
         /// new files always get this mode
@@ -3036,6 +3038,9 @@ mod other_servers {
             Ok(Name { id, files: vec![File::dummy(self.h.charset.name(&to).unwrap().into_owned())] })
         }
         async fn fstat(&mut self, id: u32, h: SftpHandle) -> Result<Attrs, StatusCode> {
+            if let Some(path) = self.h.saves.take() {
+                std::fs::write(path, [&letters()[..], b"more"].concat()).unwrap();
+            }
             if self.h.no_fstat {
                 return Err(StatusCode::OpUnsupported);
             }
@@ -3420,6 +3425,116 @@ mod other_servers {
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), old.iter().count(), "temporary file left");
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    fn letters() -> Vec<u8> {
+        (0..600_000u32).map(|i| (i * 7 % 251) as u8).collect()
+    }
+
+    /// Sends `letters()` with `send_whole`; `meanwhile` happens when the first 256 KB are read. Returns what the server
+    /// has if that worked.
+    async fn send_while(saves: bool, meanwhile: impl Fn(&str) + Send + Sync + 'static) -> CmdResult<Vec<u8>> {
+        let src = std::env::temp_dir().join(format!("tac-save-{}", uuid::Uuid::new_v4())).to_string_lossy().into_owned();
+        std::fs::write(&src, letters()).unwrap();
+        let files: Files = Default::default();
+        let (here, there) = tokio::io::duplex(1 << 20);
+        let h = Habits { saves: saves.then(|| &*Box::leak(src.clone().into_boxed_str())), ..Default::default() };
+        russh_sftp::server::run(there, server(&files, h, &Log::default())).await;
+        let r = Remote::new(here, 10, Charset::Utf8).await.unwrap();
+        let j = Job { src: src.clone(), dest: "/f".into(), size: 600_000, is_dir: false, overwrite: true, new: false, seen: None };
+        let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
+        let (at, once) = (src.clone(), AtomicBool::new(false));
+        let ch = Channel::new(move |_| {
+            if !once.swap(true, Ordering::SeqCst) {
+                meanwhile(&at);
+            }
+            Ok(())
+        });
+        let mut leftover = Vec::new();
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        let mut pr = Progress { ch: &ch, total: 600_000, done: 0, start: long_ago, last_emit: long_ago, leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
+        let to = create_remote(&r, "/part", None).await.unwrap();
+        let mut file = tokio::fs::File::open(&src).await.unwrap();
+        let sent = send_whole(&mut file, &r, &to, "/part", &j, "", &mut pr, &Stop { cancel: &cancel, closing: &closing }).await;
+        std::fs::remove_file(&src).unwrap();
+        let there = files.lock()["/part"].data.clone();
+        sent.map(|_| there)
+    }
+
+    /// Found by the long run of chaos.rs. A program that saves empties the file and writes it anew. Who reads it at that
+    /// moment sees an end that is none: TAC sent the first part, saw that the file began with it, and said "done, and
+    /// the file has grown".
+    #[tokio::test]
+    async fn chaos_the_beginning_of_a_file_that_is_being_saved_is_not_the_file() {
+        let there = send_while(true, |src| std::fs::File::options().write(true).open(src).unwrap().set_len(256 * 1024).unwrap()).await.unwrap();
+        assert_eq!(there.len(), 600_004);
+        assert!(there == [&letters()[..], b"more"].concat());
+    }
+
+    /// Found by the long run of chaos.rs, on Windows. As long as a program has the file open, the time of the last change
+    /// may be the old one there: half of the old and half of the new content was "not changed".
+    #[tokio::test]
+    async fn chaos_a_file_that_somebody_keeps_open_is_read_again() {
+        let open = Arc::new(PMutex::new(None));
+        let keep = open.clone();
+        let there = send_while(false, move |src| {
+            let mut f = std::fs::File::options().write(true).open(src).unwrap();
+            let before = f.metadata().unwrap().modified().unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            std::io::Write::write_all(&mut f, &[b'b'; 600_000]).unwrap();
+            println!("[info] the time of a file that is written to and still open changes: {}", std::fs::metadata(src).unwrap().modified().unwrap() != before);
+            *keep.lock() = Some(f);
+        })
+        .await
+        .unwrap();
+        assert!(there == [b'b'; 600_000], "{} bytes of the old content", there.iter().filter(|b| **b != b'b').count());
+    }
+
+    /// The same the other way round: the file on the server is being saved.
+    #[tokio::test]
+    async fn the_beginning_of_a_remote_file_that_is_being_saved_is_not_the_file() {
+        struct Saving(usize);
+        impl Saving {
+            fn now(&self) -> &'static [u8] {
+                [&b"wholefile"[..], b"whol"].get(self.0).copied().unwrap_or(b"wholefile!")
+            }
+        }
+        impl russh_sftp::server::Handler for Saving {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> StatusCode {
+                StatusCode::OpUnsupported
+            }
+            async fn open(&mut self, id: u32, _: SftpString, _: OpenFlags, _: FileAttributes) -> Result<Handle, StatusCode> {
+                Ok(Handle { id, handle: "f".to_string().into() })
+            }
+            async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, StatusCode> {
+                ok(id)
+            }
+            async fn fstat(&mut self, id: u32, _: SftpHandle) -> Result<Attrs, StatusCode> {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32;
+                let size = self.now().len() as u64;
+                self.0 += 1; // the program goes on after every question
+                Ok(Attrs { id, attrs: FileAttributes { size: Some(size), mtime: Some(now), atime: Some(now), ..FileAttributes::empty() } })
+            }
+            async fn read(&mut self, id: u32, _: SftpHandle, offset: u64, _: u32) -> Result<Data, StatusCode> {
+                match self.now().get(offset as usize..) {
+                    Some(d) if !d.is_empty() => Ok(Data { id, data: d.to_vec() }),
+                    _ => Err(StatusCode::Eof),
+                }
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("tac-saving-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let (here, there) = tokio::io::duplex(1 << 20);
+        russh_sftp::server::run(there, Saving(0)).await;
+        let r = Remote::new(here, 10, Charset::Utf8).await.unwrap();
+        let j = Job { src: "/f".into(), dest: dir.join("f").to_string_lossy().into(), size: 9, is_dir: false, overwrite: false, new: false, seen: None };
+        let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
+        let (ch, mut leftover) = (Channel::new(|_| Ok(())), Vec::new());
+        let mut pr = Progress { ch: &ch, total: 9, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
+        download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&j.dest).unwrap(), "wholefile!");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Programs empty a file before they write it. Who looks in between must not take that for the file.

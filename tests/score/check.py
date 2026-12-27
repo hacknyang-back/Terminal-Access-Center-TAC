@@ -208,7 +208,7 @@ def grade(a):
             raise SystemExit(f"{sid}: it ended before it was killed")
 
         for how in ("cut", "cancel", "touch"):
-            busy = how == "touch" and s["touch"]["how"] == "busy"
+            busy = (s.get("touch") or {}).get("how") == "busy"
             if s.get(how) and a.phase == 1 and not (said.trouble and (busy or said.trouble.get("before_the_end"))):
                 raise SystemExit(f"{sid}: the trouble came too late. That is not a pass")
 

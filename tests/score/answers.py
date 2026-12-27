@@ -138,7 +138,7 @@ class Key:
         self.step(f"{d}-big", d, ["큰 파일.bin"])
         self.add("큰 파일.bin", size=size)
 
-    def odd_on_server(self):
+    def odd_on_server(self, no_raw):
         """Names and things that a Linux server can have and a PC cannot."""
         self.step("download-odd", "download", ["이상"])
         self.add("이상", "dir")
@@ -173,7 +173,8 @@ class Key:
         self.add("이상/못 읽음", size=10, mode=0, want="told")
         self.add("이상/못 여는 폴더", "dir", mode=0, want="told")
         # bytes that are Korean on another server, but not UTF-8
-        self.add("이상/" + raw("한글이름.txt"), size=77, want="told")
+        if not no_raw:
+            self.add("이상/" + raw("한글이름.txt"), size=77, want="told")
 
     def euc_kr(self, d):
         """A server that writes its names in EUC-KR, and a session that says so."""
@@ -288,7 +289,8 @@ def make(a):
     k = Key(a.seed, a.local)
     for d in ("upload", "download"):
         k.plain(d)
-        k.euc_kr(d)
+        if not a.no_raw:
+            k.euc_kr(d)
         k.over(d)
         k.disturbed(d, a.disturbed)
         k.changing(d)
@@ -297,7 +299,7 @@ def make(a):
         if a.big:
             k.big(d, a.big * MB)
     k.odd_on_pc()
-    k.odd_on_server()
+    k.odd_on_server(a.no_raw)
     key = {"seed": a.seed, "local": a.local, "roots": {"server": a.server_root, "local": a.local_root}, "steps": k.steps, "items": k.items, "old": k.old}
     with open(a.out, "w", encoding="ascii") as f:
         json.dump(key, f, indent=0)
@@ -379,6 +381,7 @@ if __name__ == "__main__":
     k.add_argument("--disturbed", type=int, default=10)
     k.add_argument("--big", type=int, default=0, help="MB of the big file")
     k.add_argument("--small", action="store_true", help="there are small disks for *-full")
+    k.add_argument("--no-raw", action="store_true", help="the server's disk cannot hold names that are not UTF-8")
     k.add_argument("--out", required=True)
     q = sub.add_parser("plant")
     q.add_argument("--key", required=True)

@@ -42,15 +42,12 @@ def main(a):
             swork = f"{a.server_work or a.work}/{name}"
             local, sroot = os.path.join(work, "disk"), f"{a.server_root}/{name}"
             key, skey = os.path.join(work, "key.json"), f"{swork}/key.json"
-            extra = ["--small"] if a.small else []
+            extra = ["--small"] * bool(a.small) + ["--no-raw"] * a.no_raw
             run([sys.executable, f"{HERE}/answers.py", "key", "--seed", str(seed), "--local", "windows" if os.name == "nt" else "linux", "--server-root", sroot,
                  "--local-root", local, "--disturbed", str(a.disturbed), "--big", str(a.big), "--out", key, *extra])  # fmt: skip
             if a.small:
                 for d in (f"{sroot}/upload-full/dst", f"{local}/download-full/dst"):
                     run([*json.loads(a.small), d])
-            raw = [f"{sroot}/{d}" for d in ("upload-euckr/dst", "download-euckr/src", "download-odd/src")] if a.raw else []
-            for d in raw:
-                run([*json.loads(a.raw), d, "50m"])
             run([*server, f"{here}/answers.py", "plant", "--key", skey, "--side", "server"])
             run([sys.executable, f"{HERE}/answers.py", "plant", "--key", key, "--side", "local"])
             said = os.path.join(work, "said.jsonl")
@@ -87,8 +84,6 @@ def main(a):
                 sys.exit(f"{name}: the driver failed")
             mark(2)
             shutil.copy(said, os.path.join(a.out, f"{name}-said.jsonl"))
-            for d in raw:
-                run([*look, "-c", "import subprocess,sys;subprocess.run(['umount',sys.argv[1]],check=True)", d])
             if not a.keep:
                 if a.small:
                     for d in (f"{sroot}/upload-full/dst", f"{local}/download-full/dst"):
@@ -122,7 +117,7 @@ if __name__ == "__main__":
     p.add_argument("--server-here")
     p.add_argument("--server-work")
     p.add_argument("--small", help="command that makes the folder behind it a disk of 6 MB")
-    p.add_argument("--raw", help="the same for the folders whose names are not UTF-8, if the server's disk cannot hold them")
+    p.add_argument("--no-raw", action="store_true", help="leave out the names that are not UTF-8: the server's disk cannot hold them")
     p.add_argument("--big", type=int, default=0)
     p.add_argument("--disturbed", type=int, default=9)
     p.add_argument("--perfect", help="fail unless this one got everything right")

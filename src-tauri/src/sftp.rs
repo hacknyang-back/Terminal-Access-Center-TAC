@@ -1984,7 +1984,8 @@ async fn send_whole(src: &mut tokio::fs::File, r: &Remote, to: &OpenFile, at: &s
             }
             meter.add(&buf[..n]);
         }
-        if meter.at_mark == Some(sent) && sent.size > 0 {
+        // shorter than when the reading began: it was emptied meanwhile, and whoever did that may not be ready yet
+        if meter.at_mark == Some(sent) && sent.size > 0 && sent.size >= before.0 {
             let more = looks(src, j).await?.0 > sent.size;
             if more && only_grew(sent.size, before.0, j.size) {
                 let _ = pr.ch.send(TransferEvent::Note { file: j.dest.clone(), text: GREW.into() });
@@ -3450,9 +3451,9 @@ mod other_servers {
         (0..600_000u32).map(|i| (i * 7 % 251) as u8).collect()
     }
 
-    /// Sends `letters()` with `send_whole`; `meanwhile` happens when the first 256 KB are read. Returns what the server
-    /// has if that worked.
-    async fn send_while(saves: bool, meanwhile: impl Fn(&str) + Send + Sync + 'static) -> CmdResult<Vec<u8>> {
+    /// Sends `letters()` with `send_whole`; `meanwhile` happens when the first 256 KB are read, and, with 1, when they are
+    /// read once more. Returns what the server has if that worked.
+    async fn send_while(saves: bool, meanwhile: impl Fn(&str, usize) + Send + Sync + 'static) -> CmdResult<Vec<u8>> {
         let src = std::env::temp_dir().join(format!("tac-save-{}", uuid::Uuid::new_v4())).to_string_lossy().into_owned();
         std::fs::write(&src, letters()).unwrap();
         let files: Files = Default::default();
@@ -3462,11 +3463,9 @@ mod other_servers {
         let r = Remote::new(here, 10, Charset::Utf8).await.unwrap();
         let j = Job { src: src.clone(), dest: "/f".into(), size: 600_000, is_dir: false, overwrite: true, new: false, seen: None };
         let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
-        let (at, once) = (src.clone(), AtomicBool::new(false));
+        let (at, times) = (src.clone(), AtomicUsize::new(0));
         let ch = Channel::new(move |_| {
-            if !once.swap(true, Ordering::SeqCst) {
-                meanwhile(&at);
-            }
+            meanwhile(&at, times.fetch_add(1, Ordering::SeqCst)); // progress is told every 150 ms, so not for every part
             Ok(())
         });
         let mut leftover = Vec::new();
@@ -3485,9 +3484,18 @@ mod other_servers {
     /// the file has grown".
     #[tokio::test]
     async fn the_beginning_of_a_file_that_is_being_saved_is_not_the_file() {
-        let there = send_while(true, |src| std::fs::File::options().write(true).open(src).unwrap().set_len(256 * 1024).unwrap()).await.unwrap();
-        assert_eq!(there.len(), 600_004);
-        assert!(there == [&letters()[..], b"more"].concat());
+        let empties = |src: &str| std::fs::File::options().write(true).open(src).unwrap().set_len(256 * 1024).unwrap();
+        // it is written again before TAC looks once more, or only after that
+        for soon in [true, false] {
+            let there = send_while(soon, move |src, n| match n {
+                0 => empties(src),
+                1 if !soon => std::fs::write(src, [&letters()[..], b"more"].concat()).unwrap(),
+                _ => {}
+            });
+            let there = there.await.unwrap();
+            assert_eq!(there.len(), 600_004, "{soon}");
+            assert!(there == [&letters()[..], b"more"].concat());
+        }
     }
 
     /// Half of the old and half of the new content, and the program that wrote it still has the file open. Windows says that
@@ -3496,7 +3504,10 @@ mod other_servers {
     async fn a_file_that_somebody_keeps_open_is_read_again() {
         let open = Arc::new(PMutex::new(None));
         let keep = open.clone();
-        let there = send_while(false, move |src| {
+        let there = send_while(false, move |src, n| {
+            if n > 0 {
+                return;
+            }
             let mut f = std::fs::File::options().write(true).open(src).unwrap();
             let before = f.metadata().unwrap().modified().unwrap();
             std::thread::sleep(Duration::from_millis(30));

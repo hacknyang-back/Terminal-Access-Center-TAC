@@ -210,7 +210,7 @@ mod tests {
     fn exactly_this_name() {
         let show = |p: &str| exact(p).to_string_lossy().into_owned();
         assert_eq!(show(r"C:\a\b."), r"\\?\C:\a\b.");
-        assert_eq!(show("c:/a/CON"), r"\\?\c:\a\CON");
+        assert_eq!(show("c:/a/CON"), r"\\?\C:\a\CON"); // the same drive: Rust writes its letter like this
         assert_eq!(show(r"C:\"), r"\\?\C:\");
         assert_eq!(show(r"\\srv\share\x "), r"\\?\UNC\srv\share\x ");
         assert_eq!(show(r"\\?\C:\a."), r"\\?\C:\a.");

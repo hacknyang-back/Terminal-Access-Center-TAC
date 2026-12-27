@@ -1,0 +1,1 @@
+{"posix": false, "files": [{"size": 1, "old": 400000}, {"size": 1, "old": 40000}, {"size": 262144, "old": null}], "troubles": [{"what": "kill", "at": 44}, {"what": "refuse", "at": 47}]}

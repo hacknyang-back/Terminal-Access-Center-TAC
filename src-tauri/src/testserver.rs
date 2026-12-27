@@ -78,6 +78,11 @@ impl Handler for Client {
     async fn pty_request(&mut self, id: ChannelId, _: &str, _: u32, _: u32, _: u32, _: u32, _: &[(russh::Pty, u32)], s: &mut Session) -> Result<(), Self::Error> {
         s.channel_success(id)
     }
+    /// No commands here: whether a file has an access control list, nobody can tell. Said at once, or TAC waits for 20 s.
+    async fn exec_request(&mut self, id: ChannelId, _: &[u8], s: &mut Session) -> Result<(), Self::Error> {
+        s.channel_failure(id)?;
+        s.close(id)
+    }
     async fn subsystem_request(&mut self, id: ChannelId, name: &str, s: &mut Session) -> Result<(), Self::Error> {
         if self.seen.no_sftp.load(Ordering::SeqCst) || name != "sftp" {
             s.channel_failure(id)?;

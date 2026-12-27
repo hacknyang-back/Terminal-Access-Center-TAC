@@ -101,12 +101,16 @@ fn wide(p: &Path) -> Vec<u16> {
 
 /// The path for a name that the user typed. The name is read as Windows reads it ("a." is "a"), but the folder is the one
 /// on the screen: "x." is not "x".
-pub fn typed(path: &str) -> PathBuf {
+pub fn typed(path: &str) -> io::Result<PathBuf> {
+    // only dots and spaces: Windows would take the folder itself or the one above, and that has another name
+    if path.rsplit(std::path::is_separator).next().unwrap_or("").chars().all(|c| matches!(c, '.' | ' ')) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "쓸 수 없는 이름입니다"));
+    }
     let path = Path::new(path);
-    match (path.parent(), std::path::absolute(path).ok().as_deref().and_then(Path::file_name)) {
+    Ok(match (path.parent(), std::path::absolute(path)?.file_name()) {
         (Some(folder), Some(name)) => exact(exact(folder).join(name)),
         _ => exact(path),
-    }
+    })
 }
 
 /// Waits until the file is on the disk. Some drives (shared folders of a VM, WebDAV) do not know the question; that is no
@@ -219,8 +223,11 @@ mod tests {
         remove(&exact(d.join("report."))).unwrap();
         assert_eq!(std::fs::read(d.join("report")).unwrap(), b"one");
         // a new name in a folder whose own name ends with a dot, next to one without
-        assert_eq!(typed(r"C:\a\x.\new. ").to_string_lossy(), r"\\?\C:\a\x.\new");
-        assert_eq!(typed(r"C:\new").to_string_lossy(), r"\\?\C:\new");
+        assert_eq!(typed(r"C:\a\x.\new. ").unwrap().to_string_lossy(), r"\\?\C:\a\x.\new");
+        assert_eq!(typed(r"C:\new").unwrap().to_string_lossy(), r"\\?\C:\new");
+        for name in ["..", "...", ".", ". .", ""] {
+            assert!(typed(&format!(r"C:\a\b\{name}")).is_err(), "{name:?}");
+        }
     }
 
     /// Another program has the file open for a moment, as virus scanners do.

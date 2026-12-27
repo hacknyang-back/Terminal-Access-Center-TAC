@@ -384,7 +384,7 @@ fn local_roots() -> Vec<String> {
 
 #[tauri::command]
 fn local_mkdir(path: String) -> CmdResult<()> {
-    std::fs::create_dir(local::typed(&path)).map_err(|e| CmdError::new("LOCAL_ERROR", format!("폴더 만들기 실패: {e}")))
+    local::typed(&path).and_then(std::fs::create_dir).map_err(|e| CmdError::new("LOCAL_ERROR", format!("폴더 만들기 실패: {e}")))
 }
 
 #[tauri::command]
@@ -393,7 +393,7 @@ fn local_rename(from: String, to: String) -> CmdResult<()> {
         std::io::ErrorKind::AlreadyExists => CmdError::new("EXISTS", "같은 이름이 이미 있습니다"),
         _ => CmdError::new("LOCAL_ERROR", format!("이름 바꾸기 실패: {e}")),
     };
-    local::rename_new(&local::exact(&from), &local::typed(&to)).map_err(failed)
+    local::typed(&to).and_then(|to| local::rename_new(&local::exact(&from), &to)).map_err(failed)
 }
 
 #[tauri::command]

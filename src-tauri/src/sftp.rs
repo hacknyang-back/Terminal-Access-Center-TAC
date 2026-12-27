@@ -12,6 +12,7 @@ use russh::ChannelMsg;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use serde::{Deserialize, Serialize};
+use futures_util::future::join_all;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -811,7 +812,7 @@ pub async fn transfer(
         // 2) run
         let mut up = Uploads { r: &c.r, server: &c.server, conns: &state.sftp, stop: &stop, folders: HashMap::new(), start: Vec::new(), shell: Shell::Ssh(&c), consent: &c.consent };
         if upload {
-            up.what_is_new(&mut jobs).await?;
+            c.check(up.what_is_new(&mut jobs).await)?;
             for it in &items {
                 let dir = parent(&rjoin(&it.dest_dir, "x")).to_string();
                 if !up.folders.contains_key(&dir) {
@@ -1091,7 +1092,7 @@ fn skip_existing(j: &Job, pr: &mut Progress<'_>) {
 
 /// Another program made a file of this name after the user was asked. It is left alone.
 fn turned_up(op: &str) -> CmdError {
-    CmdError::new("EXISTS", format!("{op}: 옮기는 사이에 같은 이름이 생겼습니다. 덮어쓰지 않았습니다"))
+    CmdError::new("EXISTS", format!("{op}: 처음에 보이지 않던 같은 이름의 파일이 있습니다. 덮어쓰지 않았습니다"))
 }
 
 /// The path as a server may see it that tells neither upper from lower case nor the two ways to write Korean (macOS
@@ -1226,23 +1227,37 @@ impl Uploads<'_> {
     /// question themselves. A folder that cannot be listed counts as before: everything in it may be replaced.
     async fn what_is_new(&self, jobs: &mut [Job]) -> CmdResult<()> {
         let mut known: HashMap<String, Option<HashSet<PathBuf>>> = HashMap::new();
-        for j in jobs.iter_mut().filter(|j| j.overwrite) {
-            let name = folded(j.dest.rsplit('/').next().unwrap_or(""));
-            // servers have more ways to write other letters (é), and a name that only looks new must not count as new
-            let sure = name.to_string_lossy().chars().all(|c| c.is_ascii() || ('가'..='힣').contains(&c));
-            j.new = sure && known.get(parent(&j.dest)).is_some_and(|l| l.as_ref().is_some_and(|l| !l.contains(&name)));
-            if j.is_dir {
-                let list = if j.new {
-                    Some(HashSet::new())
-                } else {
-                    match self.stop.or(async { Ok(self.r.list(&j.dest).await) }).await? {
+        let mut order: Vec<(usize, usize)> = jobs.iter().enumerate().filter(|(_, j)| j.overwrite).map(|(i, j)| (j.dest.matches('/').count(), i)).collect();
+        order.sort_unstable();
+        // One level after the other: a folder that is new has nothing in it, so nobody has to ask.
+        for level in order.chunk_by(|a, b| a.0 == b.0) {
+            let mut there = Vec::new();
+            for (_, i) in level {
+                let j = &mut jobs[*i];
+                let name = folded(j.dest.rsplit('/').next().unwrap_or(""));
+                let shown = name.to_string_lossy();
+                // A name that only looks new must not count as new: servers have more ways to write other letters (é), and
+                // some leave names with a dot in front out of their lists.
+                let sure = !shown.starts_with('.') && shown.chars().all(|c| c.is_ascii() || ('가'..='힣').contains(&c));
+                j.new = sure && known.get(parent(&j.dest)).is_some_and(|l| l.as_ref().is_some_and(|l| !l.contains(&name)));
+                if j.is_dir && j.new {
+                    known.insert(j.dest.clone(), Some(HashSet::new()));
+                } else if j.is_dir {
+                    there.push(j.dest.clone());
+                }
+            }
+            for some in there.chunks(8) {
+                let lists = self.stop.or(async { Ok(join_all(some.iter().map(|d| self.r.list(d))).await) }).await?;
+                for (d, list) in some.iter().zip(lists) {
+                    let list = match list {
                         Ok(l) => Some(l.iter().map(|(n, _)| folded(n)).collect()),
                         Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => Some(HashSet::new()),
-                        Err(SftpError::Status(_)) => None,
-                        Err(e) => return Err(map_err(&format!("폴더 읽기 {}", j.dest), e)),
-                    }
-                };
-                known.insert(j.dest.clone(), list);
+                        // refused, too long, or a name that this server cannot have: that folder fails or not when its turn comes
+                        Err(SftpError::Status(_) | SftpError::Limited(_) | SftpError::UnexpectedBehavior(_)) => None,
+                        Err(e) => return Err(map_err(&format!("폴더 읽기 {d}"), e)),
+                    };
+                    known.insert(d.clone(), list);
+                }
             }
         }
         Ok(())
@@ -2278,8 +2293,6 @@ async fn receive(src: &mut Reader, dst: &mut tokio::fs::File, disk_too: &mut Flu
     let disk = |e: std::io::Error| write_err(&j.dest, e);
     let done = pr.done;
     let (mut last, mut seen): (Option<Passed>, _) = (None, j.seen);
-    // The kernel makes these up while they are read: they are new every time, and the size says nothing (0 or 4096).
-    let made_up = ["/proc/", "/sys/"].iter().any(|d| j.src.starts_with(d));
     for _ in 0..PASSES {
         pr.done = done;
         src.seek(0);
@@ -2291,6 +2304,9 @@ async fn receive(src: &mut Reader, dst: &mut tokio::fs::File, disk_too: &mut Flu
         if seen.is_none_or(|(time, _)| time != before.mtime) {
             seen = Some((before.mtime, Instant::now()));
         }
+        // The kernel makes some files up while they are read: they are new every time, and the size says nothing. But
+        // /proc/1/root/ leads to ordinary files.
+        let made_up = j.src.starts_with("/sys/") || j.src.starts_with("/proc/") && before.size.unwrap_or(0) == 0;
         // files such as /proc/cpuinfo have a content but no size
         let size = before.size.filter(|s| *s > 0);
         let mut asked_again = false;
@@ -2328,13 +2344,15 @@ async fn receive(src: &mut Reader, dst: &mut tokio::fs::File, disk_too: &mut Flu
                 let size = size.unwrap_or(j.size);
                 return Err(CmdError::new("INCOMPLETE", format!("{op}: 서버가 파일을 끝까지 보내지 않았습니다({size} 바이트 가운데 {} 바이트). 있던 파일은 그대로입니다", got.size)));
             }
-            // "empty": either it is, or its content is made up as well, and then no two readings need to agree
-            if settled || made_up || after.size == Some(0) {
+            // "empty", but there was something: made up as well. "Empty", and it was before: so it is. Otherwise somebody
+            // may just be saving it: programs empty a file and then write.
+            if settled || made_up || after.size == Some(0) && (got.size > 0 || j.size == 0) {
                 dst.set_len(got.size).await.map_err(disk)?;
                 return Ok(got.size);
             }
         }
-        if let Some(l) = last.filter(|l| meter.at_mark == Some(*l)) {
+        let was_being_saved = |l: &Passed| l.size == 0 && after.size.is_some_and(|now| now > 0);
+        if let Some(l) = last.filter(|l| meter.at_mark == Some(*l) && !was_being_saved(l)) {
             // between the two readings all of this was in the file at the same time
             dst.set_len(l.size).await.map_err(disk)?;
             if after.size.is_some_and(|now| now > l.size) {
@@ -2563,7 +2581,6 @@ mod tests {
 mod other_servers {
     use super::*;
     use crate::charset::Charset;
-    use futures_util::future::join_all;
     use russh_sftp::extensions::{HardlinkExtension, PosixRenameExtension};
     use russh_sftp::protocol::{Attrs, Data, File, Handle, Name, Packet, SftpHandle, SftpString, Status, Version};
     use std::collections::HashSet;
@@ -3255,16 +3272,24 @@ mod other_servers {
         let folders = HashMap::from([("/".to_string(), Arc::new(r.folder("/").await.unwrap()))]);
         let mut up = Uploads { r: &r, server: "", conns: &conns, stop: &stop, folders, start: vec![], shell: Shell::Says(Box::new(|_| Acl::No)), consent: &consent };
         let job = |dest: &str, is_dir| Job { src: src.to_string_lossy().into(), dest: dest.into(), size: 3, is_dir, overwrite: true, new: false, seen: None };
-        let mut jobs = vec![job("/d", true), job("/d/A", false), job("/d/a", false), job("/d/b", false), job("/d/n", true), job("/d/n/x", false), job("/d/é", false), job("/d/한", false)];
+        let mut jobs = vec![job("/d", true), job("/d/.x", false), job("/d/A", false), job("/d/a", false), job("/d/b", false), job("/d/n", true), job("/d/n/x", false), job("/d/é", false), job("/d/한", false)];
         up.what_is_new(&mut jobs).await.unwrap();
-        // "A" may be the "a" that is there, and "é" may be there in another way of writing
+        // ".x" may be there without being shown, "A" may be the "a" that is there, and "é" written in another way
         assert_eq!(jobs.iter().filter(|j| j.new).map(|j| &j.dest[..]).collect::<Vec<_>>(), ["/d/b", "/d/n", "/d/n/x"]);
         files.lock().insert("/d/b".into(), node(FILE | 0o644, ME, "theirs"));
         up.job(&jobs[0], &mut pr).await.unwrap();
-        up.job(&jobs[2], &mut pr).await.unwrap();
-        assert_eq!(up.job(&jobs[3], &mut pr).await.unwrap_err().code, "EXISTS");
+        up.job(&jobs[3], &mut pr).await.unwrap();
+        assert_eq!(up.job(&jobs[4], &mut pr).await.unwrap_err().code, "EXISTS");
         let now = files.lock().clone();
         assert_eq!((&now["/d/a"].data[..], &now["/d/b"].data[..]), (&b"new"[..], &b"theirs"[..]));
+        // a folder that this server cannot have does not keep the others from being asked about
+        let (here, there) = tokio::io::duplex(1 << 20);
+        russh_sftp::server::run(there, server(&files, Habits { charset: Charset::EucKr, ..Default::default() }, &Log::default())).await;
+        let r = Remote::new(here, 10, Charset::EucKr).await.unwrap();
+        let up = Uploads { r: &r, server: "", conns: &conns, stop: &stop, folders: HashMap::new(), start: vec![], shell: Shell::Says(Box::new(|_| Acl::No)), consent: &consent };
+        let mut jobs = vec![job("/d", true), job("/d/🐱", true), job("/d/🐱/x", false), job("/d/x", false)];
+        up.what_is_new(&mut jobs).await.unwrap();
+        assert_eq!(jobs.iter().map(|j| j.new).collect::<Vec<_>>(), [false, false, false, true]);
         std::fs::remove_file(src).unwrap();
     }
 
@@ -3334,6 +3359,56 @@ mod other_servers {
             assert_eq!(std::fs::read_to_string(&j.dest).unwrap(), "newe");
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// Programs empty a file before they write it. Who looks in between must not take that for the file.
+    #[tokio::test]
+    async fn a_file_that_is_being_saved_is_not_empty() {
+        struct Saving(usize);
+        impl Saving {
+            fn attrs(&self, id: u32) -> Attrs {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32;
+                Attrs { id, attrs: FileAttributes { size: Some(if self.0 < 2 { 0 } else { 4 }), mtime: Some(now), atime: Some(now), ..FileAttributes::empty() } }
+            }
+        }
+        impl russh_sftp::server::Handler for Saving {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> StatusCode {
+                StatusCode::OpUnsupported
+            }
+            async fn open(&mut self, id: u32, _: SftpString, _: OpenFlags, _: FileAttributes) -> Result<Handle, StatusCode> {
+                Ok(Handle { id, handle: "f".to_string().into() })
+            }
+            async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, StatusCode> {
+                ok(id)
+            }
+            async fn fstat(&mut self, id: u32, _: SftpHandle) -> Result<Attrs, StatusCode> {
+                let told = self.attrs(id);
+                self.0 += 1; // the third question comes after the program has written
+                Ok(told)
+            }
+            async fn read(&mut self, id: u32, _: SftpHandle, offset: u64, _: u32) -> Result<Data, StatusCode> {
+                if self.0 < 2 || offset >= 4 {
+                    return Err(StatusCode::Eof);
+                }
+                Ok(Data { id, data: b"new!"[offset as usize..].to_vec() })
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("tac-saving-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let (here, there) = tokio::io::duplex(1 << 20);
+        russh_sftp::server::run(there, Saving(0)).await;
+        let r = Remote::new(here, 10, Charset::Utf8).await.unwrap();
+        let j = Job { src: "/f".into(), dest: dir.join("f").to_string_lossy().into(), size: 4, is_dir: false, overwrite: false, new: false, seen: None };
+        let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
+        let (ch, mut leftover) = (Channel::new(|_| Ok(())), Vec::new());
+        let mut pr = Progress { ch: &ch, total: 4, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
+        // either it waits for the whole content or it says that it could not: but it is never "done" with nothing in it
+        match download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await {
+            Ok(()) => assert_eq!(std::fs::read_to_string(&j.dest).unwrap(), "new!"),
+            Err(e) => assert_eq!((e.code, std::path::Path::new(&j.dest).exists()), ("CHANGED", false)),
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The same for several files and folders, one after the other. The first one is where the user is.

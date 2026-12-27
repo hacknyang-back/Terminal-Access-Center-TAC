@@ -2229,7 +2229,7 @@ fn mark_as_foreign(_: &Path) -> std::io::Result<()> {
 ///
 /// That time is in whole seconds. If the file was changed a moment ago, another change in the same second does not show.
 /// So the time only counts if it was the same at least a second earlier; without that, two readings have to agree.
-async fn receive(src: &mut Reader, dst: &mut tokio::fs::File, j: &Job, op: &str, pr: &mut Progress<'_>, stop: &Stop<'_>) -> CmdResult<u64> {
+async fn receive(src: &mut Reader, dst: &mut tokio::fs::File, disk_too: &mut Flusher, j: &Job, op: &str, pr: &mut Progress<'_>, stop: &Stop<'_>) -> CmdResult<u64> {
     let err = |e: SftpError| map_err(op, e);
     let disk = |e: std::io::Error| write_err(&j.dest, e);
     let done = pr.done;
@@ -2256,6 +2256,7 @@ async fn receive(src: &mut Reader, dst: &mut tokio::fs::File, j: &Job, op: &str,
                 Some(data) => {
                     dst.write_all(&data).await.map_err(disk)?;
                     meter.add(&data);
+                    disk_too.next(meter.size);
                     pr.done += data.len() as u64;
                     pr.tick(&j.dest, meter.size, j.size, false);
                     asked_again = false;
@@ -2300,6 +2301,35 @@ async fn receive(src: &mut Reader, dst: &mut tokio::fs::File, j: &Job, op: &str,
     Err(changing(op))
 }
 
+/// Has a big file written to the disk while the rest of it is still on its way. Otherwise all of that has to be waited for
+/// at the end. What goes wrong here shows there again.
+struct Flusher {
+    path: PathBuf,
+    upto: u64,
+    running: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Flusher {
+    fn next(&mut self, size: u64) {
+        if size.saturating_sub(self.upto) < 32 * 1024 * 1024 || self.running.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        let path = self.path.clone();
+        self.upto = size;
+        self.running = Some(tokio::task::spawn_blocking(move || {
+            // opened once more: on Windows a handle does only one thing at a time
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+                let _ = f.sync_data();
+            }
+        }));
+    }
+    async fn wait(&mut self) {
+        if let Some(t) = self.running.take() {
+            let _ = t.await;
+        }
+    }
+}
+
 /// Longer than the second in which a change does not show.
 const SECOND: Duration = Duration::from_millis(1100);
 
@@ -2320,6 +2350,7 @@ async fn download_file(r: &Remote, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'
     let (dest, tmp) = (exact(&j.dest), exact(new_part_name(&j.dest, std::path::MAIN_SEPARATOR)));
     let replaces = j.overwrite && dest.symlink_metadata().is_ok();
     let mut dst = tokio::fs::File::create_new(&tmp).await.map_err(|e| map_err(&j.dest, e))?;
+    let mut disk_too = Flusher { path: tmp.clone(), upto: 0, running: None };
     let note = |text: String| drop(pr.ch.send(TransferEvent::Note { file: j.dest.clone(), text }));
     // before there is anything in it: no program finds the file without the mark, and nobody opens it who may not open
     // the old one
@@ -2333,11 +2364,12 @@ async fn download_file(r: &Remote, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'
     }
     let got = stop
         .or(async {
-            let size = receive(&mut src, &mut dst, j, &op, pr, stop).await?;
+            let size = receive(&mut src, &mut dst, &mut disk_too, j, &op, pr, stop).await?;
             // The new name must not be on the disk before the content is, or a power cut leaves an empty file. For
             // small new files that would cost more than it is worth: they are fetched again. Unless the drive is another
             // computer: that may only now say that it has no room left.
             if replaces || size > 1024 * 1024 || local::far(&dest) {
+                disk_too.wait().await;
                 dst.sync_all().await.map_err(|e| write_err(&j.dest, e))?;
             }
             Ok(size)

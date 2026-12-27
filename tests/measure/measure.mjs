@@ -37,7 +37,8 @@ const names = {
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const server = (script) => execFileSync("wsl", ["-d", "score", "-u", "tacuser", "--", "bash", "-c", script], { encoding: "utf8" });
+// `--exec`: with `--` another shell works through the script first, and replaces every $
+const server = (script) => execFileSync("wsl", ["-d", "score", "-u", "tacuser", "--exec", "bash", "-c", script], { encoding: "utf8" });
 async function until(what, cond, seconds = 60) {
   for (const end = Date.now() + seconds * 1000; Date.now() < end; await sleep(50)) {
     const v = await cond();
@@ -248,6 +249,7 @@ async function round(v) {
     }
     await sleep(2000);
   }
+  if (r.output < 0.1) throw new Error("100 MB cannot be drawn that fast: this was not measured");
   for (const k of Object.keys(names)) if (!(r[k] >= 0)) throw new Error(`${v.label}: ${k} was not measured`);
   return r;
 }

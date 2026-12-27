@@ -3512,10 +3512,11 @@ mod other_servers {
     /// The same the other way round: the file on the server is being saved.
     #[tokio::test]
     async fn the_beginning_of_a_remote_file_that_is_being_saved_is_not_the_file() {
-        struct Saving(usize);
+        /// what is in the file before the first question, after it, and from the second one on
+        struct Saving(usize, [&'static str; 2]);
         impl Saving {
             fn now(&self) -> &'static [u8] {
-                [&b"wholefile"[..], b"whol"].get(self.0).copied().unwrap_or(b"wholefile!")
+                self.1.get(self.0).copied().unwrap_or("wholefile!").as_bytes()
             }
         }
         impl russh_sftp::server::Handler for Saving {
@@ -3542,18 +3543,21 @@ mod other_servers {
                 }
             }
         }
-        let dir = std::env::temp_dir().join(format!("tac-saving-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let (here, there) = tokio::io::duplex(1 << 20);
-        russh_sftp::server::run(there, Saving(0)).await;
-        let r = Remote::new(here, 10, Charset::Utf8).await.unwrap();
-        let j = Job { src: "/f".into(), dest: dir.join("f").to_string_lossy().into(), size: 9, is_dir: false, overwrite: false, new: false, seen: None };
-        let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
-        let (ch, mut leftover) = (Channel::new(|_| Ok(())), Vec::new());
-        let mut pr = Progress { ch: &ch, total: 9, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
-        download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await.unwrap();
-        assert_eq!(std::fs::read_to_string(&j.dest).unwrap(), "wholefile!");
-        std::fs::remove_dir_all(dir).unwrap();
+        // It is emptied while it is read; the same, and it was shorter when the transfer was planned; or before it is read.
+        for (planned, was) in [(9, ["wholefile", "whol"]), (4, ["wholefile", "whol"]), (9, ["whol", "whol"])] {
+            let dir = std::env::temp_dir().join(format!("tac-saving-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let (here, there) = tokio::io::duplex(1 << 20);
+            russh_sftp::server::run(there, Saving(0, was)).await;
+            let r = Remote::new(here, 10, Charset::Utf8).await.unwrap();
+            let j = Job { src: "/f".into(), dest: dir.join("f").to_string_lossy().into(), size: planned, is_dir: false, overwrite: false, new: false, seen: None };
+            let (cancel, closing) = (AtomicBool::new(false), AtomicBool::new(false));
+            let (ch, mut leftover) = (Channel::new(|_| Ok(())), Vec::new());
+            let mut pr = Progress { ch: &ch, total: 9, done: 0, start: Instant::now(), last_emit: Instant::now(), leftover: &mut leftover, unmarked: false, landed: HashMap::new() };
+            download_job(&r, &j, &Stop { cancel: &cancel, closing: &closing }, &mut pr).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&j.dest).unwrap(), "wholefile!");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     /// Programs empty a file before they write it. Who looks in between must not take that for the file.

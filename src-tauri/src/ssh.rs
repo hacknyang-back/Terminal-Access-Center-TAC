@@ -1339,6 +1339,7 @@ mod flow_tests {
         async fn quiet(&self) -> usize {
             loop {
                 let n = self.len();
+                assert!(n < 100 * MOST, "this never ends, and all of it is in the memory");
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 if n == self.len() {
                     return n;

@@ -1677,25 +1677,24 @@ impl Uploads<'_> {
             same_file(r, &file, &at, &real).await.map(drop)
         };
         let mut wrote = write.await;
-        if wrote.is_ok() && spare.is_none() {
+        let first = Leftover { folder: folder.clone(), name: tmp_name.to_string() };
+        let mut kept = format!("새 내용은 서버의 {}에 모두 있습니다", folder.show(tmp_name));
+        if let (Err(e), Some((copy, len))) = (&wrote, &spare) {
+            let back = async {
+                copy_all(r, copy, &file, *len).await?;
+                file.set(FileAttributes { size: Some(*len), ..FileAttributes::empty() }).await?;
+                same_file(r, &file, &at, &real).await
+            };
+            if back.await.is_ok_and(|md| md.size == Some(*len)) {
+                second.remove(r, pr.ch).await;
+                first.remove(r, pr.ch).await;
+                return Err(write_err(op, format!("{e}. 파일은 원래 내용으로 되돌려 놓았습니다")));
+            }
+            kept += &format!(". 원래 내용은 {}에 있습니다", folder.show(&second.name));
+        } else if wrote.is_ok() && spare.is_none() {
             wrote = file.close().await; // some servers only say now that the disk is full
         }
-        let first = Leftover { folder: folder.clone(), name: tmp_name.to_string() };
         if let Err(e) = wrote {
-            let mut kept = format!("새 내용은 서버의 {}에 모두 있습니다", folder.show(tmp_name));
-            if let Some((copy, len)) = &spare {
-                let back = async {
-                    copy_all(r, copy, &file, *len).await?;
-                    file.set(FileAttributes { size: Some(*len), ..FileAttributes::empty() }).await?;
-                    same_file(r, &file, &at, &real).await
-                };
-                if back.await.is_ok_and(|md| md.size == Some(*len)) {
-                    second.remove(r, pr.ch).await;
-                    first.remove(r, pr.ch).await;
-                    return Err(write_err(op, format!("{e}. 파일은 원래 내용으로 되돌려 놓았습니다")));
-                }
-                kept += &format!(". 원래 내용은 {}에 있습니다", folder.show(&second.name));
-            }
             return Err(CmdError::new("HALF_WRITTEN", format!("{op}: 덮어쓰는 중에 멈췄습니다. 파일이 온전하지 않을 수 있습니다. {kept} ({e})")));
         }
         drop(tmp);

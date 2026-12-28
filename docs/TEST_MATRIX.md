@@ -113,6 +113,26 @@ Windows에서 직접 확인할 것은 [`TO_VERIFY.md`](TO_VERIFY.md)에 있다. 
 
 자동 테스트 실행: `npm test`, 그리고 `cd src-tauri && TAC_E2E=1 cargo test e2e -- --nocapture --test-threads=1` (환경 변수는 `src/e2e.rs` 상단 참고)
 
+## v1.6.0 변경 확인 (2026-12-28): 정보 창, 화이트 테마, 강의 모드
+
+Windows 열의 "화면의 글과 색", "전체 화면"은 **NOT TESTED**다. 아래는 모두 Linux(GitHub Actions와 이 PC의 브라우저)에서 확인한 것이다.
+
+| 확인한 것 | 결과 | 어떻게 |
+|---|---|---|
+| 화면 시험 96개(이전 69개 + 새 27개) | PASS | `npm test`. 정보 창 10개, 테마 9개, 강의 모드 8개가 새것 |
+| 정보 창의 단축키 목록이 키 처리 코드와 같음 | PASS | 목록에서 하나를 틀리게 바꾸면 시험이 실패함을 확인 |
+| 정보 창의 "36개", 버전, 주소, "밖으로 보내는 것 없음"이 기록과 설정에 맞음 | PASS | `tests/info.test.mjs`가 SECURITY_LESSONS, package.json, Cargo.toml, CSP와 맞대 봄 |
+| 화이트의 터미널 16색과 창 글자의 밝기 비 4.5 이상 | PASS | `tests/theme.test.mjs`가 계산. 처음 정한 색 넷이 4.5에 못 미쳐 어둡게 고침 |
+| 세 테마로 화면 54장을 찍어 눈으로 봄 | PASS (Linux 브라우저) | 위험 단추의 흰 글자가 블랙과 Dracula에서 흐린 것을 찾아 고침(D54). 블랙과 Dracula에서 ANSI 검정이 검정 바탕에 안 보이는 것은 터미널의 원래 모습이라 그대로 둠 |
+| 강의 모드: 도구 줄, 세션 목록, 탭, 상태 줄이 사라지고 켜고 끄면 원래대로 | PASS | `tests/lecture.test.mjs` |
+| 강의 모드: 켠 채 끄고 다시 켜면 보통 모드, 디스크에는 원래 글자 크기 | PASS | 같은 시험. 큰 글자(24)가 설정 파일에 한 번도 안 쓰임 |
+| 강의 모드: 접속이 끊기지 않고, 바뀐 창 크기가 서버에 감 | PASS | 시험과 진짜 브라우저(153×28 → 190×32 → 153×28이 `ssh_resize`로 감) |
+| 강의 모드: 연결이 끊기면 표시, 호스트 키 경고는 그대로 | PASS | 시험과 브라우저 |
+| 강의 모드에서 Esc로 꺼지지 않음 | PASS | 시험 |
+| Windows에서 전체 화면, 원래 크기로 돌아옴, 모니터 둘 | NOT TESTED | [TO_VERIFY](TO_VERIFY.md) 0번 |
+| Windows 실제 창(WebView2)에서의 색, 화이트를 오래 써서 눈이 덜 아픈지 | NOT TESTED | [TO_VERIFY](TO_VERIFY.md) 0번 |
+| GitHub 액션 여섯 개를 Node.js 24용으로 올린 뒤 모든 워크플로 | 아래 "액션" 참고 | |
+
 ## v1.5.0 변경 확인 (2026-12-28): "완료"는 확인된 파일에만
 
 숫자는 [채점표](SCORECARD.md)에, 규칙은 [RULES](RULES.md)에 있다. 모두 GitHub Actions에서 돌렸다.

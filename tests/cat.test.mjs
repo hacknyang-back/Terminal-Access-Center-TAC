@@ -31,6 +31,7 @@ const { App } = await load("App.tsx");
 const { setRunning } = await load("transfers.ts");
 const { defaults, loadSettings, getSettings, updateSettings } = await load("settings.ts");
 after(stop);
+Math.random = () => 0.9; // it walks far, and does not stop after two steps by chance
 
 const open = new Set();
 async function render(el) {

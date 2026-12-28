@@ -1,6 +1,6 @@
 name: Install
 
-# Installs, updates from the last release and removes TAC on a Windows that GitHub throws away (tests/install.mjs).
+# Installs, updates from the last release (and an older one) and removes TAC on a Windows that GitHub throws away (tests/install.mjs).
 # Pushing to a branch `install/...` starts it. Nothing is published here.
 
 on:
@@ -12,12 +12,13 @@ permissions:
   contents: read
 
 env:
-  BEFORE: v1.5.0
+  BEFORE: v1.6.0
+  OLDER: v1.4.0 # the last one with the old picture
 
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,6 +54,8 @@ jobs:
         run: |
           gh release download "$BEFORE" -R "$GITHUB_REPOSITORY" -p '*-setup.exe' -D before
           mv before/*-setup.exe before/setup.exe
+          gh release download "$OLDER" -R "$GITHUB_REPOSITORY" -p '*-setup.exe' -D older
+          mv older/*-setup.exe older/setup.exe
           rm -f new/setup.exe; mkdir -p new
           v=$(node -p "require('./package.json').version")
           cp src-tauri/target/release/bundle/nsis/*_"$v"_*-setup.exe new/setup.exe
@@ -63,4 +66,23 @@ jobs:
         run: ./tests/score/wsl.ps1
 
       - name: Install, update, remove
-        run: node tests/install.mjs --old before/setup.exe --new new/setup.exe --version $env:VERSION
+        run: node tests/install.mjs --old before/setup.exe --new new/setup.exe --version $env:VERSION --added tac-2.ico
+
+      - name: The same from an older version
+        run: node tests/install.mjs --old older/setup.exe --new new/setup.exe --version $env:VERSION --added "LICENSE.txt,NOTICE.txt,THIRD-PARTY.txt,tac-2.ico"
+
+      - name: The cat in the real window
+        run: node tests/cat-window.mjs --exe src-tauri/target/release/tac.exe --out pictures
+
+      - name: The picture on the taskbar
+        shell: powershell
+        run: ./tests/taskbar.ps1 -Old older\setup.exe -New new\setup.exe -Out pictures
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: install
+          path: |
+            pictures
+            new
+          if-no-files-found: ignore

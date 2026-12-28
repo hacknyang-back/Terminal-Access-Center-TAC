@@ -17,7 +17,7 @@ const calls = (cmd) => core.calls.filter((c) => c[0] === cmd).map((c) => c[1]);
 const byText = (host, sel, text) => [...host.querySelectorAll(sel)].find((e) => e.textContent.includes(text));
 const settle = (ms = 5) => act(() => tick(ms));
 const session = (id) => ({ id, name: id, host: `10.0.0.${id.length}`, port: 22, username: "u", auth: "password", group: "", description: "", hasPassword: false, hasPassphrase: false });
-const info = { version: "1.6.0", portable: false, secretsSupported: true, platform: "windows", home: "/home/me" };
+const info = { version: "1.7.0", portable: false, secretsSupported: true, platform: "windows", home: "/home/me" };
 const key = (init) => act(async () => document.body.dispatchEvent(new window.KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init })));
 const lectureKey = () => key({ code: "KeyM", key: "M", ctrlKey: true, shiftKey: true });
 

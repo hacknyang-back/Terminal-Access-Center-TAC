@@ -161,10 +161,23 @@ await uninstall();
 assert.ok(files(DATA).some((f) => f.endsWith(".db")), "removing the program must not remove the sessions");
 for (const f of ["HackNyang TAC.lnk", "my servers.lnk", "own icon.lnk", "tac.lnk"]) fs.rmSync(path.join(PINS, f), { force: true });
 // this time with the pages of the installer, as people do it: the last page makes the shortcut on the desktop
-execFileSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(import.meta.dirname, "setup-by-hand.ps1"), "-Setup", newer], { stdio: "inherit", timeout: 300_000 });
+const byHand = () => execFileSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(import.meta.dirname, "setup-by-hand.ps1"), "-Setup", newer], { stdio: "inherit", timeout: 300_000 });
+byHand();
 assert.deepEqual(files(APP), after);
 assert.deepEqual(newIcons(icons()), ["start", "desktop"]);
 await withApp(async (p) => assert.deepEqual(await list(p), kept));
+await uninstall();
+
+console.log("5. an update by hand, which removes the old version first");
+install(older);
+byHand();
+assert.equal(registered(), version);
+assert.deepEqual(files(APP), after);
+assert.deepEqual(newIcons(icons()), ["start", "desktop"]);
+await withApp(async (p) => {
+  assert.deepEqual(await list(p), kept);
+  assert.deepEqual(await login(p, "비밀번호 저장", true), { asked: [], warning: null, found: true });
+});
 await uninstall();
 fs.rmSync(DATA, { recursive: true, force: true }); // new again, for the next old version
 console.log("all good");

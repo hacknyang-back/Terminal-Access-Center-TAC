@@ -54,10 +54,21 @@ export function applyTransferEvent(t: Transfer, ev: TransferEvent): Transfer {
 
 // Running transfers per SFTP tab, so closing the tab can ask first.
 const running = new Map<string, number>();
-export function setRunning(tabId: string, n: number) {
+const failed = new Map<string, number>();
+const listeners = new Set<() => void>();
+export function setRunning(tabId: string, n: number, bad = 0) {
   if (n > 0) running.set(tabId, n);
   else running.delete(tabId);
+  if (bad > 0) failed.set(tabId, bad);
+  else failed.delete(tabId);
+  for (const l of listeners) l();
 }
+export function onTransfers(l: () => void) {
+  listeners.add(l);
+  return () => void listeners.delete(l);
+}
+/** The cat carries boxes and cheers. Next to a real transfer, or a failed one in the tab in front, that would look like an answer */
+export const catHasToSit = (tabId: string | null) => running.size > 0 || (tabId !== null && failed.has(tabId));
 export function runningIn(tabId: string): number {
   return running.get(tabId) ?? 0;
 }

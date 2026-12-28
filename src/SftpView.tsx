@@ -333,7 +333,8 @@ export function SftpView(props: { tabId: string; target: Target; startPath: stri
   });
 
   const running = transfers.filter((t) => t.state === "running").length;
-  useEffect(() => setRunning(props.tabId, running), [props.tabId, running]);
+  const bad = transfers.filter((t) => t.state === "failed" || t.failed.length > 0).length;
+  useEffect(() => setRunning(props.tabId, running, bad), [props.tabId, running, bad]);
 
   return (
     <div className="sftp" style={{ display: props.visible ? "flex" : "none" }}>

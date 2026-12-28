@@ -19,7 +19,7 @@ Tauri 2 · Rust · Tokio · russh · React + TypeScript · xterm.js(+WebGL 애�
 - 모니터링 대시보드, 통계 카드, 그래프, AI 명령 생성, 자동화 워크플로, 플러그인 시스템
 - RDP·VNC·X11·Telnet, 다른 HackNyang 제품과의 강제 연동
 - 로컬 리스닝 포트, 원격 출력이 로컬 명령 실행으로 이어지는 경로
-- 과도한 애니메이션·네온·그라데이션·카드형 장식
+- 과도한 애니메이션·네온·그라데이션·카드형 장식 (도구 줄의 액세스는 예외: DECISIONS D56)
 - Mock 데이터로 완료 주장, 동작하지 않는 버튼/메뉴
 - **테스트하지 않은 항목을 PASS로 기록** (반드시 PASS / FAIL / BLOCKED / NOT TESTED 중 하나)
 

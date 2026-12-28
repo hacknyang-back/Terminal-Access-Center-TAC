@@ -17,7 +17,7 @@ beforeEach(() => {
 const read = (p) => readFileSync(new URL("../" + p, import.meta.url), "utf8");
 const settle = (ms = 5) => act(() => tick(ms));
 const byText = (host, sel, text) => [...host.querySelectorAll(sel)].find((e) => e.textContent.includes(text));
-const info = { version: "1.6.0", portable: false, secretsSupported: true, platform: "windows", home: "C:/x" };
+const info = { version: "1.7.0", portable: false, secretsSupported: true, platform: "windows", home: "C:/x" };
 const session = (id) => ({ id, name: id, host: `10.0.0.${id.length}`, port: 22, username: "u", auth: "password", group: "", description: "", hasPassword: false, hasPassphrase: false });
 
 // ---------------------------------------------------------------- what it says is true
@@ -101,6 +101,18 @@ test("every shortcut in the code is in the list, and every one in the list is in
   assert.match(term, /Ctrl\+C is ALWAYS the remote interrupt/);
 });
 
+test("the text about the cat is what the program does", async () => {
+  const said = [...help.WHATS_NEW.items, ...help.FEATURES].join("\n");
+  assert.match(said, /도구 줄.*액세스.*설정에서 끌 수 있/);
+  assert.match(read("src/SettingsDialog.tsx"), /k="cat" label="도구 줄에서 돌아다니는 액세스 보기"/);
+  assert.equal((await load("settings.ts")).defaults.cat, true);
+  const transfers = await load("transfers.ts");
+  transfers.setRunning("t", 1);
+  assert.equal(transfers.catHasToSit("another"), true, "it sits during a transfer in any tab");
+  transfers.setRunning("t", 0);
+  assert.equal(transfers.catHasToSit("another"), false);
+});
+
 test("the info dialog takes no key of its own", () => {
   for (const f of ["src/InfoDialog.tsx", "src/helpText.ts"]) {
     const src = read(f);
@@ -116,7 +128,7 @@ test("four tabs, each with its own text; the address is text with a copy button,
   const tabs = [...v.host.querySelectorAll('[role="tab"]')].map((t) => t.textContent);
   assert.deepEqual(tabs, ["정보", "단축키", "기능", "믿을 수 있는 이유"]);
   const pane = () => v.host.querySelector(".info-pane").textContent;
-  assert.match(pane(), /1\.6\.0/);
+  assert.match(pane(), /1\.7\.0/);
   assert.match(pane(), /이번에 바뀐 점/);
   assert.ok(pane().includes(help.REPO_URL));
   assert.equal(v.host.querySelectorAll("a").length, 0, "a link would load that page into this window");

@@ -72,7 +72,11 @@ const server = await createServer({
 });
 
 export const load = (file) => server.ssrLoadModule("/src/" + file);
-export const stop = () => server.close();
+/** After a test that failed, something may still be on the page and wait for its timer (the cat does). That would keep the run from ending */
+export const stop = () => {
+  window.close();
+  return server.close();
+};
 
 export const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 /** a promise that the test settles itself */

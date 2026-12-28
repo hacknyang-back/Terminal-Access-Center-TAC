@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { after, test } from "node:test";
-import { act, click, core, createElement as h, load, render, stop, tick, type } from "./harness.mjs";
+import { after, afterEach, test } from "node:test";
+import { act, click, core, createElement as h, load, render as mount, stop, tick, type } from "./harness.mjs";
 
 // jsdom has no layout: a toolbar with the box for typing at 60..460 and 300 px of nothing after it
 const PLACE = { quick: [60, 400], "tb-gap": [462, 300] };
@@ -32,6 +32,21 @@ const { setRunning } = await load("transfers.ts");
 const { defaults, loadSettings, getSettings, updateSettings } = await load("settings.ts");
 after(stop);
 
+const open = new Set();
+async function render(el) {
+  const v = await mount(el);
+  open.add(v);
+  return { ...v, unmount: () => (open.delete(v), v.unmount()) };
+}
+// a test that failed must not disturb the next one
+afterEach(async () => {
+  for (const v of open) await v.unmount();
+  open.clear();
+  for (const id of ["other", "bad"]) setRunning(id, 0);
+  Object.assign(PLACE, { quick: [60, 400], "tb-gap": [462, 300] });
+  delete window.matchMedia;
+  focused = true;
+});
 const read = (f) => fs.readFileSync(new URL("../src/" + f, import.meta.url), "utf8");
 const xOf = (e) => Number(/translateX\((-?\d+)px/.exec(e.style.transform)[1]);
 let focused = true;

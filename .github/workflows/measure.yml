@@ -1,7 +1,8 @@
 name: Measure
 
 # Runs the last release and the code here in turns and measures both (tests/measure), on a Windows that GitHub throws
-# away afterwards. Pushing to a branch `measure/...` starts it. Nothing is published here.
+# away afterwards. Pushing to a branch `measure/...` starts it. `measure/screen...`: only what the page costs, with the cat
+# of the toolbar and without. Nothing is published here.
 
 on:
   push:
@@ -12,12 +13,12 @@ permissions:
   contents: read
 
 env:
-  BEFORE: v1.4.2
+  BEFORE: v1.6.0
 
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,8 +58,14 @@ jobs:
         run: ./tests/score/wsl.ps1
 
       - name: Measure
+        if: ${{ !startsWith(github.ref_name, 'measure/screen') }}
         shell: pwsh
         run: node tests/measure/measure.mjs --exe "$env:BEFORE=before/tac.exe" --exe "new=src-tauri/target/release/tac.exe" --rounds 5 --out measure.json
+
+      - name: Measure the screen
+        if: startsWith(github.ref_name, 'measure/screen')
+        shell: pwsh
+        run: node tests/measure/measure.mjs --screen --exe "$env:BEFORE=before/tac.exe" --exe "new-off=src-tauri/target/release/tac.exe" --cat-off new-off --exe "new=src-tauri/target/release/tac.exe" --rounds 5 --out measure.json
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

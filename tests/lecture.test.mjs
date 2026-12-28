@@ -167,6 +167,38 @@ test("a lost connection shows in this mode; a host-key warning still appears on 
   await v.unmount();
 });
 
+test("a key held down switches the mode once, not back and forth", async () => {
+  const v = await app();
+  await lectureKey();
+  await key({ code: "KeyM", key: "M", ctrlKey: true, shiftKey: true, repeat: true });
+  await key({ code: "KeyM", key: "M", ctrlKey: true, shiftKey: true, repeat: true });
+  await settle(40);
+  assert.equal(v.host.querySelector(".toolbar"), null, "still on");
+  assert.deepEqual(calls("plugin:window|set_fullscreen").map((c) => c.value), [true]);
+  await lectureKey();
+  await settle(40);
+  await v.unmount();
+});
+
+test("a pane that was never connected is not shown as a lost connection", async () => {
+  const v = await app();
+  await key({ code: "KeyE", key: "E", ctrlKey: true, shiftKey: true });
+  await settle(60);
+  await lectureKey();
+  await settle(40);
+  const [a, b] = calls("ssh_open").map((c) => getPane(c.paneId));
+  assert.equal(v.host.querySelector(".lecture-alert"), null);
+  await act(async () => a.disconnect());
+  await settle(30);
+  assert.match(v.host.querySelector(".lecture-alert")?.textContent ?? "", /일부 창/);
+  await act(async () => b.disconnect());
+  await settle(30);
+  assert.match(v.host.querySelector(".lecture-alert")?.textContent ?? "", /^연결이 끊겼습니다/);
+  await lectureKey();
+  await settle(40);
+  await v.unmount();
+});
+
 test("it cannot be switched on from a tab that is not a terminal, and says why", async () => {
   const v = await app();
   await click(v.host.querySelector(".tab-new"));
@@ -182,7 +214,7 @@ test("the key is Ctrl+Shift+M only: no bare key and no Esc, so vim, nano, htop a
   const src = (n) => import("node:fs").then((fs) => fs.readFileSync(new URL("../src/" + n, import.meta.url), "utf8"));
   return Promise.all([src("App.tsx"), src("terminal.ts")]).then(([app, term]) => {
     const sw = app.slice(app.indexOf("switch (e.code)"), app.indexOf("return false;", app.indexOf("switch (e.code)")));
-    assert.match(sw, /case "KeyM":\s+toggleLecture\(\)/);
+    assert.match(sw, /case "KeyM":[^\n]*\n\s+if \(!e\.repeat\) toggleLecture\(\)/);
     assert.doesNotMatch(app, /toggleLecture[^\n]*Escape|Escape[^\n]*toggleLecture/);
     assert.doesNotMatch(term, /lecture/i);
     assert.doesNotMatch(app, /"F11"|"F1"/);

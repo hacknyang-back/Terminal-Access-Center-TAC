@@ -351,7 +351,8 @@ export function App() {
 
   const toggleLecture = useCallback(() => {
     const L = lectureRef.current;
-    if (!L.on) {
+    const turningOn = !L.on;
+    if (turningOn) {
       const t = tabsRef.current.find((x) => x.id === activeRef.current);
       if (t?.kind !== "term") {
         toast("강의 모드는 터미널 탭에서 켭니다");
@@ -371,7 +372,7 @@ export function App() {
       setLecture(false);
       setLectureHint(false);
     }
-    api.setFullscreen(L.on).catch((e) => toast(`전체 화면을 ${L.on ? "켜" : "끄"}지 못했습니다: ${errMsg(e)}`, "error"));
+    api.setFullscreen(turningOn).catch((e) => toast(`전체 화면을 ${turningOn ? "켜" : "끄"}지 못했습니다: ${errMsg(e)}`, "error"));
     window.setTimeout(() => {
       const t = tabsRef.current.find((x) => x.id === activeRef.current);
       if (t?.kind === "term") getPane(t.activePane)?.focus();
@@ -435,7 +436,7 @@ export function App() {
           sftpForActive(pane);
           return true;
         case "KeyM":
-          toggleLecture();
+          if (!e.repeat) toggleLecture(); // a key held down must not flap the mode
           return true;
         case "KeyR": {
           const t = tabsRef.current.find((x) => x.id === activeRef.current);
@@ -924,11 +925,17 @@ export function App() {
           강의 모드 · 끄기: <kbd>Ctrl+Shift+M</kbd>
         </div>
       )}
-      {lecture && activeTab?.kind === "term" && ["disconnected", "partial"].includes(tabStatus(activeTab)) && (
-        <div className="lecture-alert" role="alert">
-          {tabStatus(activeTab) === "partial" ? "일부 창의 연결이 끊겼습니다" : "연결이 끊겼습니다 · Enter를 누르면 다시 연결합니다"}
-        </div>
-      )}
+      {lecture && activeTab?.kind === "term" && (() => {
+        // "idle" (never connected, waiting for Enter) is not a lost connection
+        const st = paneIds(activeTab.root).map((id) => getPane(id)?.status);
+        const down = st.filter((x) => x === "disconnected").length;
+        if (!down) return null;
+        return (
+          <div className="lecture-alert" role="alert">
+            {down < st.length ? "일부 창의 연결이 끊겼습니다" : "연결이 끊겼습니다 · Enter를 누르면 다시 연결합니다"}
+          </div>
+        );
+      })()}
 
       {sessionDlg && (
         <SessionDialog

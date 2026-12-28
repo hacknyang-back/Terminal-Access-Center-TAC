@@ -1,6 +1,6 @@
 import { api } from "./api";
 
-export type ThemeName = "black" | "dracula";
+export type ThemeName = "black" | "dracula" | "white";
 
 export interface Settings {
   theme: ThemeName;
@@ -48,7 +48,7 @@ export async function loadSettings(): Promise<Settings> {
     if (raw) {
       const saved = JSON.parse(raw);
       // 0.1.0 had "dark" / "light": both map to the new default
-      if (saved.theme !== "black" && saved.theme !== "dracula") delete saved.theme;
+      if (saved.theme !== "black" && saved.theme !== "dracula" && saved.theme !== "white") delete saved.theme;
       current = { ...defaults, ...saved };
     }
   } catch {
@@ -75,8 +75,8 @@ export function onSettings(l: Listener): () => void {
   return () => listeners.delete(l);
 }
 
-// Two themes only (user feedback: light mode hurts the eyes).
 // black: pure black background, white text (Xshell-like). dracula: the standard Dracula palette.
+// white: grey-white background (not #fff) with all 16 colours darkened to read on it (D17; tests/theme.test.mjs checks 4.5:1).
 export const terminalThemes = {
   black: {
     background: "#000000",
@@ -123,5 +123,28 @@ export const terminalThemes = {
     brightMagenta: "#ff92df",
     brightCyan: "#a4ffff",
     brightWhite: "#ffffff",
+  },
+  white: {
+    background: "#f7f6f9",
+    foreground: "#17171a",
+    cursor: "#0e7490",
+    cursorAccent: "#f7f6f9",
+    selectionBackground: "#0e749033",
+    black: "#17171a",
+    red: "#b91c1c",
+    green: "#166534",
+    yellow: "#854d0e",
+    blue: "#1d4ed8",
+    magenta: "#a21caf",
+    cyan: "#155e75",
+    white: "#5f5c67",
+    brightBlack: "#5f5c67",
+    brightRed: "#c81e1e",
+    brightGreen: "#15803d",
+    brightYellow: "#92400e",
+    brightBlue: "#2563eb",
+    brightMagenta: "#9d2fb0",
+    brightCyan: "#0e7490",
+    brightWhite: "#3a3840",
   },
 };

@@ -22,6 +22,7 @@ export function SettingsDialog(props: { settings: Settings; info: AppInfo | null
       <div className="seg">
         <button type="button" className={s.theme === "black" ? "on" : ""} onClick={() => updateSettings({ theme: "black" })}>블랙 (기본)</button>
         <button type="button" className={s.theme === "dracula" ? "on" : ""} onClick={() => updateSettings({ theme: "dracula" })}>Dracula</button>
+        <button type="button" className={s.theme === "white" ? "on" : ""} onClick={() => updateSettings({ theme: "white" })}>화이트</button>
       </div>
       <div className="grid2">
         <label className="field span2">

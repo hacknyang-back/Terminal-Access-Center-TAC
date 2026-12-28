@@ -118,7 +118,8 @@ export class PaneController {
       theme: terminalThemes[s.theme],
       macOptionIsMeta: true,
       rightClickSelectsWord: false,
-      minimumContrastRatio: 1,
+      // white: text in 256-colour / true-colour that would vanish on a light background is nudged until it reads
+      minimumContrastRatio: s.theme === "white" ? 4.5 : 1,
       // OSC 8: the server chooses both the text and the address of such a link. TAC does not open any.
       linkHandler: { activate() {} },
       // OSC 52 is not enabled (no clipboard addon): remote output can never change the clipboard.
@@ -262,6 +263,7 @@ export class PaneController {
   private applySettings(s: Settings) {
     const o = this.term.options;
     o.theme = terminalThemes[s.theme];
+    o.minimumContrastRatio = s.theme === "white" ? 4.5 : 1;
     o.fontFamily = s.fontFamily;
     o.fontSize = s.fontSize;
     o.lineHeight = s.lineHeight;

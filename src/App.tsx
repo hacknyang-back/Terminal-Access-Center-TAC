@@ -5,6 +5,7 @@ import { DialogHost, ToastHost } from "./Dialogs";
 import { Icon } from "./icons";
 import { ImportDialog } from "./ImportDialog";
 import { SessionDialog } from "./SessionDialog";
+import { InfoDialog } from "./InfoDialog";
 import { SettingsDialog } from "./SettingsDialog";
 import { getSettings, loadSettings, onSettings, updateSettings, type Settings } from "./settings";
 import { SftpView } from "./SftpView";
@@ -80,6 +81,7 @@ export function App() {
   const [, setTick] = useState(0);
   const [sessionDlg, setSessionDlg] = useState<{ initial?: SessionInfo | null; group?: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [infoOpen, setInfoOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [quick, setQuick] = useState("");
@@ -723,6 +725,9 @@ export function App() {
         <button className="icon-btn" title="설정" onClick={() => setSettingsOpen(true)}>
           <Icon name="gear" />
         </button>
+        <button className="icon-btn" title="정보, 단축키, 기능, 믿을 수 있는 이유" aria-label="정보" onClick={() => setInfoOpen(true)}>
+          <b>?</b>
+        </button>
       </header>
 
       <div className="main">
@@ -877,6 +882,15 @@ export function App() {
             const list = await reload();
             const s = list.find((x) => x.id === id);
             if (s && connect) connectSession(s);
+          }}
+        />
+      )}
+      {infoOpen && (
+        <InfoDialog
+          info={info}
+          onClose={() => {
+            setInfoOpen(false);
+            activePane?.focus(); // typing goes back to the terminal
           }}
         />
       )}

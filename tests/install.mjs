@@ -1,6 +1,6 @@
 // Installs, updates and removes TAC on a Windows that nobody needs afterwards, and looks at what is there each time.
 //
-//   node tests/install.mjs --old before\setup.exe --new new\setup.exe --version 1.5.0
+//   node tests/install.mjs --old before\setup.exe --new new\setup.exe --version 1.6.0
 //
 // The old version saves the sessions, as it did on the PCs of people who used it. The new one has to find all of them
 // and log in with the saved password. The server is the one of tests/score/wsl.ps1.

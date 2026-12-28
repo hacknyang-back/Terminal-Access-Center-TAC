@@ -113,6 +113,23 @@ Windows에서 직접 확인할 것은 [`TO_VERIFY.md`](TO_VERIFY.md)에 있다. 
 
 자동 테스트 실행: `npm test`, 그리고 `cd src-tauri && TAC_E2E=1 cargo test e2e -- --nocapture --test-threads=1` (환경 변수는 `src/e2e.rs` 상단 참고)
 
+## v1.7.0 변경 확인 (2026-12-28): 도구 줄의 액세스, 작업 표시줄의 아이콘
+
+Windows는 GitHub의 일회용 Windows Server 2025다. Windows 11 PC에서 본 것은 아직 없다.
+
+| 확인한 것 | 결과 | 어떻게 |
+|---|---|---|
+| 화면 시험 112개(이전 98개 + 새 14개) | PASS | `npm test`. 냥이 13개, 정보 창 1개가 새것 |
+| 냥이의 안전장치 18개를 하나씩 빼면 시험이 알아챔 | PASS (18/18) | `tests/safeguards.py --only 냥이` |
+| 진짜 `tac.exe` 창: 냥이 위를 눌러도 빠른 연결 칸이 눌림, 글을 적으면 비킴, 도구 줄의 높이 그대로 | PASS (Windows) | `tests/cat-window.mjs`. 세 테마를 찍어 정해 둔 모습과 눈으로 견줌 |
+| 새로 설치, v1.6.0에서 올리기, v1.4.0에서 올리기, 지우기, 화면의 단추를 눌러 설치하고 올리기 | PASS (Windows) | `tests/install.mjs`. 세션과 저장된 비밀번호가 남고, 더해진 파일은 `tac-2.ico`뿐(v1.4.0에서는 라이선스 글 셋도) |
+| 우리 것이 아닌 바로 가기와 직접 고른 그림은 그대로, 이름과 인자와 AppUserModelID도 그대로 | PASS (Windows) | 같은 시험 |
+| 고정한 작업 표시줄: v1.4.0에서 올리면 탐색기를 다시 켜지 않아도 새 그림 | 첫 고침 FAIL (8대 중 5대), 두 번째 PASS (11대 중 11대) | `tests/taskbar.ps1`이 화면을 찍어 셈. [D57](DECISIONS.md) |
+| 냥이를 켠 것과 끈 것의 CPU, 메모리, 큰 출력 | @@MEASURED@@ | `tests/measure/measure.mjs --screen` |
+| 옛 아이콘이 남아 있던 실제 PC에서 올리기 | NOT RUN | [TO_VERIFY](TO_VERIFY.md) 0번 |
+| 배율 100~150%, 모니터 둘, 배터리, 하루 쓰기 | NOT RUN | [TO_VERIFY](TO_VERIFY.md) 0번 |
+| `tac.exe`만 바꿔 쓸 때의 아이콘, v1.7.0에서 v1.6.0으로 되돌리기 | NOT RUN | 코드로만 읽음. D57의 "남은 것" |
+
 ## v1.6.0 변경 확인 (2026-12-28): 정보 창, 화이트 테마, 강의 모드
 
 Windows 열의 "화면의 글과 색", "전체 화면"은 **NOT TESTED**다. 아래는 모두 Linux(GitHub Actions와 이 PC의 브라우저)에서 확인한 것이다.

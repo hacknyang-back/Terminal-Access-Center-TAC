@@ -15,6 +15,7 @@ import time
 
 os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 SFTP, REMOTE, SSH, STORE, LOCAL = (f"src-tauri/src/{n}.rs" for n in ("sftp", "remote", "ssh", "store", "local"))
+ROAM = "src/roamingCat.ts"
 RUST = ["cargo", "test", "--locked", "--lib", "--manifest-path", "src-tauri/Cargo.toml"]
 PAGE = ["npm", "test"]
 
@@ -57,6 +58,24 @@ SAFEGUARDS = [
     ("R9", "끊긴 뒤의 입력을 이어 보내지 않음", "src/inputQueue.ts", "        // end of a command alone can be another command.\n        this.pending = \"\";", "", PAGE),
     ("R10", "화면이 그릴 때까지 출력을 멈춤", SSH, "*self.undrawn.lock() >= MOST", "false", RUST),
     ("R11", "세션 저장은 모두 되거나 하나도 안 됨", STORE, "        let c = conn.transaction()?;\n        c.execute(\n            \"INSERT INTO sessions", "        let mut c = conn.transaction()?;\n        c.set_drop_behavior(rusqlite::DropBehavior::Commit);\n        c.execute(\n            \"INSERT INTO sessions", RUST),
+    ("R12", "냥이: 마우스가 그대로 지나감", "src/styles.css", "  overflow: hidden;\n  pointer-events: none;", "  overflow: hidden;", PAGE),
+    ("R12", "냥이: 화면 읽기 프로그램에는 없음", "src/CatLayer.tsx", ' aria-hidden="true"', "", PAGE),
+    ("R12", "냥이: 단추 위로 가지 않음", "src/CatLayer.tsx", "gap.offsetWidth - CELL", "gap.offsetWidth", PAGE),
+    ("R12", "냥이: 도구 줄 밖으로 나오지 않음", "src/styles.css", "  overflow: hidden;\n  pointer-events: none;", "  pointer-events: none;", PAGE),
+    ("R12", "냥이: 칸 위에 서지 않음", ROAM, '    yield* this.walk(() => this.x, "roam");\n', "", PAGE),
+    ("R12", "냥이: 창이 커지면 칸 위에 남지 않음", ROAM, 'pose.startsWith("roam") ? Math.min(this.x, places.free) : places.free, places.right)', "true ? Math.min(this.x, places.free) : 0, places.right)", PAGE),
+    ("R12", "냥이: 상자를 칸 위에 두지 않음", ROAM, "    this.box = clamp(this.box, places.free, places.right);\n", "", PAGE),
+    ("R12", "냥이: 칸을 누르면 비킴", "src/CatLayer.tsx", "|| document.activeElement === input", "", PAGE),
+    ("R12", "냥이: 글이 들어 있으면 비킴", "src/CatLayer.tsx", 'input.value !== "" || ', "", PAGE),
+    ("R12", "냥이: 빨리 쳐도 더 자주 그리지 않음", ROAM, "if (this.leaving || ", "if (", PAGE),
+    ("R12", "냥이: 옮기는 동안 앉음", "src/transfers.ts", "running.size > 0 || ", "", PAGE),
+    ("R12", "냥이: 실패한 전송이 보이면 앉음", "src/transfers.ts", " || (tabId !== null && failed.has(tabId))", "", PAGE),
+    ("R12", "냥이: 쉬다가 바로 만세를 부르지 않음", ROAM, "this.sat ? this.back() : undefined", "undefined", PAGE),
+    ("R12", "냥이: 다른 창이 앞이면 멈춤", "src/CatLayer.tsx", " || !document.hasFocus()", "", PAGE),
+    ("R12", "냥이: 자리가 없으면 멈춤", "src/CatLayer.tsx", " || el.hidden", "", PAGE),
+    ("R12", "냥이: 움직임 줄이기 설정이면 앉음", "src/CatLayer.tsx", " || calm()", "", PAGE),
+    ("R12", "냥이: 없어질 때 타이머를 지움", "src/CatLayer.tsx", "      cat.end();\n", "", PAGE),
+    ("R12", "냥이: 설정에서 끔", "src/App.tsx", "{settings.cat && <CatLayer", "{<CatLayer", PAGE),
 ]  # fmt: skip
 
 

@@ -13,6 +13,7 @@ export const WHATS_NEW = {
     "이 정보 창이 생겼습니다. 오른쪽 위 설정 옆의 ? 단추로 엽니다.",
     "화이트 테마가 생겼습니다. 설정에서 고릅니다. 기본값은 그대로 블랙입니다.",
     "화이트 테마에서는 프로그램이 내는 색 글자(노랑, 연두, 하늘색 등)도 흰 바탕에서 읽히게 바꿔 보여 줍니다.",
+    "강의 모드가 생겼습니다. 도구 줄의 단추나 Ctrl+Shift+M으로 켜고 끕니다. 터미널만 크게 전체 화면으로 보입니다.",
     "접속, 전송, 비밀번호 저장은 바뀌지 않았습니다.",
   ],
 };
@@ -30,6 +31,7 @@ export const SHORTCUTS: Group[] = [
       { keys: "Ctrl+Tab / Ctrl+Shift+Tab", what: "다음 탭 / 이전 탭" },
       { keys: "Alt+1 ~ Alt+9", what: "그 번호의 탭으로 이동" },
       { keys: "Ctrl+Shift+B", what: "왼쪽 세션 목록 보이기/숨기기" },
+      { keys: "Ctrl+Shift+M", what: "강의 모드 켜기/끄기 (터미널만 크게 전체 화면으로)" },
       { keys: "Ctrl+Shift+D", what: "세션 복제 (새 탭)" },
       { keys: "Ctrl+Shift+E", what: "오른쪽으로 분할" },
       { keys: "Ctrl+Shift+O", what: "아래로 분할" },
@@ -78,6 +80,7 @@ export const SHORTCUTS: Group[] = [
 export const FEATURES: string[] = [
   "SSH 터미널: 탭, 화면 분할(창마다 독립 세션), 세션 복제, 끊기면 Enter로 다시 연결",
   "빠른 시작: 새 탭에 검색창과 세션 타일, 최근 접속순",
+  "강의 모드: 단추 하나로 터미널(분할한 그대로)만 크게 전체 화면으로. 끄면 모두 원래대로. 끄는 키는 Ctrl+Shift+M이고 Esc는 쓰지 않습니다",
   "SFTP: 로컬·원격 2단 보기, 폴더째 전송, 충돌 시 건너뛰기/덮어쓰기, 취소·재시도",
   "인증: 비밀번호, SSH 키(ed25519, RSA, PuTTY의 .ppk, 암호가 걸린 키)",
   "가져오기: Xshell 세션(.xsh), PuTTY, OpenSSH config",

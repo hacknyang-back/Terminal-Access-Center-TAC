@@ -1448,3 +1448,29 @@ kbd {
   -webkit-user-select: text;
   overflow-wrap: anywhere;
 }
+
+/* ---------- lecture mode: the hint goes away by itself; the alert stays while a connection is down ---------- */
+.lecture-hint,
+.lecture-alert {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 60;
+  padding: 8px 16px;
+  border-radius: 7px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  pointer-events: none;
+}
+.lecture-alert {
+  top: auto;
+  bottom: 14px;
+  border-color: var(--danger);
+  color: var(--danger);
+  font-weight: 600;
+}
+.lecture-hint kbd {
+  color: var(--accent);
+}

@@ -41,6 +41,11 @@ type Listener = (s: Settings) => void;
 let current: Settings = { ...defaults };
 const listeners = new Set<Listener>();
 let saveTimer: number | undefined;
+/** Lecture mode makes the letters big for the room only: the size that goes to disk stays the one from before, so a restart is normal. */
+let heldFont: number | null = null;
+export function holdSavedFont(size: number | null) {
+  heldFont = size;
+}
 
 export async function loadSettings(): Promise<Settings> {
   try {
@@ -66,7 +71,7 @@ export function updateSettings(patch: Partial<Settings>) {
   listeners.forEach((l) => l(current));
   window.clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => {
-    api.settingsSet("ui", JSON.stringify(current)).catch(() => {});
+    api.settingsSet("ui", JSON.stringify(heldFont === null ? current : { ...current, fontSize: heldFont })).catch(() => {});
   }, 300);
 }
 

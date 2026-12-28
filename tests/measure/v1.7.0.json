@@ -1,0 +1,262 @@
+{
+ "date": "2026-12-28",
+ "where": "GitHub windows-latest, 4 CPUs",
+ "rounds": 5,
+ "versions": [
+  {
+   "label": "v1.6.0",
+   "runs": [
+    {
+     "start": 638.699951171875,
+     "frontCpu": 0.46677011675476515,
+     "frontMemory": 107.28515625,
+     "frontDrawn": 0,
+     "backCpu": 0.2463345420148195,
+     "backMemory": 108.4765625,
+     "backDrawn": 0,
+     "outputs": [
+      24.315612,
+      25.0100583,
+      24.7311238
+     ],
+     "output": 24.7311238,
+     "outputDrawn": 0
+    },
+    {
+     "start": 605.89990234375,
+     "frontCpu": 0.47958870472682624,
+     "frontMemory": 106.765625,
+     "frontDrawn": 0,
+     "backCpu": 0.20749815326643592,
+     "backMemory": 107.92578125,
+     "backDrawn": 0,
+     "outputs": [
+      24.7623313,
+      24.1908612,
+      24.4022468
+     ],
+     "output": 24.4022468,
+     "outputDrawn": 0
+    },
+    {
+     "start": 604.10009765625,
+     "frontCpu": 0.5187195511623468,
+     "frontMemory": 106.28515625,
+     "frontDrawn": 0,
+     "backCpu": 0.22046678784558818,
+     "backMemory": 107.140625,
+     "backDrawn": 0,
+     "outputs": [
+      24.8617096,
+      24.5106512,
+      24.3984771
+     ],
+     "output": 24.5106512,
+     "outputDrawn": 0
+    },
+    {
+     "start": 625.199951171875,
+     "frontCpu": 1.5170532343056304,
+     "frontMemory": 1610.765625,
+     "frontDrawn": 0,
+     "backCpu": 1.1411167175673882,
+     "backMemory": 1609.67578125,
+     "backDrawn": 0,
+     "outputs": [
+      24.5547918,
+      24.4115251,
+      24.8599212
+     ],
+     "output": 24.5547918,
+     "outputDrawn": 0
+    },
+    {
+     "start": 630.5,
+     "frontCpu": 0.50571378778071,
+     "frontMemory": 106.78125,
+     "frontDrawn": 0,
+     "backCpu": 0.3372040904412497,
+     "backMemory": 107.7578125,
+     "backDrawn": 0,
+     "outputs": [
+      24.5269497,
+      24.3630167,
+      24.4186034
+     ],
+     "output": 24.4186034,
+     "outputDrawn": 0
+    }
+   ]
+  },
+  {
+   "label": "new-off",
+   "runs": [
+    {
+     "start": 633.300048828125,
+     "frontCpu": 0.46679723158121855,
+     "frontMemory": 108.6953125,
+     "frontDrawn": 0,
+     "backCpu": 0.29827364402207746,
+     "backMemory": 109.5546875,
+     "backDrawn": 0,
+     "outputs": [
+      24.5775588,
+      24.1370852,
+      23.9881906
+     ],
+     "output": 24.1370852,
+     "outputDrawn": 0
+    },
+    {
+     "start": 650.39990234375,
+     "frontCpu": 0.49281629468546906,
+     "frontMemory": 112.328125,
+     "frontDrawn": 0,
+     "backCpu": 0.23337731199123746,
+     "backMemory": 111.39453125,
+     "backDrawn": 0,
+     "outputs": [
+      25.1100983,
+      25.3015592,
+      24.4026113
+     ],
+     "output": 25.1100983,
+     "outputDrawn": 0
+    },
+    {
+     "start": 639.60009765625,
+     "frontCpu": 0.44093357569117636,
+     "frontMemory": 108,
+     "frontDrawn": 0,
+     "backCpu": 0.285262607569936,
+     "backMemory": 106.9453125,
+     "backDrawn": 0,
+     "outputs": [
+      24.4926848,
+      24.527128,
+      24.0518993
+     ],
+     "output": 24.4926848,
+     "outputDrawn": 0
+    },
+    {
+     "start": 626.199951171875,
+     "frontCpu": 0.4408384436017227,
+     "frontMemory": 106.98046875,
+     "frontDrawn": 0,
+     "backCpu": 0.25935547053306884,
+     "backMemory": 107.91796875,
+     "backDrawn": 0,
+     "outputs": [
+      25.2497791,
+      24.3546514,
+      24.2641556
+     ],
+     "output": 24.3546514,
+     "outputDrawn": 0
+    },
+    {
+     "start": 626.5,
+     "frontCpu": 0.41485857471188076,
+     "frontMemory": 106.78125,
+     "frontDrawn": 0,
+     "backCpu": 0.025938130296566206,
+     "backMemory": 107.38671875,
+     "backDrawn": 0,
+     "outputs": [
+      24.1692845,
+      24.0298668,
+      24.3789782
+     ],
+     "output": 24.1692845,
+     "outputDrawn": 0
+    }
+   ]
+  },
+  {
+   "label": "new",
+   "runs": [
+    {
+     "start": 626.800048828125,
+     "frontCpu": 0.5057599575057891,
+     "frontMemory": 111.19921875,
+     "frontDrawn": 453,
+     "backCpu": 0.2464204191741025,
+     "backMemory": 112.06640625,
+     "backDrawn": 0,
+     "outputs": [
+      25.0036465,
+      24.8329187,
+      24.8101779
+     ],
+     "output": 24.8329187,
+     "outputDrawn": 400
+    },
+    {
+     "start": 617.800048828125,
+     "frontCpu": 0.4797439152912279,
+     "frontMemory": 111.7421875,
+     "frontDrawn": 434,
+     "backCpu": 0.1945295186872837,
+     "backMemory": 112.49609375,
+     "backDrawn": 0,
+     "outputs": [
+      24.5748116,
+      24.192789,
+      24.5588181
+     ],
+     "output": 24.5588181,
+     "outputDrawn": 360
+    },
+    {
+     "start": 633.800048828125,
+     "frontCpu": 0.6223911437889513,
+     "frontMemory": 116.89453125,
+     "frontDrawn": 691,
+     "backCpu": 0.2593425562462136,
+     "backMemory": 117.6875,
+     "backDrawn": 0,
+     "outputs": [
+      25.6572309,
+      24.9175953,
+      24.7545019
+     ],
+     "output": 24.9175953,
+     "outputDrawn": 436
+    },
+    {
+     "start": 634.89990234375,
+     "frontCpu": 0.8168951552671324,
+     "frontMemory": 114.12890625,
+     "frontDrawn": 633,
+     "backCpu": 0.2074688796680498,
+     "backMemory": 115.36328125,
+     "backDrawn": 0,
+     "outputs": [
+      24.7332652,
+      24.6856766,
+      24.5091319
+     ],
+     "output": 24.6856766,
+     "outputDrawn": 413
+    },
+    {
+     "start": 656.89990234375,
+     "frontCpu": 0.596468079103078,
+     "frontMemory": 116.54296875,
+     "frontDrawn": 701,
+     "backCpu": 0.3371956938553607,
+     "backMemory": 117.55078125,
+     "backDrawn": 0,
+     "outputs": [
+      24.4501115,
+      24.4859184,
+      24.6593361
+     ],
+     "output": 24.4859184,
+     "outputDrawn": 377
+    }
+   ]
+  }
+ ]
+}

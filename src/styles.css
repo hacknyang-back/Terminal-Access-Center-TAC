@@ -127,6 +127,7 @@ kbd {
   height: 100%;
 }
 .toolbar {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 2px;
@@ -138,6 +139,32 @@ kbd {
 }
 .tb-gap {
   width: 8px;
+}
+/* the cat: over the toolbar, and never in the way of the mouse */
+.cat-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.cat-layer[hidden] {
+  display: none;
+}
+.cat {
+  position: absolute;
+  left: 0;
+  bottom: -1px;
+  width: 38px;
+  height: 38px;
+  background: url("/cat.webp") 0 0 / 304px auto no-repeat;
+}
+.cat-z {
+  position: absolute;
+  left: 30px;
+  top: 2px;
+  visibility: hidden;
+  color: var(--muted);
+  font: 700 11px/1 "Segoe UI", sans-serif;
 }
 .tb-sep {
   width: 1px;

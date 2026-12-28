@@ -6,6 +6,7 @@ import { Icon } from "./icons";
 import { ImportDialog } from "./ImportDialog";
 import { SessionDialog } from "./SessionDialog";
 import { InfoDialog } from "./InfoDialog";
+import { CatLayer } from "./CatLayer";
 import { SettingsDialog } from "./SettingsDialog";
 import { getSettings, holdSavedFont, loadSettings, onSettings, updateSettings, type Settings } from "./settings";
 import { SftpView } from "./SftpView";
@@ -776,6 +777,7 @@ export function App() {
         <button className="icon-btn" title="정보, 단축키, 기능, 믿을 수 있는 이유" aria-label="정보" onClick={() => setInfoOpen(true)}>
           <b>?</b>
         </button>
+        {settings.cat && <CatLayer tabId={activeTab?.id ?? null} />}
       </header>
       )}
 

@@ -41,6 +41,7 @@ export function SettingsDialog(props: { settings: Settings; info: AppInfo | null
           <input type="number" min={500} max={200000} step={500} value={s.scrollback} onChange={(e) => updateSettings({ scrollback: Math.min(200000, Math.max(500, Number(e.target.value) || 10000)) })} />
         </label>
       </div>
+      <Check k="cat" label="도구 줄에서 돌아다니는 액세스 보기" />
       <h4>터미널 조작</h4>
       <Check k="copyOnSelect" label="드래그로 선택하면 바로 복사" />
       <Check k="rightClickPaste" label="우클릭으로 붙여넣기 (끄면 우클릭 메뉴, 켠 상태에서는 Shift+우클릭이 메뉴)" />

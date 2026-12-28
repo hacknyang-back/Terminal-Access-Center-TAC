@@ -16,6 +16,7 @@ export interface Settings {
   sidebarWidth: number;
   sidebarVisible: boolean;
   restoreWorkspace: boolean;
+  cat: boolean;
 }
 
 export const DEFAULT_FONT =
@@ -35,6 +36,7 @@ export const defaults: Settings = {
   sidebarWidth: 240,
   sidebarVisible: true,
   restoreWorkspace: true,
+  cat: true,
 };
 
 type Listener = (s: Settings) => void;

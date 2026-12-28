@@ -4,9 +4,9 @@
 
 - **이름**: HackNyang, TAC Access(액세스)
 - **그림**: HackNyang 고양이 캐릭터와 로고. 이 저장소에서는 아래 파일과, 같은 고양이가 나오는 화면 캡처입니다.
-  - `assets/`, `public/mascot.png`, `public/mascot-face.png`
+  - `assets/`, `public/mascot.png`, `public/mascot-face.png`, `public/cat.webp`
   - `src-tauri/icons/`
-  - `docs/brand/access-card.webp` (원본. 출처는 [docs/brand/PROVENANCE.md](docs/brand/PROVENANCE.md))
+  - `docs/brand/access-card.webp`, `docs/brand/cat-sheet.png` (원본. 출처는 [docs/brand/PROVENANCE.md](docs/brand/PROVENANCE.md))
 
 ## 묻지 않고 해도 되는 것
 

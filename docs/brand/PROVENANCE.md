@@ -26,8 +26,24 @@
 
 `src-tauri/icons/`의 `64x64.png`, `StoreLogo.png`, `Square*Logo.png`도 같은 스크립트가 만든다.
 
+## 도구 줄에서 돌아다니는 액세스 (v1.7.0)
+
+| | |
+|---|---|
+| 원본 | HackNyang 홈페이지에 있던 액세스 그림 석 장 |
+| 만든 방법 | 고양이를 새로 그리지 않았다. 석 장의 다리, 팔, 꼬리, 머리를 조금씩 돌려 걷기, 들기, 만세, 졸기를 만들었다. **상자만** 같은 선과 색으로 새로 만들었다 |
+| 모양 | 한 줄에 8칸, 한 칸 76×76px. 화면에서는 절반(38px)으로 보인다. 칸의 이름은 `cat-sheet.json`에 차례대로 있고 `src/roamingCat.ts`의 `NAMES`와 같다 |
+
+| 파일 | 크기 | SHA-256 | 쓰는 곳 |
+|---|---|---|---|
+| `docs/brand/cat-sheet.png` | 608×304 | `d97a4a0f0d762c074775c2f091a5464c3ec21ca7ee9812e9a55ec40a9cbc0acd` | 아래 그림의 원본 |
+| `docs/brand/cat-sheet.json` | | `6be7b2ed3d4285ea63ebe79b80180eb0c0be768f04803b6ae1c5827e349f022f` | 칸의 크기와 이름 |
+| `public/cat.webp` | 608×304 | `2199ad40cb02408ed3d45b6255fc80f5b02323b1478e6dc81341865eb88cba15` | 도구 줄. 위의 것을 WebP로 줄인 것 |
+
+설치 폴더의 `tac-2.ico`는 `src-tauri/icons/icon.ico`를 이름만 바꾼 같은 파일이다. 까닭은 [DECISIONS](../DECISIONS.md) D57.
+
 ## 알아 둘 것
 
 - 그림이 스스로 둥글고 테두리가 있다. 화면에서 바탕, 테두리, 그림자를 따로 두르지 않는다.
 - 원본이 300×300px이라 512px, 1024px 그림은 늘린 것이다. 더 선명한 큰 그림이 필요하면 원본을 새로 받아야 한다.
-- 이 그림은 코드의 라이선스(Apache-2.0)에 들어 있지 않다: [BRAND.md](../../BRAND.md).
+- 이 그림들은 코드의 라이선스(Apache-2.0)에 들어 있지 않다: [BRAND.md](../../BRAND.md).

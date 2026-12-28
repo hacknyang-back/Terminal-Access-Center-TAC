@@ -37,6 +37,7 @@ const P: Record<string, JSX.Element> = {
       <path d="M2 8h12" />
     </>
   ),
+  expand: <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" />,
   gear: (
     <>
       <circle cx="8" cy="8" r="2" />

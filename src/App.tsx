@@ -5,8 +5,9 @@ import { DialogHost, ToastHost } from "./Dialogs";
 import { Icon } from "./icons";
 import { ImportDialog } from "./ImportDialog";
 import { SessionDialog } from "./SessionDialog";
+import { InfoDialog } from "./InfoDialog";
 import { SettingsDialog } from "./SettingsDialog";
-import { getSettings, loadSettings, onSettings, updateSettings, type Settings } from "./settings";
+import { getSettings, holdSavedFont, loadSettings, onSettings, updateSettings, type Settings } from "./settings";
 import { SftpView } from "./SftpView";
 import { Sidebar } from "./Sidebar";
 import { getPane, PaneController, registerPane, removePane } from "./terminal";
@@ -80,6 +81,10 @@ export function App() {
   const [, setTick] = useState(0);
   const [sessionDlg, setSessionDlg] = useState<{ initial?: SessionInfo | null; group?: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [infoOpen, setInfoOpen] = useState(false);
+  const [lecture, setLecture] = useState(false);
+  const [lectureHint, setLectureHint] = useState(false);
+  const lectureRef = useRef({ on: false, font: 14 });
   const [importOpen, setImportOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [quick, setQuick] = useState("");
@@ -342,6 +347,43 @@ export function App() {
     [openTerminal],
   );
 
+  // ---------------------------------------------------------------- lecture mode: only the terminal, full screen, bigger letters
+
+  const toggleLecture = useCallback(() => {
+    const L = lectureRef.current;
+    const turningOn = !L.on;
+    if (turningOn) {
+      const t = tabsRef.current.find((x) => x.id === activeRef.current);
+      if (t?.kind !== "term") {
+        toast("강의 모드는 터미널 탭에서 켭니다");
+        return;
+      }
+      const fs = getSettings().fontSize;
+      L.on = true;
+      L.font = fs;
+      holdSavedFont(fs); // what is written to disk stays the old size: closing TAC in this mode must not keep it
+      updateSettings({ fontSize: Math.min(40, Math.max(fs + 4, Math.round(fs * 1.5))) });
+      setLecture(true);
+      setLectureHint(true);
+    } else {
+      L.on = false;
+      updateSettings({ fontSize: L.font });
+      holdSavedFont(null);
+      setLecture(false);
+      setLectureHint(false);
+    }
+    api.setFullscreen(turningOn).catch((e) => toast(`전체 화면을 ${turningOn ? "켜" : "끄"}지 못했습니다: ${errMsg(e)}`, "error"));
+    window.setTimeout(() => {
+      const t = tabsRef.current.find((x) => x.id === activeRef.current);
+      if (t?.kind === "term") getPane(t.activePane)?.focus();
+    }, 50);
+  }, []);
+  useEffect(() => {
+    if (!lectureHint) return;
+    const h = window.setTimeout(() => setLectureHint(false), 5000);
+    return () => window.clearTimeout(h);
+  }, [lectureHint]);
+
   // ---------------------------------------------------------------- shortcuts (shared by terminal + window)
 
   const handleShortcut = useCallback(
@@ -393,6 +435,9 @@ export function App() {
         case "KeyS":
           sftpForActive(pane);
           return true;
+        case "KeyM":
+          if (!e.repeat) toggleLecture(); // a key held down must not flap the mode
+          return true;
         case "KeyR": {
           const t = tabsRef.current.find((x) => x.id === activeRef.current);
           const p = pane ?? (t?.kind === "term" ? getPane(t.activePane) : null);
@@ -402,7 +447,7 @@ export function App() {
       }
       return false;
     },
-    [cycleTab, selectTab, duplicate, requestCloseTab, closePane, split, sftpForActive, openHome],
+    [cycleTab, selectTab, duplicate, requestCloseTab, closePane, split, sftpForActive, openHome, toggleLecture],
   );
 
   const renamePane = useCallback(async (p: PaneController) => {
@@ -433,6 +478,7 @@ export function App() {
         { label: "오른쪽으로 분할", shortcut: "Ctrl+Shift+E", onClick: () => split("row", p) },
         { label: "아래로 분할", shortcut: "Ctrl+Shift+O", onClick: () => split("col", p) },
         { label: "SFTP 열기", shortcut: "Ctrl+Shift+S", onClick: () => sftpForActive(p) },
+        { label: lectureRef.current.on ? "강의 모드 끄기" : "강의 모드 켜기", shortcut: "Ctrl+Shift+M", onClick: toggleLecture },
         "sep",
         { label: "다시 연결", shortcut: "Ctrl+Shift+R", onClick: () => p.disconnect().then(() => p.connect()) },
         { label: "화면 지우기 (스크롤백 포함)", onClick: () => p.term.clear() },
@@ -447,7 +493,7 @@ export function App() {
       ];
       showMenu(x, y, items);
     },
-    [duplicate, split, sftpForActive, closePane, renamePane, renameTab, requestCloseTab],
+    [duplicate, split, sftpForActive, closePane, renamePane, renameTab, requestCloseTab, toggleLecture],
   );
 
   actions.current.shortcut = handleShortcut;
@@ -677,7 +723,8 @@ export function App() {
   const connectSession = (s: SessionInfo) => openTerminal(sessionTarget(s));
 
   return (
-    <div className="app">
+    <div className={"app" + (lecture ? " lecture" : "")}>
+      {!lecture && (
       <header className="toolbar">
         <button className={"icon-btn" + (settings.sidebarVisible ? " on" : "")} title="세션 목록 (Ctrl+Shift+B)" onClick={() => updateSettings({ sidebarVisible: !settings.sidebarVisible })}>
           <Icon name="sidebar" />
@@ -720,13 +767,20 @@ export function App() {
         <button className="icon-btn" title="세션 가져오기 (Xshell / PuTTY / OpenSSH)" onClick={() => setImportOpen(true)}>
           <Icon name="import" />
         </button>
+        <button className="icon-btn" title="강의 모드: 터미널만 크게 전체 화면으로 (Ctrl+Shift+M)" aria-label="강의 모드" disabled={!activePane} onClick={toggleLecture}>
+          <Icon name="expand" />
+        </button>
         <button className="icon-btn" title="설정" onClick={() => setSettingsOpen(true)}>
           <Icon name="gear" />
         </button>
+        <button className="icon-btn" title="정보, 단축키, 기능, 믿을 수 있는 이유" aria-label="정보" onClick={() => setInfoOpen(true)}>
+          <b>?</b>
+        </button>
       </header>
+      )}
 
       <div className="main">
-        {settings.sidebarVisible && (
+        {settings.sidebarVisible && !lecture && (
           <>
             <Sidebar
               sessions={sessions}
@@ -744,7 +798,7 @@ export function App() {
           </>
         )}
         <section className="work">
-          {(
+          {!lecture && (
             <div className="tabbar" role="tablist">
               {tabs.map((t, i) => (
                 <div
@@ -844,6 +898,7 @@ export function App() {
         </section>
       </div>
 
+      {!lecture && (
       <footer className="statusbar">
         {activePane ? (
           <>
@@ -864,6 +919,23 @@ export function App() {
         )}
         {info?.portable && <span className="badge">Portable</span>}
       </footer>
+      )}
+      {lecture && lectureHint && (
+        <div className="lecture-hint" role="status">
+          강의 모드 · 끄기: <kbd>Ctrl+Shift+M</kbd>
+        </div>
+      )}
+      {lecture && activeTab?.kind === "term" && (() => {
+        // "idle" (never connected, waiting for Enter) is not a lost connection
+        const st = paneIds(activeTab.root).map((id) => getPane(id)?.status);
+        const down = st.filter((x) => x === "disconnected").length;
+        if (!down) return null;
+        return (
+          <div className="lecture-alert" role="alert">
+            {down < st.length ? "일부 창의 연결이 끊겼습니다" : "연결이 끊겼습니다 · Enter를 누르면 다시 연결합니다"}
+          </div>
+        );
+      })()}
 
       {sessionDlg && (
         <SessionDialog
@@ -877,6 +949,15 @@ export function App() {
             const list = await reload();
             const s = list.find((x) => x.id === id);
             if (s && connect) connectSession(s);
+          }}
+        />
+      )}
+      {infoOpen && (
+        <InfoDialog
+          info={info}
+          onClose={() => {
+            setInfoOpen(false);
+            activePane?.focus(); // typing goes back to the terminal
           }}
         />
       )}

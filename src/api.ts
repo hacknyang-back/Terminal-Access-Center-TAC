@@ -198,6 +198,8 @@ export const api = {
   openDataDir: () => invoke<void>("open_data_dir"),
   settingsGet: (key: string) => invoke<string | null>("settings_get", { key }),
   settingsSet: (key: string, value: string) => invoke<void>("settings_set", { key, value }),
+  /** the same command that the window API of Tauri sends; the window is called "main" */
+  setFullscreen: (value: boolean) => invoke<void>("plugin:window|set_fullscreen", { label: "main", value }),
 
   sessionsList: () => invoke<{ sessions: SessionInfo[]; groups: string[] }>("sessions_list"),
   sessionSave: (input: SessionInput) => invoke<{ id: string; warning?: string | null }>("session_save", { input }),

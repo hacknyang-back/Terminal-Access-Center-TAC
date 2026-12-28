@@ -16,7 +16,9 @@
   --warn: #fbbf24;
   --danger: #f87171;
   --danger-soft: rgba(248, 113, 113, 0.12);
+  --danger-ink: #2a0808;
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
+  --backdrop: rgba(2, 8, 14, 0.55);
   color-scheme: dark;
 }
 :root[data-theme="dracula"] {
@@ -35,8 +37,33 @@
   --warn: #f1fa8c;
   --danger: #ff5555;
   --danger-soft: rgba(255, 85, 85, 0.12);
+  --danger-ink: #2a0808;
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  --backdrop: rgba(2, 8, 14, 0.55);
   color-scheme: dark;
+}
+
+/* White: a slightly grey white, not #fff (D17: a bright screen hurt the eyes). Values after Shared-Foundation-HSF's light tokens (Apache-2.0); no HSF file is included. */
+:root[data-theme="white"] {
+  --bg: #e9e8ec;
+  --bg-term: #f7f6f9;
+  --panel: #f0eef1;
+  --panel-2: #f7f6f9;
+  --hover: #e2e1e6;
+  --border: #cfcfd6;
+  --text: #17171a;
+  --muted: #5f5c67;
+  --accent: #0b6580;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(11, 101, 128, 0.12);
+  --ok: #166534;
+  --warn: #92400e;
+  --danger: #b91c1c;
+  --danger-soft: rgba(185, 28, 28, 0.1);
+  --danger-ink: #ffffff;
+  --shadow: 0 8px 24px -6px rgba(23, 23, 26, 0.22), 0 2px 6px rgba(23, 23, 26, 0.06);
+  --backdrop: rgba(14, 14, 17, 0.42);
+  color-scheme: light;
 }
 
 * {
@@ -796,7 +823,7 @@ kbd {
 .btn.danger {
   background: var(--danger);
   border-color: var(--danger);
-  color: #fff;
+  color: var(--danger-ink);
   font-weight: 600;
 }
 .btn.danger:hover:not(:disabled) {
@@ -820,7 +847,7 @@ kbd {
   z-index: 50;
   display: grid;
   place-items: center;
-  background: rgba(2, 8, 14, 0.55);
+  background: var(--backdrop);
 }
 .modal {
   max-width: calc(100vw - 32px);
@@ -1381,4 +1408,69 @@ kbd {
   50% {
     opacity: 0.35;
   }
+}
+
+/* ---------- info dialog ---------- */
+.info-pane {
+  min-height: 340px;
+  max-height: 60vh;
+  overflow: auto;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.info-pane ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+.info-pane li {
+  margin: 2px 0;
+}
+.info-pane .kv span {
+  color: var(--text);
+  font-size: 13px;
+}
+.info-pane kbd {
+  color: var(--accent);
+  font-size: 12px;
+}
+.info-pane h4 {
+  margin: 12px 0 3px;
+}
+.info-pane > :first-child h4 {
+  margin-top: 0;
+}
+.info-fact {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.info-url {
+  user-select: text;
+  -webkit-user-select: text;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- lecture mode: the hint goes away by itself; the alert stays while a connection is down ---------- */
+.lecture-hint,
+.lecture-alert {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 60;
+  padding: 8px 16px;
+  border-radius: 7px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  pointer-events: none;
+}
+.lecture-alert {
+  top: auto;
+  bottom: 14px;
+  border-color: var(--danger);
+  color: var(--danger);
+  font-weight: 600;
+}
+.lecture-hint kbd {
+  color: var(--accent);
 }

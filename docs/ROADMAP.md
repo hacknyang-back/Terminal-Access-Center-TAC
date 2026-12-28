@@ -1,6 +1,6 @@
 # 로드맵
 
-2026-12-27 기준. 개발 단계의 원래 정의는 [MASTER_DIRECTIVE](MASTER_DIRECTIVE.md) 9절, 요구사항은 [REQUIREMENTS](REQUIREMENTS.md)에 있다. 이 문서는 **지금 어디까지 왔고 다음에 무엇을 하나**만 적는다.
+2026-12-28 기준. 개발 단계의 원래 정의는 [MASTER_DIRECTIVE](MASTER_DIRECTIVE.md) 9절, 요구사항은 [REQUIREMENTS](REQUIREMENTS.md)에 있다. 이 문서는 **지금 어디까지 왔고 다음에 무엇을 하나**만 적는다.
 
 ## 지금
 
@@ -18,6 +18,7 @@
 
 | 버전 | 무엇을 | 왜 |
 |---|---|---|
+| v1.6.0 (12-28) | 정보 창(? 단추), 화이트 테마, 강의 모드(Ctrl+Shift+M), 위험 단추의 글자색, GitHub 액션 Node.js 24 | 매일 쓰는 사람이 단축키와 믿을 근거를 프로그램 안에서 보고, 밝은 화면을 좋아하는 사람은 고를 수 있게: [DECISIONS](DECISIONS.md) D17(이어서), D53~D55 |
 | v1.5.0 (12-28) | 전송, 덮어쓰기, 세션 저장, 입력에서 "안 된 것을 됐다고 하던" 결함 열 가지. 정답지 채점, 겹친 장애로 깨 보기, 안전장치 빼 보기 | 전송이 어디서 끊겨도 "완료"를 믿을 수 있게: [RULES](RULES.md), [채점표](SCORECARD.md), [SECURITY_LESSONS](SECURITY_LESSONS.md) 27~36번 |
 | v1.4.2 (12-26) | 아무 말 없이 틀리던 약점 세 개: 비밀번호 저장 실패, 이름이 같아지는 파일, `/` 링크 | 되지 않은 일을 된 것으로 알면 자료를 잃고도 모른다: [SECURITY_LESSONS](SECURITY_LESSONS.md) 24~26번 |
 | v1.4.1 (12-26) | 마스코트를 홈페이지 카드의 액세스 그림으로 | 홈페이지와 제품에서 같은 고양이가 보이게: [brand/PROVENANCE.md](brand/PROVENANCE.md) |
@@ -31,7 +32,7 @@
 ## 다음 할 것
 1. [TO_VERIFY](TO_VERIFY.md)의 0번(이번에 바뀐 것)부터 나머지까지, 그리고 TEST_MATRIX의 필수 시나리오를 Windows에서 확인
 2. Windows 벤치마크를 재고 스택(D01)과 SFTP 엔진(D05)을 확정
-3. 고정한 GitHub 액션을 Node.js 24용 새 버전으로 올리기(GitHub이 지금 버전에 경고를 띄운다)
+3. v1.6.0의 화이트 테마를 Windows에서 오래 써 보고(눈이 덜 아픈지), ? 단추와 정보 창이 배율 100~150%에서 잘 보이는지, 강의 모드가 실제 창에서 전체 화면이 되고 돌아오는지 본다([TO_VERIFY](TO_VERIFY.md))
 4. v1.4.1 이후 판을 설치한 폴더에 라이선스 글 세 개가 있는지, 업데이트한 PC의 작업 표시줄과 시작 메뉴 아이콘이 바뀌는지 본다([TO_VERIFY](TO_VERIFY.md))
 5. 사용량 제한(쿼터)이 빠듯한 서버에서 접근 제어 목록이 있는 파일을 덮어쓸 때, 원래 내용의 복사본 없이 한 번 더 해 볼지 정하기([RULES](RULES.md)의 "막지 못하는 것")
 6. 보안 점검을 큰 변경 뒤마다 되풀이하고 SECURITY_LESSONS에 이어 적기

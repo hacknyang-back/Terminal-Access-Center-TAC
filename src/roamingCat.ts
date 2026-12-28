@@ -17,18 +17,20 @@ const shift = (name: string) => {
 };
 export const BOX_STYLE: CSSProperties = { backgroundPosition: shift("box") };
 
-/** Where the cat may be, in px from the left of the toolbar. `free` to `right`: nothing is there. `left` to `free`: only to walk through */
+/** Where the cat may be, in px from the left of the toolbar. `free` to `right`: nothing is there. `left` to `free`: only to walk over */
 export interface Places {
   left: number;
   free: number;
   right: number;
 }
 
-const STOP = Symbol("stop");
 const between = (a: number, b: number) => a + Math.random() * (b - a);
 const clamp = (v: number, a: number, b: number) => Math.min(Math.max(a, b), Math.max(a, v));
 /** from the cat to a box right in front of it */
 const REACH = CELL * 0.52;
+
+/** What the cat does, as the waits in between (ms). Nothing runs on its own: without the timer there is no next step */
+type Acts = Generator<number, void>;
 
 export class RoamingCat {
   private places: Places = { left: 0, free: 0, right: 0 };
@@ -38,31 +40,25 @@ export class RoamingCat {
   private box = 0;
   private held = false;
   private round = 0;
+  private sat = false;
+  private leaving = false;
   private timer: number | undefined;
-  private cancel: (() => void) | undefined;
   private cat: HTMLElement;
   private drop: HTMLElement;
   private zzz: HTMLElement;
-  /** how many pictures were drawn, for the tests and for measuring */
-  drawn = 0;
 
   constructor(private layer: HTMLElement) {
     [this.cat, this.drop, this.zzz] = [...layer.children] as HTMLElement[];
   }
 
-  private sleep(ms: number) {
-    return new Promise<void>((ok, no) => {
-      this.cancel = () => no(STOP);
-      this.timer = window.setTimeout(ok, ms);
-    });
-  }
-  private halt() {
-    window.clearTimeout(this.timer);
-    this.cancel?.();
-    this.cancel = undefined;
+  private play(acts: Acts) {
+    const step = () => {
+      const r = acts.next();
+      if (!r.done) this.timer = window.setTimeout(step, r.value);
+    };
+    step();
   }
   private draw(pose: string) {
-    this.drawn++;
     this.layer.dataset.pose = pose;
     this.cat.style.backgroundPosition = shift(pose);
     this.cat.style.transform = `translateX(${Math.round(this.x)}px) scaleX(${this.dir})`;
@@ -77,113 +73,112 @@ export class RoamingCat {
   }
 
   /** Walks to where `to` says. The place can move on the way, when the window gets smaller or someone types */
-  private async walk(to: () => number, pose: "roam" | "walk", pace = STEP) {
+  private *walk(to: () => number, pose: "roam" | "walk", pace = STEP, least = () => this.places.free): Acts {
     for (;;) {
-      const far = to() - this.x;
+      const goal = clamp(to(), least(), this.places.right);
+      const far = goal - this.x;
       if (Math.abs(far) < pace) {
-        this.x = to();
+        this.x = goal;
         return;
       }
       this.dir = Math.sign(far);
       this.x += this.dir * pace;
       this.draw(pose + (this.frame++ % 8));
-      await this.sleep(100);
+      yield 100;
     }
   }
 
   /** Fetches the box, puts it down far away and is happy. Only a game: it has nothing to do with file transfers */
-  private async errand() {
+  private *errand(): Acts {
     const p = () => this.places;
-    if (p().right - p().free < CELL * 2) return this.stroll();
+    if (p().right - p().free < CELL * 2) return yield* this.stroll();
     let side = Math.sign(this.box - this.x) || 1;
     const beside = () => this.box - side * REACH;
     if (beside() < p().free) side = -1;
     else if (beside() > p().right) side = 1;
-    await this.walk(beside, "roam");
+    yield* this.walk(beside, "roam");
     this.dir = side;
     this.draw("stand");
-    await this.sleep(500);
+    yield 500;
     this.held = true;
     this.showBox();
     this.draw("wait");
-    await this.sleep(500);
+    yield 500;
     const share = (this.x - p().free) / (p().right - p().free) < 0.5 ? between(0.72, 1) : between(0, 0.28);
-    await this.walk(() => p().free + REACH + (p().right - p().free - 2 * REACH) * share, "walk");
+    yield* this.walk(() => p().free + REACH + (p().right - p().free - 2 * REACH) * share, "walk");
     this.draw("wait");
-    await this.sleep(400);
-    this.held = false;
-    this.box = this.x + this.dir * REACH;
-    this.showBox();
+    yield 400;
+    this.putDown();
     for (let i = 0; i < 8; i++) {
       this.draw("done" + (i % 2));
-      await this.sleep(200);
+      yield 200;
     }
   }
+  private putDown() {
+    if (this.held) this.box = clamp(this.x + this.dir * REACH, this.places.free, this.places.right);
+    this.held = false;
+    this.showBox();
+  }
 
-  private async stroll() {
+  /** Walks anywhere, also over the box for typing. It stops only where nothing is */
+  private *stroll(): Acts {
     const at = Math.random();
-    await this.walk(() => this.places.left + (this.places.right - this.places.left) * at, "roam");
+    yield* this.walk(() => this.places.left + (this.places.right - this.places.left) * at, "roam", STEP, () => this.places.left);
+    yield* this.walk(() => this.x, "roam");
     for (const [pose, a, b] of [["stand", 900, 1600], ["look", 900, 1600], ["stand", 500, 500]] as const) {
       this.draw(pose);
-      await this.sleep(between(a, b));
+      yield between(a, b);
     }
   }
 
-  /** Sits, and sometimes sleeps, where nothing is. Over the box for typing it only walks */
-  private async rest(doze: boolean, long: number) {
-    const at = between(0.05, 0.95);
-    if (this.x < this.places.free) await this.walk(() => this.places.free + (this.places.right - this.places.free) * at, "roam");
+  private *rest(doze: boolean, long: number): Acts {
     this.draw("sit");
-    await this.sleep(between(3000, 5000) * long);
+    yield between(3000, 5000) * long;
     this.draw("sit2");
-    await this.sleep(between(1500, 2500));
+    yield between(1500, 2500);
     this.draw("sit");
-    await this.sleep(between(3000, 5000) * long);
+    yield between(3000, 5000) * long;
     if (!doze) return;
     this.nap(true);
     for (let i = 0; i < 6 * long; i++) {
       this.draw("nap" + (i % 2));
-      await this.sleep(1500);
+      yield 1500;
     }
     this.nap(false);
     this.draw("sit");
-    await this.sleep(900);
+    yield 900;
   }
 
-  private async life(first?: () => Promise<void>) {
-    try {
-      await first?.();
-      for (; ; this.round++) {
-        const long = this.round ? 3 : 1; // the first round is short, so that people see it
-        await this.errand();
-        await this.rest(false, long);
-        await this.stroll();
-        await this.rest(this.round % 2 === 0, long);
-      }
-    } catch (e) {
-      if (e !== STOP) throw e;
+  private *life(first?: Acts): Acts {
+    if (first) yield* first;
+    for (; ; this.round++) {
+      const long = this.round ? 3 : 1; // the first round is short, so that people see it
+      yield* this.errand();
+      yield* this.rest(false, long);
+      yield* this.stroll();
+      yield* this.rest(this.round % 2 === 0, long);
     }
   }
 
   start() {
-    this.halt();
-    void this.life(this.round ? () => this.rest(false, 1) : undefined);
+    this.end();
+    this.play(this.life(this.sat ? this.back() : undefined));
+  }
+  /** After a pause it does not begin with the box: a cheer right after a real transfer would look like its result */
+  private *back(): Acts {
+    yield* this.stroll();
+    yield* this.rest(false, 1);
   }
 
   /** Sits down where it is and does nothing until `start` */
   stay() {
-    this.halt();
-    this.nap(false);
-    if (this.held) {
-      this.held = false;
-      this.box = clamp(this.x + this.dir * REACH, this.places.free, this.places.right);
-    }
+    this.end();
+    this.sat = true;
     this.x = clamp(this.x, this.places.free, this.places.right);
-    this.showBox();
     this.draw("sit");
   }
 
-  /** The places changed. A cat that is in the way goes to the free part first */
+  /** The places changed */
   fit(places: Places) {
     this.places = places;
     this.layer.hidden = places.right - places.free < 20;
@@ -192,28 +187,34 @@ export class RoamingCat {
       this.box = places.free + (places.right - places.free) * 0.12;
     }
     this.box = clamp(this.box, places.free, places.right);
-    const x = Math.min(this.x, Math.max(places.free, places.right));
+    const pose = this.layer.dataset.pose;
+    // over the box for typing it may only be on its way
+    const x = clamp(this.x, !pose || pose.startsWith("roam") ? Math.min(this.x, places.free) : places.free, places.right);
     if (x !== this.x) {
       this.x = x;
-      if (this.layer.dataset.pose) this.draw(this.layer.dataset.pose);
+      if (pose) this.draw(pose);
     }
     this.showBox();
   }
-  get inTheWay() {
-    return this.x < this.places.left;
-  }
+
+  /** Someone wants to type where it walks: it goes to the free part, faster than usual */
   makeRoom() {
-    this.halt();
-    this.nap(false);
-    this.held = false;
-    this.showBox();
-    void this.life(async () => {
-      await this.walk(() => this.places.left + 14, "roam", STEP * 3);
-      await this.rest(false, 1);
-    });
+    if (this.leaving || this.x >= this.places.left) return;
+    this.end();
+    this.leaving = true;
+    this.play(this.life(this.leave()));
+  }
+  private *leave(): Acts {
+    yield* this.walk(() => this.places.left + 14, "roam", STEP * 3);
+    this.leaving = false;
+    yield* this.rest(false, 1);
   }
 
+  /** No timer is left */
   end() {
-    this.halt();
+    window.clearTimeout(this.timer);
+    this.leaving = false;
+    this.nap(false);
+    this.putDown();
   }
 }

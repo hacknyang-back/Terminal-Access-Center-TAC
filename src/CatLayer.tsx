@@ -30,7 +30,7 @@ export function CatLayer({ tabId }: { tabId: string | null }) {
       cat.fit(measure());
       if (still()) cat.stay();
       else if (was) cat.start();
-      else if (cat.inTheWay) cat.makeRoom();
+      else cat.makeRoom();
     };
     settle.current = () => (still() ? cat.stay() : cat.start());
     const onWindow = () => settle.current();

@@ -16,7 +16,8 @@ Var TacName
   !undef MUI_FINISHPAGE_SHOWREADME_FUNCTION
   !define MUI_FINISHPAGE_SHOWREADME_FUNCTION TacDesktopShortcut
 
-  ; $TacShortcut: only if it starts our tac.exe, and only the place of its icon. Changes $0 to $3
+  ; $TacShortcut: only if it starts our tac.exe, and only the place of its icon. An icon that the user chose stays.
+  ; Changes $0 to $4
   Function TacIcon
     !insertmacro IsShortcutTarget "$TacShortcut" "$INSTDIR\${MAINBINARYNAME}.exe"
     Pop $0
@@ -29,8 +30,14 @@ Var TacName
       ${If} $1 P<> 0
         ${IPersistFile::Load} $1 '("$TacShortcut", ${STGM_READWRITE}).r2'
         ${If} $2 = 0
-          ${IShellLink::SetIconLocation} $0 '("$INSTDIR\tac-2.ico", 0)'
-          ${IPersistFile::Save} $1 '("$TacShortcut",1)'
+          ${IShellLink::GetIconLocation} $0 '(.r2, ${MAX_PATH}, .r3)'
+          StrLen $4 "$INSTDIR\"
+          StrCpy $4 $2 $4
+          ${If} $2 == ""
+          ${OrIf} $4 == "$INSTDIR\"
+            ${IShellLink::SetIconLocation} $0 '("$INSTDIR\tac-2.ico", 0)'
+            ${IPersistFile::Save} $1 '("$TacShortcut",1)'
+          ${EndIf}
         ${EndIf}
         ${IUnknown::Release} $1 ""
       ${EndIf}

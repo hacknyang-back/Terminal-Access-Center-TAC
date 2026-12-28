@@ -196,7 +196,7 @@ test("hours of its life, with a window that changes and someone who types", () =
     const c = new RoamingCat(layer);
     let place = { left: 60, free: 462, right: 462 + 300 - CELL };
     const count = {};
-    let [last, sat] = [-100, true];
+    let [last, sat] = [-100, false];
     const look = (moved) => {
       const [pose, x, b] = [layer.dataset.pose, xOf(body), xOf(box)];
       count[pose] = (count[pose] ?? 0) + 1;

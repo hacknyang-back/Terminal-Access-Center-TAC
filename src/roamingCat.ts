@@ -40,7 +40,6 @@ export class RoamingCat {
   private box = 0;
   private held = false;
   private round = 0;
-  private sat = false;
   private leaving = false;
   private timer: number | undefined;
   private cat: HTMLElement;
@@ -149,8 +148,8 @@ export class RoamingCat {
     yield 900;
   }
 
-  private *life(first?: Acts): Acts {
-    if (first) yield* first;
+  private *life(first: Acts): Acts {
+    yield* first;
     for (; ; this.round++) {
       const long = this.round ? 3 : 1; // the first round is short, so that people see it
       yield* this.errand();
@@ -162,9 +161,9 @@ export class RoamingCat {
 
   start() {
     this.end();
-    this.play(this.life(this.sat ? this.back() : undefined));
+    this.play(this.life(this.back()));
   }
-  /** After a pause it does not begin with the box: a cheer right after a real transfer would look like its result */
+  /** It never begins with the box, not even when it is new: after lecture mode, a cheer could look like the result of a real transfer */
   private *back(): Acts {
     yield* this.stroll();
     yield* this.rest(false, 1);
@@ -173,7 +172,6 @@ export class RoamingCat {
   /** Sits down where it is and does nothing until `start` */
   stay() {
     this.end();
-    this.sat = true;
     this.x = clamp(this.x, this.places.free, this.places.right);
     this.draw("sit");
   }

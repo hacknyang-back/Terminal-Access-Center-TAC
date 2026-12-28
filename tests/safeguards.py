@@ -70,7 +70,7 @@ SAFEGUARDS = [
     ("R12", "냥이: 빨리 쳐도 더 자주 그리지 않음", ROAM, "if (this.leaving || ", "if (", PAGE),
     ("R12", "냥이: 옮기는 동안 앉음", "src/transfers.ts", "running.size > 0 || ", "", PAGE),
     ("R12", "냥이: 실패한 전송이 보이면 앉음", "src/transfers.ts", " || (tabId !== null && failed.has(tabId))", "", PAGE),
-    ("R12", "냥이: 쉬다가 바로 만세를 부르지 않음", ROAM, "this.sat ? this.back() : undefined", "undefined", PAGE),
+    ("R12", "냥이: 쉬다가 바로 만세를 부르지 않음", ROAM, "this.life(this.back())", "this.life(this.errand())", PAGE),
     ("R12", "냥이: 다른 창이 앞이면 멈춤", "src/CatLayer.tsx", " || !document.hasFocus()", "", PAGE),
     ("R12", "냥이: 자리가 없으면 멈춤", "src/CatLayer.tsx", " || el.hidden", "", PAGE),
     ("R12", "냥이: 움직임 줄이기 설정이면 앉음", "src/CatLayer.tsx", " || calm()", "", PAGE),

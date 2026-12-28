@@ -43,7 +43,7 @@ const icons = () =>
   execFileSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(import.meta.dirname, "icons.ps1"), "-Out", "pictures\\icons"], { encoding: "utf8" }).trim().split(/\r?\n/).map((l) => JSON.parse(l));
 /** The shortcuts to our tac.exe have its new icon, and nothing else about them changed */
 function newIcons(now, was) {
-  const ours = now.filter((l) => l.target === path.join(APP, "tac.exe"));
+  const ours = now.filter((l) => l.target === path.join(APP, "tac.exe") && l.what !== "pinned own icon");
   for (const l of ours) assert.equal(l.icon, `${path.join(APP, "tac-2.ico")},0`, l.what);
   if (was) assert.deepEqual(now.map(({ what, target, arguments: a, appId }) => [what, target, a, appId]), was.map(({ what, target, arguments: a, appId }) => [what, target, a, appId]));
   return ours.map((l) => l.what);
@@ -128,18 +128,19 @@ const kept = await withApp(async (p) => {
 });
 assert.equal(kept.length, 32);
 // what people may have on the taskbar: TAC under another name and with arguments, and something that is not ours
-const link = (name, target, args) =>
-  execFileSync("powershell", ["-NoProfile", "-Command", `$l = (New-Object -ComObject WScript.Shell).CreateShortcut('${path.join(PINS, name)}'); $l.TargetPath = '${target}'; $l.Arguments = '${args}'; $l.Save()`]);
+const link = (name, target, args, icon = "") =>
+  execFileSync("powershell", ["-NoProfile", "-Command", `$l = (New-Object -ComObject WScript.Shell).CreateShortcut('${path.join(PINS, name)}'); $l.TargetPath = '${target}'; $l.Arguments = '${args}'; if ('${icon}') { $l.IconLocation = '${icon}' }; $l.Save()`]);
 fs.mkdirSync(PINS, { recursive: true });
 fs.copyFileSync(path.join(process.env.APPDATA, "Microsoft\\Windows\\Start Menu\\Programs\\HackNyang TAC.lnk"), path.join(PINS, "HackNyang TAC.lnk"));
 link("my servers.lnk", path.join(APP, "tac.exe"), "--mine 1");
+link("own icon.lnk", path.join(APP, "tac.exe"), "", "C:\\Windows\\explorer.exe,1");
 link("tac.lnk", "C:\\Windows\\notepad.exe", "tac.exe");
 const foreign = () => files(PINS).filter((f) => !/^(HackNyang TAC|my servers)\.lnk$/.test(f)).map((f) => [f, createHash("sha256").update(fs.readFileSync(path.join(PINS, f))).digest("hex")]);
 const [links, others] = [icons(), foreign()];
 const after = install(newer);
 assert.deepEqual(newIcons(icons(), links), ["start", "desktop", "pinned HackNyang TAC", "pinned my servers"]);
-assert.ok(others.some(([f]) => f === "tac.lnk"));
-assert.deepEqual(foreign(), others, "a shortcut that is not ours was changed");
+assert.ok(["tac.lnk", "own icon.lnk"].every((n) => others.some(([f]) => f === n)));
+assert.deepEqual(foreign(), others, "a shortcut that is not ours, or an icon that the user chose, was changed");
 assert.equal(registered(), version);
 await withApp(async (p) => {
   assert.deepEqual(await list(p), kept, "the sessions are not what they were");
@@ -158,7 +159,7 @@ assert.deepEqual(after, [...before, ...added].sort(), "other files than in the l
 console.log("4. removed, and installed again");
 await uninstall();
 assert.ok(files(DATA).some((f) => f.endsWith(".db")), "removing the program must not remove the sessions");
-for (const f of ["HackNyang TAC.lnk", "my servers.lnk", "tac.lnk"]) fs.rmSync(path.join(PINS, f), { force: true });
+for (const f of ["HackNyang TAC.lnk", "my servers.lnk", "own icon.lnk", "tac.lnk"]) fs.rmSync(path.join(PINS, f), { force: true });
 // this time with the pages of the installer, as people do it: the last page makes the shortcut on the desktop
 execFileSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(import.meta.dirname, "setup-by-hand.ps1"), "-Setup", newer], { stdio: "inherit", timeout: 300_000 });
 assert.deepEqual(files(APP), after);

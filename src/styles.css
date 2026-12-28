@@ -16,6 +16,7 @@
   --warn: #fbbf24;
   --danger: #f87171;
   --danger-soft: rgba(248, 113, 113, 0.12);
+  --danger-ink: #2a0808;
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
   --backdrop: rgba(2, 8, 14, 0.55);
   color-scheme: dark;
@@ -36,6 +37,7 @@
   --warn: #f1fa8c;
   --danger: #ff5555;
   --danger-soft: rgba(255, 85, 85, 0.12);
+  --danger-ink: #2a0808;
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
   --backdrop: rgba(2, 8, 14, 0.55);
   color-scheme: dark;
@@ -58,6 +60,7 @@
   --warn: #92400e;
   --danger: #b91c1c;
   --danger-soft: rgba(185, 28, 28, 0.1);
+  --danger-ink: #ffffff;
   --shadow: 0 8px 24px -6px rgba(23, 23, 26, 0.22), 0 2px 6px rgba(23, 23, 26, 0.06);
   --backdrop: rgba(14, 14, 17, 0.42);
   color-scheme: light;
@@ -820,7 +823,7 @@ kbd {
 .btn.danger {
   background: var(--danger);
   border-color: var(--danger);
-  color: #fff;
+  color: var(--danger-ink);
   font-weight: 600;
 }
 .btn.danger:hover:not(:disabled) {
@@ -1430,12 +1433,18 @@ kbd {
   color: var(--accent);
   font-size: 12px;
 }
+.info-pane h4 {
+  margin: 12px 0 3px;
+}
+.info-pane > :first-child h4 {
+  margin-top: 0;
+}
 .info-fact {
-  margin: 2px 0 0;
-  word-break: break-all;
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 .info-url {
   user-select: text;
   -webkit-user-select: text;
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }

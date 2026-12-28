@@ -49,6 +49,14 @@ test("white window: text and signal colours read on every surface they are drawn
   assert.match(css.match(/:root\[data-theme="white"\] \{[^}]*\}/)[0], /color-scheme: light;/, "native scrollbars and inputs follow");
 });
 
+test("the text on a red (delete, replace-the-key) button reads in all three themes", () => {
+  for (const n of ["black", "dracula", "white"]) {
+    const t = tokens(n);
+    assert.ok(ratio(t["danger-ink"], t.danger) >= 4.5, `${n}: ${ratio(t["danger-ink"], t.danger).toFixed(2)}`);
+  }
+  assert.match(css, /\.btn\.danger \{[^}]*color: var\(--danger-ink\)/);
+});
+
 test("white sets every colour the other two themes set", () => {
   const keys = (n) => Object.keys(tokens(n)).sort();
   assert.deepEqual(keys("white"), keys("dracula"));

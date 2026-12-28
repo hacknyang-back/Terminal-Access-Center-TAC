@@ -123,8 +123,9 @@ Windows는 GitHub의 일회용 Windows Server 2025다. Windows 11 PC에서 본 �
 | 냥이의 안전장치 18개를 하나씩 빼면 시험이 알아챔 | PASS (18/18) | `tests/safeguards.py --only 냥이` |
 | 진짜 `tac.exe` 창: 냥이 위를 눌러도 빠른 연결 칸이 눌림, 글을 적으면 비킴, 도구 줄의 높이 그대로 | PASS (Windows) | `tests/cat-window.mjs`. 세 테마를 찍어 정해 둔 모습과 눈으로 견줌 |
 | 새로 설치, v1.6.0에서 올리기, v1.4.0에서 올리기, 지우기, 화면의 단추를 눌러 설치하고 올리기 | PASS (Windows) | `tests/install.mjs`. 세션과 저장된 비밀번호가 남고, 더해진 파일은 `tac-2.ico`뿐(v1.4.0에서는 라이선스 글 셋도) |
-| 우리 것이 아닌 바로 가기와 직접 고른 그림은 그대로, 이름과 인자와 AppUserModelID도 그대로 | PASS (Windows) | 같은 시험 |
+| 우리 것이 아닌 바로 가기와, 고정한 바로 가기에 직접 고른 그림은 그대로, 이름과 인자와 AppUserModelID도 그대로 | PASS (Windows) | 같은 시험 |
 | 고정한 작업 표시줄: v1.4.0에서 올리면 탐색기를 다시 켜지 않아도 새 그림 | 첫 고침 FAIL (8대 중 5대), 두 번째 PASS (11대 중 11대) | `tests/taskbar.ps1`이 화면을 찍어 셈. [D57](DECISIONS.md) |
+| 설치 화면의 기본 선택("설치하기 전에 제거하기")으로 올리면 고정이 남는가 | 남지 않음 (2대 모두 풀림). 전부터 그랬음 | 단추를 눌러 올리고 화면을 찍음. 안내를 적음 |
 | 냥이를 켠 것과 끈 것의 CPU, 메모리, 큰 출력 | PASS (Windows, 한계 안). 평소 CPU +0.16%포인트, 메모리 +6~7MB, 시작과 100MB 출력은 차이를 못 봄. [표](../CHANGELOG.md) | `tests/measure/measure.mjs --screen` |
 | 옛 아이콘이 남아 있던 실제 PC에서 올리기 | NOT RUN | [TO_VERIFY](TO_VERIFY.md) 0번 |
 | 배율 100~150%, 모니터 둘, 배터리, 하루 쓰기 | NOT RUN | [TO_VERIFY](TO_VERIFY.md) 0번 |

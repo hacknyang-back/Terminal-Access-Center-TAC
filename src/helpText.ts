@@ -3,7 +3,7 @@
 
 export const REPO_URL = "https://github.com/hacknyang-back/Terminal-Access-Center-TAC";
 export const LESSONS_URL = `${REPO_URL}/blob/main/docs/SECURITY_LESSONS.md`;
-/** how many weaknesses are written up (fixed ones only) in docs/SECURITY_LESSONS.md; tests/info.test.mjs counts them */
+/** how many weaknesses are written up (fixed, or made to warn first when they cannot be stopped) in docs/SECURITY_LESSONS.md; tests/info.test.mjs counts them */
 export const FIXED_WEAKNESSES = 36;
 
 /** what changed in this version: keep it in step with the version in package.json (tests/info.test.mjs) */
@@ -103,11 +103,11 @@ export const TRUST: Fact[] = [
   },
   {
     head: "지금까지 고친 약점",
-    body: `점검에서 찾아 고친 약점이 ${FIXED_WEAKNESSES}개입니다. 언제, 어떻게 찾았고 어떻게 고쳤는지는 공개 기록에 있습니다: ${LESSONS_URL}`,
+    body: `점검에서 찾아 고쳤거나, 막을 수 없는 것은 미리 알리도록 바꾼 약점이 ${FIXED_WEAKNESSES}개입니다. 언제, 어떻게 찾았고 어떻게 다뤘는지는 공개 기록에 있습니다: ${LESSONS_URL}`,
   },
   {
     head: "코드 서명",
-    body: "설치 파일과 tac.exe에는 코드 서명이 없습니다. 그래서 처음 실행할 때 Windows SmartScreen이나 백신 경고가 뜰 수 있습니다. 받은 파일이 맞는지는 릴리스 글에 적힌 SHA-256 값과 견주어 확인하세요. 배포 파일은 개인 PC가 아니라 GitHub Actions에서만 만듭니다.",
+    body: "설치 파일과 tac.exe에는 코드 서명이 없습니다. 그래서 처음 실행할 때 Windows SmartScreen이나 백신 경고가 뜰 수 있습니다. 받은 파일이 맞는지는 릴리스 글에 적어 둔 SHA-256 값과 견주어 확인하세요. 배포 파일은 개인 PC가 아니라 GitHub Actions에서만 만듭니다.",
   },
   {
     head: "아직 확인하지 못한 것",

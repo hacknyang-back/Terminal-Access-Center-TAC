@@ -73,7 +73,8 @@ SAFEGUARDS = [
     ("R12", "냥이: 쉬다가 바로 만세를 부르지 않음", ROAM, "this.life(this.back())", "this.life(this.errand())", PAGE),
     ("R12", "냥이: 다른 창이 앞이면 멈춤", "src/CatLayer.tsx", " || !document.hasFocus()", "", PAGE),
     ("R12", "냥이: 자리가 없으면 멈춤", "src/CatLayer.tsx", " || el.hidden", "", PAGE),
-    ("R12", "냥이: 움직임 줄이기 설정이면 앉음", "src/CatLayer.tsx", " || calm()", "", PAGE),
+    ("R12", "냥이: 움직임 줄이기 설정이면 앉음", "src/CatLayer.tsx", " || motion?.matches", "", PAGE),
+    ("R12", "냥이: 숨겨진 창이면 멈춤", "src/CatLayer.tsx", " || document.hidden", "", PAGE),
     ("R12", "냥이: 없어질 때 타이머를 지움", "src/CatLayer.tsx", "      cat.end();\n", "", PAGE),
     ("R12", "냥이: 설정에서 끔", "src/App.tsx", "{settings.cat && <CatLayer", "{<CatLayer", PAGE),
 ]  # fmt: skip

@@ -172,6 +172,60 @@ const openTerminal = async (v, name) => {
   await settle(40);
 };
 
+test("late clipboard and IME text cannot follow a tab change or split", async () => {
+  const { getPane } = await load("terminal.ts");
+  const clipboard = deferred();
+  const v = await app({ readText: () => clipboard.promise });
+  try {
+    await openTerminal(v, "a");
+    const p = getPane(calls("ssh_open")[0].paneId);
+    const paste = p.pasteFromClipboard();
+    await openTerminal(v, "bb");
+    p.term.on.data("한");
+    await click(tabs(v)[0], "mousedown");
+    clipboard.resolve("old");
+    await paste;
+    assert.equal(p.term.pasted, undefined, "even after returning to the same tab");
+    const second = deferred();
+    core.handlers.readText = () => second.promise;
+    await click(p.el, "contextmenu");
+    await click(v.host.querySelector('[title*="Ctrl+Shift+E"]'));
+    await settle(60);
+    second.resolve("old split");
+    p.term.on.data("글");
+    const other = getPane(calls("ssh_open").at(-1).paneId);
+    other.term.on.data("한글😀");
+    await settle();
+    assert.deepEqual([p.term.pasted, calls("ssh_write")], [undefined, [{ paneId: other.id, data: "한글😀" }]]);
+    p.term.on.data("\x1b[1;1R"); // terminal's own response to a cursor position query
+    assert.equal(calls("ssh_write").at(-1).paneId, p.id);
+  } finally {
+    await v.unmount();
+  }
+});
+
+test("closing the workspace disposes every split and ignores late restoration", async () => {
+  const { getPane } = await load("terminal.ts");
+  const v = await app();
+  await openTerminal(v, "a");
+  await click(v.host.querySelector('[title*="Ctrl+Shift+E"]'));
+  await settle(60);
+  await openTerminal(v, "bb");
+  const ids = calls("ssh_open").map(({ paneId }) => paneId);
+  await v.unmount();
+  assert.equal(ids.length, 3);
+  assert.ok(ids.every((id) => !getPane(id)));
+  const workspace = deferred();
+  const late = await app({
+    sessions_list: () => ({ sessions: [{ ...session("a"), hasPassword: true }], groups: [] }),
+    settings_get: ({ key }) => key === "workspace" ? workspace.promise : null,
+  });
+  await late.unmount();
+  workspace.resolve(JSON.stringify({ tabs: [{ root: { kind: "pane", target: { sessionId: "a" } } }] }));
+  await settle(60);
+  assert.equal(calls("ssh_open").length, 3);
+});
+
 test('"close other tabs" asks once before cancelling running transfers', async () => {
   const v = await app({ sftp_transfer: () => new Promise(() => {}) });
   await menu(v, row(v, "a"), "SFTP 열기");

@@ -16,6 +16,7 @@ function pane(target = {}) {
   const log = { changes: 0, connected: 0 };
   const hooks = { onShortcut: () => false, onContextMenu() {}, onFocus() {}, onRename() {}, onChange: () => log.changes++, onConnected: () => log.connected++ };
   const p = new PaneController(`p${++n}`, { host: "h", port: 22, username: "u", auth: "password", label: "u@h", ...target }, hooks);
+  p.select(true);
   return { p, log };
 }
 const calls = (cmd) => core.calls.filter((c) => c[0] === cmd).map((c) => c[1]);
@@ -224,6 +225,37 @@ test("the status bar is refreshed when the terminal size changes", () => {
 });
 
 // ---------------------------------------------------------------- paste
+
+test("an old connection cannot paste into a new one or overwrite its state", async () => {
+  const { p } = pane();
+  await p.connect();
+  const closing = deferred(), reading = deferred();
+  core.handlers.ssh_close = () => closing.promise;
+  core.handlers.readText = () => reading.promise;
+  const paste = p.pasteFromClipboard();
+  const close = p.disconnect();
+  await p.connect();
+  closing.resolve();
+  await close;
+  reading.resolve("old");
+  await paste;
+  assert.deepEqual([p.term.pasted, p.status], [undefined, "connected"]);
+  p.dispose();
+});
+
+test("selection copy and right click use only the mock clipboard", async () => {
+  const { p } = pane();
+  let text;
+  core.handlers.writeText = (s) => { text = s; };
+  core.handlers.readText = () => text;
+  p.term.hasSelection = () => true;
+  p.term.getSelection = () => "한글!🐱";
+  p.term.on.selection();
+  p.el.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true }));
+  await tick();
+  assert.equal(p.term.pasted, "한글!🐱");
+  p.dispose();
+});
 
 /** Pastes `text`; `answer` is the user's answer if TAC asks. Returns what reached the terminal and whether TAC asked. */
 async function paste(text, answer = false, target = {}) {

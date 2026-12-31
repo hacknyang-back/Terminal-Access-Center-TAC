@@ -28,7 +28,9 @@ const stubs = {
       const h = globalThis.__core.handlers[cmd];
       return h ? h(args) : null;
     }`,
-  "@tauri-apps/plugin-clipboard-manager": `export const readText = async () => ""; export const writeText = async () => {};`,
+  "@tauri-apps/plugin-clipboard-manager": `
+    export const readText = async () => globalThis.__core.handlers.readText?.() ?? "";
+    export const writeText = async text => globalThis.__core.handlers.writeText?.(text);`,
   "@tauri-apps/plugin-dialog": `export const open = async () => null;`,
   "@xterm/xterm": `
     export class Terminal {
@@ -38,7 +40,7 @@ const stubs = {
       }
       loadAddon() {} open() {} focus() {} dispose() {} attachCustomKeyEventHandler() {} hasSelection() { return false; }
       blur() { this.blurred = true; }
-      onTitleChange(f) { this.on.title = f; } onBinary(f) { this.on.binary = f; } onSelectionChange() {}
+      onTitleChange(f) { this.on.title = f; } onBinary(f) { this.on.binary = f; } onSelectionChange(f) { this.on.selection = f; }
       onData(f) { this.on.data = f; } onResize(f) { this.on.resize = f; }
       // like the real one: later, and only then the callback. "stuck": a terminal that cannot keep up
       write(d, done) {

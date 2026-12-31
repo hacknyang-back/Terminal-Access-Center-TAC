@@ -92,6 +92,8 @@ export class PaneController {
   private webgl: WebglAddon | null = null;
   private hooks: PaneHooks;
   private disposed = false;
+  private selected = false;
+  private pasteEpoch = 0;
   private resizeTimer: number | undefined;
   private ro: ResizeObserver;
   private unsubSettings: () => void;
@@ -229,6 +231,13 @@ export class PaneController {
     if (!this.disposed) this.term.focus();
   }
 
+  // A modal can borrow focus without changing the selected pane. A tab/split
+  // change invalidates a pending paste even when the user immediately returns.
+  select(selected: boolean) {
+    if (!selected) this.pasteEpoch++;
+    this.selected = selected;
+  }
+
   zoom(delta: number) {
     // changes the setting itself: anything else would be undone by the next settings change (sidebar, theme, ...)
     updateSettings({ fontSize: Math.min(40, Math.max(7, getSettings().fontSize + delta)) });
@@ -277,6 +286,7 @@ export class PaneController {
   }
 
   private keyHandler(e: KeyboardEvent): boolean {
+    if (!this.selected || this.disposed) return false;
     if (e.type !== "keydown") return true;
     // Ctrl+C is ALWAYS the remote interrupt. Copy is Ctrl+Shift+C / Ctrl+Insert.
     if (e.ctrlKey && e.shiftKey && e.code === "KeyC") {
@@ -303,17 +313,20 @@ export class PaneController {
   }
 
   async pasteFromClipboard() {
+    if (this.disposed || !this.selected) return;
+    const epoch = this.pasteEpoch;
     let text = "";
     try {
       text = (await readText()) ?? "";
     } catch {
       return;
     }
-    await this.paste(text);
+    if (epoch === this.pasteEpoch) await this.paste(text);
   }
 
   async paste(copied: string) {
-    if (!copied) return;
+    if (!copied || this.disposed || !this.selected) return;
+    const epoch = this.pasteEpoch;
     // control characters other than TAB / CR / LF are suspicious; so is text that reads differently from what it is
     const visible = copied.replace(/\r/g, "");
     const dangerous = plain(visible, true) !== visible;
@@ -324,6 +337,7 @@ export class PaneController {
       let text = clean;
       let missing: string[] = [];
       if (encoding === "euc-kr") [text, missing] = await api.pastePreview(composed(text), encoding);
+      if (epoch !== this.pasteEpoch) return;
       let end = text.length;
       while (end > 0 && (text[end - 1] === "\n" || text[end - 1] === "\r")) end--;
       const line = text.slice(0, end);
@@ -334,6 +348,7 @@ export class PaneController {
       if (!text) return;
       if (dangerous || missing.length > 0 || (multiline && ask)) {
         const ok = await ui.confirmPaste(text, dangerous, missing);
+        if (epoch !== this.pasteEpoch) return;
         if (!ok) return this.term.focus();
       }
       // connected meanwhile to a server that writes in another way: it would get something else than what was shown
@@ -358,7 +373,9 @@ export class PaneController {
   }
 
   private onInput(d: string) {
-    if (this.disposed) return;
+    // xterm can deliver an IME commit asynchronously after a focus change.
+    // Keep terminal protocol replies (cursor reports, focus out, etc.) working.
+    if (this.disposed || (!this.selected && !d.startsWith("\x1b"))) return;
     if (this.status === "connected") {
       this.input.push(this.encoding === "euc-kr" ? composed(d) : d);
     } else if (this.status === "disconnected" && (d === "\r" || d === "\n")) {
@@ -392,6 +409,7 @@ export class PaneController {
     if (this.disposed || this.status === "connecting") return;
     this.pendingRestore = false;
     const seq = ++this.connectSeq;
+    if (this.status === "connected") this.pasteEpoch++;
     this.input.clear();
     this.input = new InputQueue((d) => api.sshWrite(this.id, d)); // a write stuck in the old connection must not hold up this one
     this.setStatus("connecting", "연결 중");
@@ -437,6 +455,8 @@ export class PaneController {
         this.term.write(ev.message.replace(/\r?\n/g, "\r\n"));
       } else if (ev.type === "closed") {
         closed = true;
+        this.pasteEpoch++;
+        this.input.clear();
         this.line(`${ev.reason}. Enter 키를 누르면 다시 연결합니다.`, "\x1b[33m");
         this.setStatus("disconnected", ev.reason);
       }
@@ -464,8 +484,8 @@ export class PaneController {
       // dialogs (host key / password) took the focus: give it back so the user can type right away
       // (but never steal it from another pane the user is already typing in)
       const ae = document.activeElement;
-      const free = !ae || !ae.classList.contains("xterm-helper-textarea") || this.el.contains(ae);
-      if (free && this.el.offsetParent !== null && !document.querySelector(".modal-back")) this.term.focus();
+      const free = !ae || ae === document.body || this.el.contains(ae);
+      if (this.selected && free && this.el.offsetParent !== null && !document.querySelector(".modal-back")) this.term.focus();
     } catch (e) {
       if (seq !== this.connectSeq) return;
       const code = errCode(e);
@@ -512,25 +532,30 @@ export class PaneController {
 
   /** Restored tab that needs a password: wait for the user instead of popping dialogs at startup. */
   idleHint() {
+    if (this.disposed) return;
     const t = this.target;
     this.term.write(`${DIM}${t.username ? t.username + "@" : ""}${t.host}:${t.port} — Enter 키를 누르면 연결합니다.${RST}\r\n`);
     this.pendingRestore = true;
     this.setStatus("disconnected", "연결 안 됨");
   }
 
-  async disconnect() {
-    this.connectSeq++;
+  async disconnect(reconnect = false) {
+    const seq = ++this.connectSeq;
+    this.pasteEpoch++;
+    window.clearTimeout(this.resizeTimer);
     this.input.clear();
+    this.setStatus("idle");
     await api.sshClose(this.id).catch(() => {});
-    if (!this.disposed) {
-      this.line("연결을 종료했습니다. Enter 키를 누르면 다시 연결합니다.");
-      this.setStatus("disconnected", "연결 종료");
-    }
+    if (seq !== this.connectSeq) return;
+    this.line("연결을 종료했습니다. Enter 키를 누르면 다시 연결합니다.");
+    this.setStatus("disconnected", "연결 종료");
+    if (reconnect) await this.connect();
   }
 
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this.select(false);
     this.connectSeq++;
     this.input.clear();
     window.clearTimeout(this.resizeTimer);

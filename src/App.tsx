@@ -103,6 +103,10 @@ export function App() {
 
   const activeTab = tabs.find((t) => t.id === activeId) ?? null;
   const activePane = activeTab?.kind === "term" ? getPane(activeTab.activePane) ?? null : null;
+  useLayoutEffect(() => {
+    activePane?.select(true);
+    return () => activePane?.select(false);
+  }, [activePane]);
 
   const reload = useCallback(async () => {
     try {
@@ -442,7 +446,7 @@ export function App() {
         case "KeyR": {
           const t = tabsRef.current.find((x) => x.id === activeRef.current);
           const p = pane ?? (t?.kind === "term" ? getPane(t.activePane) : null);
-          if (p) p.disconnect().then(() => p.connect());
+          if (p) void p.disconnect(true);
           return true;
         }
       }
@@ -481,7 +485,7 @@ export function App() {
         { label: "SFTP 열기", shortcut: "Ctrl+Shift+S", onClick: () => sftpForActive(p) },
         { label: lectureRef.current.on ? "강의 모드 끄기" : "강의 모드 켜기", shortcut: "Ctrl+Shift+M", onClick: toggleLecture },
         "sep",
-        { label: "다시 연결", shortcut: "Ctrl+Shift+R", onClick: () => p.disconnect().then(() => p.connect()) },
+        { label: "다시 연결", shortcut: "Ctrl+Shift+R", onClick: () => p.disconnect(true) },
         { label: "화면 지우기 (스크롤백 포함)", onClick: () => p.term.clear() },
         p.encoding === "euc-kr"
           ? { label: "이 창의 한글을 UTF-8로 읽기", disabled: p.status === "connecting", onClick: () => setEncoding(p, "") }
@@ -556,24 +560,28 @@ export function App() {
 
   useEffect(() => {
     const off = onSettings(setSettings);
+    let stopped = false;
     (async () => {
       const [i, s, list] = await Promise.all([api.appInfo(), loadSettings(), reload()]);
+      if (stopped) return;
       setHome(i.home);
       setInfo(i);
       setSettings(s);
       try {
         const r = await api.settingsGet("recent");
+        if (stopped) return;
         if (r) setRecent(JSON.parse(r));
       } catch {
         /* none yet */
       }
       if (s.restoreWorkspace) {
+        const toStart: { p: PaneController; auto: boolean }[] = [];
         try {
           const raw = await api.settingsGet("workspace");
+          if (stopped) return;
           const ws = raw ? (JSON.parse(raw) as { tabs: { custom?: string; root: SavedNode }[]; active: number }) : null;
           if (ws?.tabs?.length) {
             const restored: TermTab[] = [];
-            const toStart: { p: PaneController; auto: boolean }[] = [];
             const build = (n: SavedNode): LayoutNode => {
               if (n.kind === "split") return { kind: "split", id: uid("split"), dir: n.dir, ratio: n.ratio, a: build(n.a), b: build(n.b) };
               let target = n.target;
@@ -597,22 +605,27 @@ export function App() {
               const root = build(t.root);
               restored.push({ id: uid("tab"), kind: "term", custom: t.custom, root, activePane: paneIds(root)[0] });
             }
-            setTabs(restored);
-            const act = restored[Math.min(ws.active ?? 0, restored.length - 1)];
-            setActiveId(act.id);
+            // A session opened during startup must keep its tab and its focus.
+            setTabs((ts) => [...restored, ...ts]);
+            const act = restored[ws.active] ?? restored[0];
+            setActiveId((id) => id ?? act.id);
             requestAnimationFrame(() => {
+              if (stopped) return;
               toStart.forEach(({ p, auto }) => (auto ? p.connect() : p.idleHint()));
-              getPane(act.activePane)?.focus();
+              if (activeRef.current === act.id) getPane(act.activePane)?.focus();
             });
           }
         } catch {
-          /* corrupted workspace: start empty */
+          // A later malformed node can fail after earlier panes were registered.
+          for (const { p } of toStart) removePane(p.id);
         }
       }
       ready.current = true;
     })();
     return () => {
+      stopped = true;
       off();
+      for (const t of tabsRef.current) if (t.kind === "term") paneIds(t.root).forEach(removePane);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -666,7 +679,7 @@ export function App() {
       ...(t.kind === "term"
         ? ([
             { label: "세션 복제", shortcut: "Ctrl+Shift+D", onClick: () => duplicate(p) },
-            { label: "다시 연결", shortcut: "Ctrl+Shift+R", onClick: () => p?.disconnect().then(() => p.connect()) },
+            { label: "다시 연결", shortcut: "Ctrl+Shift+R", onClick: () => p?.disconnect(true) },
             { label: "SFTP 열기", shortcut: "Ctrl+Shift+S", onClick: () => sftpForActive(p) },
             "sep",
             { label: "오른쪽으로 분할", shortcut: "Ctrl+Shift+E", onClick: () => split("row", p) },
@@ -1022,7 +1035,7 @@ function PaneHost({
             title={p.status === "connected" ? "다시 연결 (Ctrl+Shift+R)" : "연결"}
             onMouseDown={(e) => e.stopPropagation()}
             onClick={() => {
-              if (p.status === "connected") p.disconnect().then(() => p.connect());
+              if (p.status === "connected") void p.disconnect(true);
               else p.connect();
               p.focus();
             }}

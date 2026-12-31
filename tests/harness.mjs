@@ -34,10 +34,11 @@ const stubs = {
     export class Terminal {
       constructor(o) {
         this.options = { ...o }; this.cols = 80; this.rows = 24; this.written = ""; this.on = {};
-        this.parser = { registerOscHandler() {} }; this.unicode = {}; this.buffer = { active: { cursorX: 0, cursorY: 0 } };
+        this.parser = { registerOscHandler: (n, f) => this.on[n] = f }; this.unicode = {}; this.buffer = { active: { cursorX: 0, cursorY: 0 } };
       }
       loadAddon() {} open() {} focus() {} dispose() {} attachCustomKeyEventHandler() {} hasSelection() { return false; }
-      onTitleChange() {} onBinary(f) { this.on.binary = f; } onSelectionChange() {}
+      blur() { this.blurred = true; }
+      onTitleChange(f) { this.on.title = f; } onBinary(f) { this.on.binary = f; } onSelectionChange() {}
       onData(f) { this.on.data = f; } onResize(f) { this.on.resize = f; }
       // like the real one: later, and only then the callback. "stuck": a terminal that cannot keep up
       write(d, done) {

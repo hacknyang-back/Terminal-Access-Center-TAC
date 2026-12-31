@@ -81,7 +81,6 @@ export class PaneController {
   cwd: string | null = null;
   /** how the server writes its text, as the core uses it for this connection */
   encoding: Encoding = "";
-  remoteTitle = "";
   /** restored from the last workspace and still waiting for its first connect */
   pendingRestore = false;
   /** name the user gave this pane (split panes can be renamed like tabs) */
@@ -139,7 +138,7 @@ export class PaneController {
     this.term.parser.registerOscHandler(7, (data) => {
       try {
         const u = new URL(data);
-        if (u.protocol === "file:") this.cwd = decodeURIComponent(u.pathname);
+        if (u.protocol === "file:") this.setCwd(decodeURIComponent(u.pathname));
       } catch {
         /* ignore malformed */
       }
@@ -147,10 +146,8 @@ export class PaneController {
     });
     // Fallback: default Ubuntu/Debian PS1 sets the title to "user@host: /path"
     this.term.onTitleChange((t) => {
-      this.remoteTitle = t;
       const m = t.match(/^[^@\s]+@[^:\s]+:\s?(~.*|\/.*)$/);
-      if (m) this.cwd = m[1];
-      this.hooks.onChange();
+      if (m) this.setCwd(m[1]);
     });
 
     this.term.onData((d) => this.onInput(d));
@@ -208,6 +205,12 @@ export class PaneController {
     return this.customLabel ?? this.target.label;
   }
 
+  private setCwd(path: string) {
+    if (this.disposed || this.cwd === path) return;
+    this.cwd = path;
+    this.hooks.onChange();
+  }
+
   /** same menu as a right-click inside the terminal */
   openMenu(x: number, y: number) {
     this.hooks.onContextMenu(x, y, this);
@@ -223,7 +226,7 @@ export class PaneController {
   }
 
   focus() {
-    this.term.focus();
+    if (!this.disposed) this.term.focus();
   }
 
   zoom(delta: number) {
@@ -355,6 +358,7 @@ export class PaneController {
   }
 
   private onInput(d: string) {
+    if (this.disposed) return;
     if (this.status === "connected") {
       this.input.push(this.encoding === "euc-kr" ? composed(d) : d);
     } else if (this.status === "disconnected" && (d === "\r" || d === "\n")) {
@@ -363,6 +367,7 @@ export class PaneController {
   }
 
   private sendResize(cols: number, rows: number) {
+    if (this.disposed) return;
     if (cols === this.lastSize.cols && rows === this.lastSize.rows) return;
     this.lastSize = { cols, rows };
     this.hooks.onChange(); // the status bar shows the size
@@ -424,13 +429,13 @@ export class PaneController {
     let closed = false; // the shell can end before the "opened" answer arrives (nologin, forced command)
     const onEvent = new Channel<PaneEvent>();
     onEvent.onmessage = async (ev) => {
+      if (seq !== this.connectSeq) return;
       if (ev.type === "hostKey") {
         const ok = await ui.askHostKey(ev);
         await api.hostkeyAnswer(ev.requestId, ok);
       } else if (ev.type === "banner") {
         this.term.write(ev.message.replace(/\r?\n/g, "\r\n"));
       } else if (ev.type === "closed") {
-        if (seq !== this.connectSeq) return;
         closed = true;
         this.line(`${ev.reason}. Enter 키를 누르면 다시 연결합니다.`, "\x1b[33m");
         this.setStatus("disconnected", ev.reason);
@@ -528,10 +533,13 @@ export class PaneController {
     this.disposed = true;
     this.connectSeq++;
     this.input.clear();
+    window.clearTimeout(this.resizeTimer);
     api.sshClose(this.id).catch(() => {});
     this.ro.disconnect();
     this.unsubSettings();
-    this.webgl?.dispose();
+    // WebGL 0.19 pauses its cursor timer on blur. Disposing while focused otherwise
+    // keeps the textarea, controller and the entire scrollback alive via that timer.
+    this.term.blur();
     this.term.dispose();
     this.el.remove();
   }

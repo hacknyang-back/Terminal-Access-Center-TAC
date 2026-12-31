@@ -20,6 +20,40 @@ function pane(target = {}) {
 }
 const calls = (cmd) => core.calls.filter((c) => c[0] === cmd).map((c) => c[1]);
 
+test("closing a focused pane stops cursor blinking and pending resize before disposal", async () => {
+  const { p } = pane();
+  await p.connect();
+  p.term.resizeTo(100, 36);
+  let paused = false;
+  p.term.dispose = () => { paused = p.term.blurred; };
+  p.dispose();
+  await tick(100);
+  assert.deepEqual([!!paused, calls("ssh_resize").length], [true, 0]);
+});
+
+test("only a changed working directory needs a status bar update", () => {
+  const { p, log } = pane();
+  for (let i = 0; i < 40; i++) p.term.on.title("build " + i);
+  assert.equal(log.changes, 0);
+  p.term.on.title("user@host: /tmp");
+  p.term.on[7]("file://host/tmp");
+  p.term.on[7]("file://host/" + encodeURIComponent("작업"));
+  assert.deepEqual([p.cwd, log.changes], ["/작업", 2]);
+  p.dispose();
+});
+
+test("a closed pane accepts no more input, directory or connection events", async () => {
+  const { p, log } = pane();
+  await p.connect();
+  const { onEvent } = calls("ssh_open")[0];
+  p.dispose();
+  const before = [p.term.written, log.changes];
+  await onEvent.onmessage({ type: "banner", message: "late" });
+  p.term.on.data("late");
+  p.term.on.title("u@h: /old");
+  assert.deepEqual([p.term.written, log.changes, calls("ssh_write").length], [...before, 0]);
+});
+
 test("keystrokes reach the core in the order they were typed, one call at a time", async () => {
   const { p } = pane();
   await p.connect();

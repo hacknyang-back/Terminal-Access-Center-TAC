@@ -43,6 +43,27 @@ test("only a changed working directory needs a status bar update", () => {
   p.dispose();
 });
 
+test("sidebar dragging leaves terminal options alone and defers layout to ResizeObserver", () => {
+  const old = getSettings();
+  const { p } = pane();
+  let fits = 0, options = 0;
+  p.refit = () => fits++;
+  p.term.options = new Proxy(p.term.options, {
+    set(o, name, value) { options++; return Reflect.set(o, name, value); },
+  });
+  try {
+    for (let i = 0; i < 100; i++) updateSettings({ sidebarWidth: 240 + i });
+    assert.deepEqual([fits, options], [0, 0]);
+    updateSettings({ fontSize: old.fontSize + 1 });
+    assert.deepEqual([fits, p.term.options.fontSize], [1, old.fontSize + 1]);
+    updateSettings({ scrollback: 3000 });
+    assert.equal(p.term.options.scrollback, 3000);
+  } finally {
+    p.dispose();
+    updateSettings(old);
+  }
+});
+
 test("a closed pane accepts no more input, directory or connection events", async () => {
   const { p, log } = pane();
   await p.connect();

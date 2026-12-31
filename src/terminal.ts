@@ -200,7 +200,11 @@ export class PaneController {
 
     this.ro = new ResizeObserver(() => this.refit());
     this.ro.observe(this.el);
-    this.unsubSettings = onSettings((ns) => this.applySettings(ns));
+    let previous = s;
+    this.unsubSettings = onSettings((next) => {
+      this.applySettings(next, previous);
+      previous = next;
+    });
   }
 
   get label() {
@@ -272,17 +276,25 @@ export class PaneController {
     }
   }
 
-  private applySettings(s: Settings) {
+  private applySettings(s: Settings, previous: Settings) {
     const o = this.term.options;
-    o.theme = terminalThemes[s.theme];
-    o.minimumContrastRatio = s.theme === "white" ? 4.5 : 1;
-    o.fontFamily = s.fontFamily;
-    o.fontSize = s.fontSize;
-    o.lineHeight = s.lineHeight;
-    o.cursorBlink = s.cursorBlink;
-    o.scrollback = s.scrollback;
-    this.applyRenderer(s);
-    this.refit();
+    if (s.theme !== previous.theme) {
+      o.theme = terminalThemes[s.theme];
+      o.minimumContrastRatio = s.theme === "white" ? 4.5 : 1;
+    }
+    if (s.cursorBlink !== previous.cursorBlink) o.cursorBlink = s.cursorBlink;
+    if (s.scrollback !== previous.scrollback) o.scrollback = s.scrollback;
+    if (s.gpuRenderer !== previous.gpuRenderer) this.applyRenderer(s);
+    // The observer handles container changes (including sidebar drags). Only
+    // cell metrics, scrollbar visibility or a new renderer need an explicit fit.
+    const fontChanged = s.fontFamily !== previous.fontFamily || s.fontSize !== previous.fontSize || s.lineHeight !== previous.lineHeight;
+    if (fontChanged) {
+      o.fontFamily = s.fontFamily;
+      o.fontSize = s.fontSize;
+      o.lineHeight = s.lineHeight;
+    }
+    const scrollbarChanged = (s.scrollback === 0) !== (previous.scrollback === 0);
+    if (fontChanged || s.gpuRenderer !== previous.gpuRenderer || scrollbarChanged) this.refit();
   }
 
   private keyHandler(e: KeyboardEvent): boolean {

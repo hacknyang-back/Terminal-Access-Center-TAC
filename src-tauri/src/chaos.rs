@@ -25,6 +25,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
 
+mod roundtrip;
+
 // ---------------------------------------------------------------- a story
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -618,7 +620,9 @@ impl russh_sftp::server::Handler for Fs {
             "hardlink@openssh.com" => {
                 let l: HardlinkExtension = russh_sftp::de::from_bytes(&mut data.clone().into()).unwrap();
                 let (old, new) = (text(&l.oldpath), text(&l.newpath));
-                self.find(&old).map(|i| drop(self.world.lock().names.insert(new, i)))
+                self.find(&old).map(|i| {
+                    self.world.lock().names.insert(new, i);
+                })
             }
             _ => Err(StatusCode::OpUnsupported),
         };

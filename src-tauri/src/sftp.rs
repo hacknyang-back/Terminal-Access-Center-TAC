@@ -3632,10 +3632,14 @@ mod other_servers {
         let told = Log::default();
         russh_sftp::server::run(there, server(&files, h, &Log::default())).await;
         let trouble = h.line.to_server.or(h.line.to_client).is_some();
-        // hundreds of these start at once, and with trouble each has only a second
+        // Faults start at packet 1. INIT (packet 0) must finish even when hundreds
+        // of test servers start at once. Keep the 1 s deadline for every fault.
         static STARTING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
         let starting = STARTING.acquire().await.unwrap();
-        let r = Remote::new(here, if trouble { 1 } else { 10 }, h.charset).await.unwrap();
+        let r = Remote::new(here, 10, h.charset).await.unwrap();
+        if trouble {
+            r.set_test_timeout(1);
+        }
         drop(starting);
         let src = std::env::temp_dir().join(format!("tac-up-{}", uuid::Uuid::new_v4()));
         std::fs::write(&src, "new").unwrap();

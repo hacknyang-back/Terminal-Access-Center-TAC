@@ -58,6 +58,11 @@ pub struct Remote {
 }
 
 impl Remote {
+    #[cfg(test)]
+    pub(crate) fn set_test_timeout(&self, seconds: u64) {
+        self.raw.set_timeout(seconds);
+    }
+
     /// `timeout_secs`: a reply that takes longer counts as an error.
     pub async fn new<S>(stream: S, timeout_secs: u64, charset: Charset) -> SftpResult<Self>
     where

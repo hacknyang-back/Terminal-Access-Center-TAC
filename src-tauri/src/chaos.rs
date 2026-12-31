@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
 
-mod roundtrip;
+pub(crate) mod roundtrip;
 
 // ---------------------------------------------------------------- a story
 
@@ -619,6 +619,20 @@ impl russh_sftp::server::Handler for Fs {
     async fn remove(&mut self, id: u32, path: SftpString) -> Result<Status, StatusCode> {
         let w = self.gate(false).await?;
         let r = self.world.lock().names.remove(&text(&path)).map(|_| ok(id)).ok_or(StatusCode::NoSuchFile);
+        self.done(w, r).await
+    }
+    async fn rmdir(&mut self, id: u32, path: SftpString) -> Result<Status, StatusCode> {
+        let w = self.gate(false).await?;
+        let path = text(&path);
+        let r = self.find(&path).and_then(|i| {
+            let mut world = self.world.lock();
+            let prefix = format!("{path}/");
+            if !world.inodes[i].dir || world.names.keys().any(|name| name.starts_with(&prefix)) {
+                return Err(StatusCode::Failure);
+            }
+            world.names.remove(&path);
+            Ok(ok(id))
+        });
         self.done(w, r).await
     }
     async fn mkdir(&mut self, id: u32, path: SftpString, _: FileAttributes) -> Result<Status, StatusCode> {

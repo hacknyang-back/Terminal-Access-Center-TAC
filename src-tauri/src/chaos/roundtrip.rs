@@ -12,7 +12,7 @@ fn compare(path: &Path, expected: &[u8]) {
     }
 }
 
-async fn roundtrip(large: bool) {
+pub(crate) fn empty_world() -> Shared {
     let mut w = World {
         story: Story::default(),
         names: HashMap::new(),
@@ -30,7 +30,11 @@ async fn roundtrip(large: bool) {
     for dir in ["/", "/home", "/dst"] {
         w.put(dir, true, vec![]);
     }
-    let world = Arc::new(Mutex::new(w));
+    Arc::new(Mutex::new(w))
+}
+
+async fn roundtrip(large: bool) {
+    let world = empty_world();
     let server = crate::testserver::start(0).await;
     *server.seen.files.lock() = Some(world.clone());
     let st = crate::e2e::state();

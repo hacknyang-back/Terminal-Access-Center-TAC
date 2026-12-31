@@ -274,8 +274,9 @@ async fn run(st: &Arc<AppState>, plan: &Plan, s: &Step, phase: u32, said: &Said)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a TAC_SCORE transfer plan and isolated server"]
 async fn score_drive() {
-    let Ok(plan) = std::env::var("TAC_SCORE") else { return };
+    let plan = std::env::var("TAC_SCORE").expect("run through tests/score/run.py");
     let plan: Plan = serde_json::from_slice(&std::fs::read(plan).unwrap()).unwrap();
     let file = std::fs::OpenOptions::new().create(true).append(true).open(env("TAC_SCORE_SAID", "said.jsonl")).unwrap();
     let said = Said(Arc::new(parking_lot::Mutex::new(file)));

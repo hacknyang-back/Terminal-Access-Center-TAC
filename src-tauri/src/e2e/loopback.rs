@@ -3,7 +3,7 @@
 use super::*;
 use crate::testserver;
 
-fn local(port: u16) -> ConnectRequest {
+pub(super) fn local(port: u16) -> ConnectRequest {
     serde_json::from_value(serde_json::json!({
         "host": "127.0.0.1", "port": port, "username": "u", "auth": "password", "password": "p"
     }))

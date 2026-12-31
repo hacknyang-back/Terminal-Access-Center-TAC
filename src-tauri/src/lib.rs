@@ -265,7 +265,7 @@ async fn ssh_open(
     on_data: Channel<InvokeResponseBody>,
     on_event: Channel<PaneEvent>,
 ) -> CmdResult<ssh::OpenResult> {
-    ssh::open_pane(&state, pane_id, attempt, req, cols, rows, on_data, on_event).await
+    ssh::open_pane(&state, pane_id, attempt, req, (cols, rows), on_data, on_event).await
 }
 
 #[tauri::command]
@@ -530,12 +530,9 @@ fn quit_after_cleanup(window: tauri::WebviewWindow) {
 /// Pages the window may go to: TAC's own (tauri://localhost, on Windows http://tauri.localhost) and, while developing,
 /// the one from `npm run dev`.
 fn is_tac(url: &tauri::Url) -> bool {
-    match (url.scheme(), url.host_str(), url.port()) {
-        ("tauri", Some("localhost"), None) => true,
-        ("http" | "https", Some("tauri.localhost"), None) => true,
-        ("http", Some("localhost"), Some(1420)) => cfg!(debug_assertions),
-        _ => false,
-    }
+    let origin = (url.scheme(), url.host_str(), url.port());
+    matches!(origin, ("tauri", Some("localhost"), None) | ("http" | "https", Some("tauri.localhost"), None))
+        || (cfg!(debug_assertions) && origin == ("http", Some("localhost"), Some(1420)))
 }
 
 /// There is no window yet, and a program that does not start without a word helps nobody.

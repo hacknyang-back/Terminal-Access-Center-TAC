@@ -411,13 +411,8 @@ pub fn resolve(state: &AppState, req: &ConnectRequest) -> CmdResult<Resolved> {
             let (pw, pp) = state.store.get_secret_blobs(id)?;
             if r.password.is_none() {
                 if let Some(b) = pw {
-                    match secret::unprotect_str(&b) {
-                        Ok(p) => r.password = Some(p),
-                        // A portable copy on another PC, or Windows cannot do it at this moment (its keys are not
-                        // loaded yet, the profile is broken). Nobody can tell which, so what is stored stays: the user
-                        // is asked, and a new password that is saved takes its place.
-                        Err(_) => {}
-                    }
+                    // DPAPI may be temporarily unavailable. Leave the stored blob in place and ask for a password.
+                    r.password = secret::unprotect_str(&b).ok();
                 }
             }
             if r.passphrase.is_none() {
@@ -919,8 +914,7 @@ pub async fn open_pane(
     pane_id: String,
     attempt: u32,
     req: ConnectRequest,
-    cols: u32,
-    rows: u32,
+    (cols, rows): (u32, u32),
     on_data: Channel<InvokeResponseBody>,
     on_event: Channel<PaneEvent>,
 ) -> CmdResult<OpenResult> {
@@ -1304,7 +1298,7 @@ mod flow_tests {
                 }
                 Ok(())
             });
-            open_pane(st, "p".into(), attempt, serde_json::from_value(req).unwrap(), 80, 24, on_data, on_event).await.unwrap();
+            open_pane(st, "p".into(), attempt, serde_json::from_value(req).unwrap(), (80, 24), on_data, on_event).await.unwrap();
             Self { st: st.clone(), shown, messages, drawn: 0, attempt }
         }
         fn len(&self) -> usize {
@@ -1383,7 +1377,7 @@ mod flow_tests {
             });
             let req = serde_json::json!({ "host": "127.0.0.1", "port": server.port, "username": "u", "auth": "password", "password": "p" });
             async move {
-                let r = open_pane(&st, "p".into(), 1, serde_json::from_value(req).unwrap(), 80, 24, Channel::new(|_| Ok(())), on_event).await;
+                let r = open_pane(&st, "p".into(), 1, serde_json::from_value(req).unwrap(), (80, 24), Channel::new(|_| Ok(())), on_event).await;
                 close_pane(&st, "p").await;
                 let asked = asked.lock().clone();
                 (r.is_ok(), asked)

@@ -48,11 +48,11 @@ pub fn default_xshell_dirs() -> Vec<PathBuf> {
 
 pub fn decode_text(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-        let u: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let u: Vec<u16> = bytes[2..].as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect();
         return String::from_utf16_lossy(&u);
     }
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-        let u: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        let u: Vec<u16> = bytes[2..].as_chunks::<2>().0.iter().copied().map(u16::from_be_bytes).collect();
         return String::from_utf16_lossy(&u);
     }
     let b = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
@@ -156,7 +156,7 @@ pub fn scan_xshell(root: &Path) -> ImportPreview {
             }
         }
     }
-    items.sort_by(|a, b| (a.group.clone(), a.name.clone()).cmp(&(b.group.clone(), b.name.clone())));
+    items.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| a.name.cmp(&b.name)));
     ImportPreview { items, warnings, source: root.to_string_lossy().into() }
 }
 

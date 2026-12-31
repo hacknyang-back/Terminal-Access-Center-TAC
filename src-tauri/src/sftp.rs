@@ -866,7 +866,11 @@ pub async fn transfer(
                         error.message += &format!(". 이 폴더 안의 파일 {lost}개도 옮기지 않았습니다");
                     }
                     for tmp in pr.leftover.clone() {
-                        stop.or(async { Ok(tmp.remove(&c.r, &on_event).await) }).await?;
+                        stop.or(async {
+                            tmp.remove(&c.r, &on_event).await;
+                            Ok(())
+                        })
+                        .await?;
                         // cancelled: deleted below
                     }
                     pr.leftover.clear();
@@ -2305,7 +2309,7 @@ async fn keep_private(r: &Remote, f: &OpenFile, path: &str, old: &FileAttributes
         return Ok(());
     }
     match f.set(only_mode(0o600)).await {
-        Err(e @ (SftpError::Timeout | SftpError::UnexpectedBehavior(_) | SftpError::IO(_))) => return Err(err(e)),
+        Err(e @ (SftpError::Timeout | SftpError::UnexpectedBehavior(_) | SftpError::IO(_))) => Err(err(e)),
         _ if open_to_others().await.map_err(err)? => Err(not_kept(op, mode)),
         _ => Ok(()),
     }
@@ -2447,7 +2451,7 @@ async fn receive(
         let after = src.stat().await.map_err(err)?;
         dst.flush().await.map_err(disk)?;
         let got = meter.now();
-        let short = size.or(Some(j.size).filter(|_| before.size.is_none())).is_some_and(|s| got.size < s);
+        let short = size.or(before.size.is_none().then_some(j.size)).is_some_and(|s| got.size < s);
         if (before.size, before.mtime) == (after.size, after.mtime) || made_up {
             if short && !made_up {
                 let size = size.unwrap_or(j.size);
@@ -2472,9 +2476,13 @@ async fn receive(
             }
             return Ok(l.size);
         }
-        last = Some(got).filter(|_| !short); // half of what was there at the start is never enough
+        last = (!short).then_some(got); // half of what was there at the start is never enough
         if short || before.size != after.size {
-            stop.or(async { Ok(tokio::time::sleep(SAVING).await) }).await?;
+            stop.or(async {
+                tokio::time::sleep(SAVING).await;
+                Ok(())
+            })
+            .await?;
         }
     }
     Err(changing(op))
@@ -2522,7 +2530,11 @@ async fn download_file(r: &Remote, j: &Job, stop: &Stop<'_>, pr: &mut Progress<'
     let op = format!("다운로드 {}", j.src);
     if let Some((_, at)) = j.seen.filter(|(time, _)| fresh(*time) && j.size > 4 * CHUNK as u64) {
         // shorter than reading a big file twice
-        stop.or(async { Ok(tokio::time::sleep((SECOND + Duration::from_millis(10)).saturating_sub(at.elapsed())).await) }).await?;
+        stop.or(async {
+            tokio::time::sleep((SECOND + Duration::from_millis(10)).saturating_sub(at.elapsed())).await;
+            Ok(())
+        })
+        .await?;
     }
     let src = stop.or(async { r.open(&j.src, OpenFlags::READ, None).await.map_err(|e| map_err(&op, e)) }).await?;
     let mut src = r.reader(src);

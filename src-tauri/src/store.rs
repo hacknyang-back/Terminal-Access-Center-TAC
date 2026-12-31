@@ -8,6 +8,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+type SecretBlobs = (Option<Vec<u8>>, Option<Vec<u8>>);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
@@ -137,7 +139,7 @@ impl Store {
         .optional()?)
     }
 
-    pub fn get_secret_blobs(&self, id: &str) -> anyhow::Result<(Option<Vec<u8>>, Option<Vec<u8>>)> {
+    pub fn get_secret_blobs(&self, id: &str) -> anyhow::Result<SecretBlobs> {
         let c = self.conn.lock();
         Ok(c.query_row("SELECT password_blob, passphrase_blob FROM sessions WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?

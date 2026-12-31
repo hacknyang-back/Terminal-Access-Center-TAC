@@ -204,6 +204,24 @@ test("late clipboard and IME text cannot follow a tab change or split", async ()
   }
 });
 
+test("opening and switching tabs reveals the selected tab in the strip", async () => {
+  const seen = [];
+  const original = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = function () { if (this.matches(".tab")) seen.push(this); };
+  const v = await app();
+  try {
+    await openTerminal(v, "a");
+    await openTerminal(v, "bb");
+    assert.ok(seen.at(-1) === tabs(v)[1]);
+    await click(tabs(v)[0], "mousedown");
+    assert.ok(seen.at(-1) === tabs(v)[0]);
+  } finally {
+    if (original) HTMLElement.prototype.scrollIntoView = original;
+    else delete HTMLElement.prototype.scrollIntoView;
+    await v.unmount();
+  }
+});
+
 test("closing the workspace disposes every split and ignores late restoration", async () => {
   const { getPane } = await load("terminal.ts");
   const v = await app();

@@ -92,6 +92,7 @@ export function App() {
   const [dragTab, setDragTab] = useState<string | null>(null);
   const [recent, setRecent] = useState<Record<string, number>>({});
   const quickRef = useRef<HTMLInputElement>(null);
+  const tabBar = useRef<HTMLDivElement>(null);
   const ready = useRef(false);
 
   const tabsRef = useRef(tabs);
@@ -107,6 +108,16 @@ export function App() {
     activePane?.select(true);
     return () => activePane?.select(false);
   }, [activePane]);
+
+  useLayoutEffect(() => {
+    const bar = tabBar.current;
+    if (!bar || !activeId || dragTab) return;
+    const reveal = () => bar.querySelector(".tab.active")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(bar);
+    return () => observer.disconnect();
+  }, [activeId, dragTab, lecture]);
 
   const reload = useCallback(async () => {
     try {
@@ -814,7 +825,7 @@ export function App() {
         )}
         <section className="work">
           {!lecture && (
-            <div className="tabbar" role="tablist">
+            <div className="tabbar" role="tablist" ref={tabBar}>
               {tabs.map((t, i) => (
                 <div
                   key={t.id}

@@ -73,6 +73,11 @@ export function composed(s: string): string {
   return out + run.normalize("NFC");
 }
 
+// Keep immediate tab switches cheap without allocating a GPU context for
+// every restored session. Visible split panes never count against this limit.
+const warmRenderers = new Set<PaneController>();
+const maxHiddenRenderers = 4;
+
 export class PaneController {
   readonly id: string;
   target: Target;
@@ -90,6 +95,7 @@ export class PaneController {
   private fit = new FitAddon();
   readonly search = new SearchAddon();
   private webgl: WebglAddon | null = null;
+  private rendererFailed = false;
   private hooks: PaneHooks;
   private disposed = false;
   private selected = false;
@@ -134,7 +140,6 @@ export class PaneController {
     this.el = document.createElement("div");
     this.el.className = "xterm-host";
     this.term.open(this.el);
-    this.applyRenderer(s);
 
     // OSC 7: current directory reported by the remote shell (file://host/path)
     this.term.parser.registerOscHandler(7, (data) => {
@@ -248,7 +253,16 @@ export class PaneController {
   }
 
   refit() {
-    if (this.disposed || !this.el.isConnected || this.el.clientWidth < 20 || this.el.clientHeight < 20) return;
+    if (this.disposed) return;
+    if (!this.el.isConnected || this.el.clientWidth < 20 || this.el.clientHeight < 20) {
+      if (this.webgl && !warmRenderers.has(this)) {
+        warmRenderers.add(this);
+        if (warmRenderers.size > maxHiddenRenderers) warmRenderers.values().next().value?.releaseRenderer();
+      }
+      return;
+    }
+    warmRenderers.delete(this);
+    if (!this.webgl && !this.rendererFailed && getSettings().gpuRenderer) this.enableRenderer();
     try {
       this.fit.fit();
     } catch {
@@ -256,24 +270,26 @@ export class PaneController {
     }
   }
 
-  private applyRenderer(s: Settings) {
-    if (s.gpuRenderer && !this.webgl) {
-      try {
-        const w = new WebglAddon();
-        w.onContextLoss(() => {
-          // too many GPU contexts or driver reset: fall back to the DOM renderer for this pane
-          w.dispose();
-          this.webgl = null;
-        });
-        this.term.loadAddon(w);
-        this.webgl = w;
-      } catch {
-        this.webgl = null;
-      }
-    } else if (!s.gpuRenderer && this.webgl) {
-      this.webgl.dispose();
-      this.webgl = null;
+  private enableRenderer() {
+    try {
+      const w = new WebglAddon();
+      w.onContextLoss(() => {
+        if (this.webgl !== w || this.disposed) return;
+        this.rendererFailed = true;
+        this.releaseRenderer();
+      });
+      this.term.loadAddon(w);
+      this.webgl = w;
+    } catch {
+      this.rendererFailed = true;
     }
+  }
+
+  private releaseRenderer() {
+    warmRenderers.delete(this);
+    const w = this.webgl;
+    this.webgl = null;
+    w?.dispose();
   }
 
   private applySettings(s: Settings, previous: Settings) {
@@ -284,7 +300,10 @@ export class PaneController {
     }
     if (s.cursorBlink !== previous.cursorBlink) o.cursorBlink = s.cursorBlink;
     if (s.scrollback !== previous.scrollback) o.scrollback = s.scrollback;
-    if (s.gpuRenderer !== previous.gpuRenderer) this.applyRenderer(s);
+    if (s.gpuRenderer !== previous.gpuRenderer) {
+      this.rendererFailed = false;
+      if (!s.gpuRenderer) this.releaseRenderer();
+    }
     // The observer handles container changes (including sidebar drags). Only
     // cell metrics, scrollbar visibility or a new renderer need an explicit fit.
     const fontChanged = s.fontFamily !== previous.fontFamily || s.fontSize !== previous.fontSize || s.lineHeight !== previous.lineHeight;
@@ -567,6 +586,7 @@ export class PaneController {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    warmRenderers.delete(this);
     this.select(false);
     this.connectSeq++;
     this.input.clear();

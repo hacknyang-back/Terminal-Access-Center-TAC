@@ -64,6 +64,38 @@ test("sidebar dragging leaves terminal options alone and defers layout to Resize
   }
 });
 
+test("restoring hidden terminals and cycling 30 tabs keeps a bounded number of GPU renderers", () => {
+  const tabs = Array.from({ length: 30 }, () => pane().p);
+  let active = -1;
+  try {
+    for (const [i, p] of tabs.entries()) {
+      document.body.append(p.el);
+      Object.defineProperties(p.el, {
+        clientWidth: { get: () => i === active ? 720 : 0 },
+        clientHeight: { get: () => i === active ? 480 : 0 },
+      });
+      p.refit();
+    }
+    assert.equal(tabs.filter((p) => p.webgl).length, 0);
+    for (const i of [...tabs.keys(), 0]) {
+      const old = tabs[active];
+      active = i;
+      old?.refit();
+      tabs[i].refit();
+      assert.ok(tabs[i].webgl);
+      assert.ok(tabs.filter((p) => p.webgl).length <= 5);
+    }
+    assert.ok(tabs.at(-1).webgl, "switching back immediately keeps the previous renderer warm");
+    assert.equal(calls("ssh_close").length, 0);
+    updateSettings({ gpuRenderer: false });
+    assert.ok(tabs.every((p) => !p.webgl));
+    updateSettings({ gpuRenderer: true });
+    assert.equal(tabs.filter((p) => p.webgl).length, 1);
+  } finally {
+    tabs.forEach((p) => p.dispose());
+  }
+});
+
 test("a closed pane accepts no more input, directory or connection events", async () => {
   const { p, log } = pane();
   await p.connect();

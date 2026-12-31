@@ -26,6 +26,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
 
+mod loopback;
+
 fn enabled() -> bool {
     std::env::var("TAC_E2E").is_ok()
 }
@@ -1293,6 +1295,7 @@ async fn e2e_24_overwrite_keeps_access_control_lists() {
 
 /// The administrator works in a folder of another user, who swaps folders for links to places that only the
 /// administrator may write to. Returns None if the tests cannot play both roles here.
+#[cfg(unix)]
 async fn two_users(st: &Arc<AppState>) -> Option<(String, String)> {
     let Ok(admin) = std::env::var("TAC_E2E_ADMIN") else {
         println!("[skip] TAC_E2E_ADMIN is not set");

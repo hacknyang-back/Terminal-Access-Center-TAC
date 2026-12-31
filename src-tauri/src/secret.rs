@@ -10,6 +10,7 @@
 
 #[derive(Debug, thiserror::Error)]
 pub enum SecretError {
+    #[cfg(not(windows))]
     #[error("이 플랫폼에서는 인증정보 저장을 지원하지 않습니다 (Windows DPAPI 전용)")]
     Unsupported,
     #[error("저장된 인증정보를 복호화할 수 없습니다. 다른 PC나 다른 Windows 계정에서 저장된 값일 수 있습니다. 다시 입력해 주세요.")]

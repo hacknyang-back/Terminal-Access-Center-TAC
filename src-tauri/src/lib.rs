@@ -372,9 +372,7 @@ fn sftp_cancel(state: State<'_, AppState>, transfer_id: String) {
 
 #[tauri::command]
 async fn local_list(path: String) -> CmdResult<Vec<sftp::Entry>> {
-    tauri::async_runtime::spawn_blocking(move || sftp::local_list(&path))
-        .await
-        .map_err(|e| CmdError::new("ERROR", e.to_string()))?
+    tauri::async_runtime::spawn_blocking(move || sftp::local_list(&path)).await.map_err(|e| CmdError::new("ERROR", e.to_string()))?
 }
 
 #[tauri::command]
@@ -398,9 +396,7 @@ fn local_rename(from: String, to: String) -> CmdResult<()> {
 
 #[tauri::command]
 async fn local_remove(paths: Vec<String>) -> CmdResult<()> {
-    tauri::async_runtime::spawn_blocking(move || sftp::local_remove(paths))
-        .await
-        .map_err(|e| CmdError::new("ERROR", e.to_string()))?
+    tauri::async_runtime::spawn_blocking(move || sftp::local_remove(paths)).await.map_err(|e| CmdError::new("ERROR", e.to_string()))?
 }
 
 // ---------------------------------------------------------------- import
@@ -435,8 +431,7 @@ fn scan(kind: &str, path: &str) -> CmdResult<import::ImportPreview> {
             Ok(import::scan_xshell(&p))
         }
         "openssh" => {
-            let bytes = std::fs::read(&p)
-                .map_err(|e| CmdError::new("NOT_FOUND", format!("config 파일을 읽을 수 없습니다: {e}")))?;
+            let bytes = std::fs::read(&p).map_err(|e| CmdError::new("NOT_FOUND", format!("config 파일을 읽을 수 없습니다: {e}")))?;
             Ok(import::parse_ssh_config(&import::decode_text(&bytes), path))
         }
         "putty" => import::scan_putty().ok_or_else(|| CmdError::new("NOT_FOUND", "이 PC의 이 사용자에게 저장된 PuTTY 세션이 없습니다")),
@@ -477,9 +472,7 @@ fn apply_import(store: &Store, items: Vec<ImportApplyItem>, skip_duplicates: boo
     let existing = store.list_sessions()?;
     let mut res = ImportResult { added: 0, skipped: 0, failed: vec![] };
     for it in items {
-        let dup = existing.iter().any(|s| {
-            s.host.eq_ignore_ascii_case(&it.host) && s.port == it.port && s.username == it.username
-        });
+        let dup = existing.iter().any(|s| s.host.eq_ignore_ascii_case(&it.host) && s.port == it.port && s.username == it.username);
         if dup && skip_duplicates {
             res.skipped += 1;
             continue;
@@ -718,7 +711,14 @@ mod tests {
         for u in ["tauri://localhost/", "http://tauri.localhost/index.html", "https://tauri.localhost/"] {
             assert!(ok(u), "{u}");
         }
-        for u in ["file:///C:/Users/x/page.html", "https://example.com/", "http://tauri.localhost.evil.com/", "http://tauri.localhost:8080/", "data:text/html,x", "about:blank"] {
+        for u in [
+            "file:///C:/Users/x/page.html",
+            "https://example.com/",
+            "http://tauri.localhost.evil.com/",
+            "http://tauri.localhost:8080/",
+            "data:text/html,x",
+            "about:blank",
+        ] {
             assert!(!ok(u), "{u}");
         }
     }

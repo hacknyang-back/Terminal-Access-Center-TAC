@@ -6,8 +6,8 @@
 
 use crate::charset::Charset;
 use futures_util::future::join_all;
-use futures_util::FutureExt;
 use futures_util::stream::{FuturesOrdered, StreamExt};
+use futures_util::FutureExt;
 use parking_lot::Mutex;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::{Limits, PendingWrite, SftpResult};
@@ -678,7 +678,13 @@ impl Writer<'_> {
         while self.acks.len() > FEW {
             self.acks.pop_front().expect("not empty").await?;
         }
-        let sync = async { if self.fsync { self.file.raw.fsync(self.file.id()).await.map(drop) } else { Ok(()) } };
+        let sync = async {
+            if self.fsync {
+                self.file.raw.fsync(self.file.id()).await.map(drop)
+            } else {
+                Ok(())
+            }
+        };
         let acks = async {
             for ack in std::mem::take(&mut self.acks) {
                 ack.await?;

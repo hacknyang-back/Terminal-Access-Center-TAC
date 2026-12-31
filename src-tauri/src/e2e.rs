@@ -127,7 +127,8 @@ impl Sink {
                     });
                 }
                 if v["type"] == "question" {
-                    questions.answer(v["requestId"].as_str().unwrap(), "replace".into()); // "go ahead" for every topic
+                    questions.answer(v["requestId"].as_str().unwrap(), "replace".into());
+                    // "go ahead" for every topic
                 }
                 events.lock().push(v);
             }
@@ -395,7 +396,12 @@ async fn e2e_06_bulk_output() {
     send(&st, "bulk", "head -c 30000000 /dev/zero | base64 -w 180; echo BULK_DONE_$((7*6))\r").await;
     assert!(sink.wait_for("BULK_DONE_42", 120).await, "bulk output stalled");
     let n = sink.out.lock().len();
-    println!("[measure] bulk terminal output: {:.1} MB in {:.2} s = {:.1} MB/s (core only, no rendering)", n as f64 / 1e6, t.elapsed().as_secs_f64(), n as f64 / 1e6 / t.elapsed().as_secs_f64());
+    println!(
+        "[measure] bulk terminal output: {:.1} MB in {:.2} s = {:.1} MB/s (core only, no rendering)",
+        n as f64 / 1e6,
+        t.elapsed().as_secs_f64(),
+        n as f64 / 1e6 / t.elapsed().as_secs_f64()
+    );
     assert!(n > 40_000_000);
 }
 
@@ -404,9 +410,25 @@ fn sha256(path: &str) -> String {
     String::from_utf8_lossy(&o.stdout).split_whitespace().next().unwrap_or("").to_string()
 }
 
-async fn xfer(st: &Arc<AppState>, id: &str, tid: &str, dir: &str, src: &str, dest: &str, overwrite: bool) -> (Result<(), ssh::CmdError>, Vec<serde_json::Value>) {
+async fn xfer(
+    st: &Arc<AppState>,
+    id: &str,
+    tid: &str,
+    dir: &str,
+    src: &str,
+    dest: &str,
+    overwrite: bool,
+) -> (Result<(), ssh::CmdError>, Vec<serde_json::Value>) {
     let sink = Sink::default();
-    let r = sftp::transfer(st, id.into(), tid.into(), dir.into(), vec![TransferItem { src: src.into(), dest_dir: dest.into(), overwrite }], sink.event_channel::<TransferEvent>(st, true)).await;
+    let r = sftp::transfer(
+        st,
+        id.into(),
+        tid.into(),
+        dir.into(),
+        vec![TransferItem { src: src.into(), dest_dir: dest.into(), overwrite }],
+        sink.event_channel::<TransferEvent>(st, true),
+    )
+    .await;
     let ev = sink.events.lock().clone();
     (r, ev)
 }
@@ -424,7 +446,9 @@ async fn e2e_07_sftp_full() {
     send(&st, "t", "rm -rf ~/tac_e2e; mkdir -p ~/tac_e2e/한글폴더; cd ~/tac_e2e; echo READY_$((1+1))\r").await;
     assert!(term.wait_for("READY_2", 5).await);
 
-    let o = sftp::open(&st, "f".into(), req_pw(None), Some("~/tac_e2e".into()), sink.event_channel::<PaneEvent>(&st, true)).await.expect("sftp open with cached credentials");
+    let o = sftp::open(&st, "f".into(), req_pw(None), Some("~/tac_e2e".into()), sink.event_channel::<PaneEvent>(&st, true))
+        .await
+        .expect("sftp open with cached credentials");
     let base = format!("{}/tac_e2e", o.home);
     assert_eq!(o.start, base, "starts in the terminal's cwd");
     let o2 = sftp::open(&st, "f2".into(), req_pw(None), Some("/definitely/not/here".into()), sink.event_channel::<PaneEvent>(&st, true)).await.unwrap();
@@ -1613,7 +1637,9 @@ async fn e2e_30_folders_of_others() {
     let l = local_dir();
     let src = l.join("f").to_string_lossy().to_string();
     std::fs::write(&src, "from admin").unwrap();
-    sh(&format!("mkdir {base}/mine {theirs}/conf; echo old > {theirs}/conf/f; ln -s {theirs}/conf/f {base}/mine/f; echo precious > {secret}/f; chown -R {who} {theirs}"));
+    sh(&format!(
+        "mkdir {base}/mine {theirs}/conf; echo old > {theirs}/conf/f; ln -s {theirs}/conf/f {base}/mine/f; echo precious > {secret}/f; chown -R {who} {theirs}"
+    ));
     xfer(&st, "root", "1", "upload", &src, &format!("{base}/mine"), true).await.0.unwrap();
     assert_eq!(sh(&format!("cat {theirs}/conf/f")), "from admin");
     sh(&format!("rm -r {theirs}/conf; ln -s {secret} {theirs}/conf; chown -h {who} {theirs}/conf"));
@@ -1801,7 +1827,11 @@ async fn e2e_34_same_names_and_a_link_to_the_top() {
     // a folder that cannot be made, and a file of the same name after it: both are named
     for p in ["mix/a:b", "mix/a?b"] {
         let p = local.join(p);
-        if p.ends_with("a:b") { std::fs::create_dir_all(&p).unwrap() } else { std::fs::write(&p, "x").unwrap() }
+        if p.ends_with("a:b") {
+            std::fs::create_dir_all(&p).unwrap()
+        } else {
+            std::fs::write(&p, "x").unwrap()
+        }
     }
     std::fs::write(local.join("mix/a\"b"), "x").unwrap();
     xfer(&st, "s", "4", "upload", &path("mix"), &d, false).await.0.unwrap();

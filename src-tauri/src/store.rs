@@ -139,13 +139,9 @@ impl Store {
 
     pub fn get_secret_blobs(&self, id: &str) -> anyhow::Result<(Option<Vec<u8>>, Option<Vec<u8>>)> {
         let c = self.conn.lock();
-        Ok(c.query_row(
-            "SELECT password_blob, passphrase_blob FROM sessions WHERE id=?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-        .unwrap_or((None, None)))
+        Ok(c.query_row("SELECT password_blob, passphrase_blob FROM sessions WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .unwrap_or((None, None)))
     }
 
     pub fn clear_password(&self, id: &str) -> anyhow::Result<()> {
@@ -171,12 +167,7 @@ impl Store {
     }
 
     /// Insert or update. `pw_blob`/`pp_blob`: None = keep, Some(None) = clear, Some(Some(b)) = set.
-    pub fn save_session(
-        &self,
-        s: &SessionInput,
-        pw_blob: Option<Option<Vec<u8>>>,
-        pp_blob: Option<Option<Vec<u8>>>,
-    ) -> anyhow::Result<String> {
+    pub fn save_session(&self, s: &SessionInput, pw_blob: Option<Option<Vec<u8>>>, pp_blob: Option<Option<Vec<u8>>>) -> anyhow::Result<String> {
         let id = s.id.clone().filter(|x| !x.is_empty()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let group = clean_group(&s.group);
         let mut conn = self.conn.lock();
@@ -254,9 +245,7 @@ impl Store {
 
     pub fn list_groups(&self) -> anyhow::Result<Vec<String>> {
         let c = self.conn.lock();
-        let mut st = c.prepare(
-            "SELECT name FROM groups UNION SELECT grp FROM sessions WHERE grp<>'' ORDER BY 1 COLLATE NOCASE",
-        )?;
+        let mut st = c.prepare("SELECT name FROM groups UNION SELECT grp FROM sessions WHERE grp<>'' ORDER BY 1 COLLATE NOCASE")?;
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
@@ -329,11 +318,9 @@ impl Store {
 
     pub fn known_host(&self, host: &str, port: u16) -> anyhow::Result<Option<KnownHost>> {
         let c = self.conn.lock();
-        Ok(c.query_row(
-            "SELECT host,port,algorithm,fingerprint FROM known_hosts WHERE host=?1 AND port=?2",
-            params![host.to_lowercase(), port],
-            |r| Ok(KnownHost { host: r.get(0)?, port: r.get(1)?, algorithm: r.get(2)?, fingerprint: r.get(3)? }),
-        )
+        Ok(c.query_row("SELECT host,port,algorithm,fingerprint FROM known_hosts WHERE host=?1 AND port=?2", params![host.to_lowercase(), port], |r| {
+            Ok(KnownHost { host: r.get(0)?, port: r.get(1)?, algorithm: r.get(2)?, fingerprint: r.get(3)? })
+        })
         .optional()?)
     }
 
@@ -349,17 +336,12 @@ impl Store {
     pub fn list_known_hosts(&self) -> anyhow::Result<Vec<KnownHost>> {
         let c = self.conn.lock();
         let mut st = c.prepare("SELECT host,port,algorithm,fingerprint FROM known_hosts ORDER BY host")?;
-        let rows = st.query_map([], |r| {
-            Ok(KnownHost { host: r.get(0)?, port: r.get(1)?, algorithm: r.get(2)?, fingerprint: r.get(3)? })
-        })?;
+        let rows = st.query_map([], |r| Ok(KnownHost { host: r.get(0)?, port: r.get(1)?, algorithm: r.get(2)?, fingerprint: r.get(3)? }))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn forget_host(&self, host: &str, port: u16) -> anyhow::Result<()> {
-        self.conn.lock().execute(
-            "DELETE FROM known_hosts WHERE host=?1 AND port=?2",
-            params![host.to_lowercase(), port],
-        )?;
+        self.conn.lock().execute("DELETE FROM known_hosts WHERE host=?1 AND port=?2", params![host.to_lowercase(), port])?;
         Ok(())
     }
 
@@ -369,10 +351,7 @@ impl Store {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> anyhow::Result<()> {
-        self.conn.lock().execute(
-            "INSERT INTO settings(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
-            params![key, value],
-        )?;
+        self.conn.lock().execute("INSERT INTO settings(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2", params![key, value])?;
         Ok(())
     }
 }

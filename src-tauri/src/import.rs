@@ -79,9 +79,7 @@ fn parse_ini(text: &str) -> Vec<(String, String, String)> {
 
 pub fn parse_xsh(text: &str, name: &str, group: &str, source: &str) -> Result<ImportItem, String> {
     let kv = parse_ini(text);
-    let get = |s: &str, k: &str| {
-        kv.iter().find(|(a, b, _)| a.eq_ignore_ascii_case(s) && b.eq_ignore_ascii_case(k)).map(|x| x.2.clone())
-    };
+    let get = |s: &str, k: &str| kv.iter().find(|(a, b, _)| a.eq_ignore_ascii_case(s) && b.eq_ignore_ascii_case(k)).map(|x| x.2.clone());
     let protocol = get("CONNECTION", "Protocol").unwrap_or_else(|| "SSH".into());
     if !protocol.eq_ignore_ascii_case("SSH") {
         return Err(format!("{name}: {protocol} 프로토콜은 지원하지 않습니다 (SSH만 지원)"));
@@ -168,17 +166,8 @@ pub fn default_ssh_config() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".ssh").join("config")).filter(|p| p.is_file())
 }
 
-const UNSUPPORTED: &[&str] = &[
-    "proxyjump",
-    "proxycommand",
-    "include",
-    "match",
-    "localforward",
-    "remoteforward",
-    "dynamicforward",
-    "certificatefile",
-    "forwardagent",
-];
+const UNSUPPORTED: &[&str] =
+    &["proxyjump", "proxycommand", "include", "match", "localforward", "remoteforward", "dynamicforward", "certificatefile", "forwardagent"];
 
 /// Splits a config line into keyword and arguments: `Key value`, `Key=value`, "quoted value", trailing # comment.
 fn config_words(line: &str) -> Vec<String> {
@@ -519,7 +508,14 @@ mod tests {
     fn putty_sessions_are_read() {
         let it = putty(
             "%EC%9B%B9%20%EC%84%9C%EB%B2%84",
-            &[("HostName", "10.0.0.5"), ("PortNumber", "2222"), ("Protocol", "ssh"), ("UserName", "moon"), ("PublicKeyFile", r"C:\keys\lab.ppk"), ("LineCodePage", "UTF-8")],
+            &[
+                ("HostName", "10.0.0.5"),
+                ("PortNumber", "2222"),
+                ("Protocol", "ssh"),
+                ("UserName", "moon"),
+                ("PublicKeyFile", r"C:\keys\lab.ppk"),
+                ("LineCodePage", "UTF-8"),
+            ],
         );
         let it = it.unwrap().unwrap();
         assert_eq!((it.name.as_str(), it.host.as_str(), it.port, it.username.as_str()), ("웹 서버", "10.0.0.5", 2222, "moon"));
@@ -550,7 +546,17 @@ mod tests {
 
     #[test]
     fn names_as_putty_writes_them() {
-        for (key, name) in [("a%20b", "a b"), ("100%25", "100%"), ("%C7%D1%B1%DB", "한글"), ("%2", "%2"), ("%zz", "%zz"), ("%한글", "%한글"), ("%", "%"), ("한%20글", "한 글"), ("%2Ehidden", ".hidden")] {
+        for (key, name) in [
+            ("a%20b", "a b"),
+            ("100%25", "100%"),
+            ("%C7%D1%B1%DB", "한글"),
+            ("%2", "%2"),
+            ("%zz", "%zz"),
+            ("%한글", "%한글"),
+            ("%", "%"),
+            ("한%20글", "한 글"),
+            ("%2Ehidden", ".hidden"),
+        ] {
             assert_eq!(putty_name(key), name, "{key}");
         }
     }
@@ -593,7 +599,8 @@ mod tests {
 
     #[test]
     fn key_files_on_other_computers_are_not_imported() {
-        for p in [r"\\evil\s\id", "//evil/s/id", r"\/evil\s\id", r"~/\\evil\s\id", r"~\//evil/s/id", r"\\?\UNC\evil\s\id", r"\\.\pipe\x", r"\??\UNC\evil\s\id"] {
+        for p in [r"\\evil\s\id", "//evil/s/id", r"\/evil\s\id", r"~/\\evil\s\id", r"~\//evil/s/id", r"\\?\UNC\evil\s\id", r"\\.\pipe\x", r"\??\UNC\evil\s\id"]
+        {
             assert!(is_network_path(p), "{p}");
             let it = parse_ssh_config(&format!("Host a\n IdentityFile \"{p}\"\n"), "x").items.remove(0);
             assert_eq!((it.key_path, it.auth.as_str()), (None, "password"), "{p}");
@@ -610,7 +617,16 @@ mod tests {
         let t = std::time::Instant::now();
         assert!(!wildcard(&c(&format!("{}b", "*a".repeat(30))), &c(&"a".repeat(60))));
         assert!(t.elapsed() < std::time::Duration::from_millis(100), "{:?}", t.elapsed());
-        for (p, s, hit) in [("*", "", true), ("a*b*c", "aXbXbc", true), ("a*b*c", "aXbX", false), ("?", "", false), ("web-??", "web-01", true), ("**x", "x", true), ("", "", true), ("a", "ab", false)] {
+        for (p, s, hit) in [
+            ("*", "", true),
+            ("a*b*c", "aXbXbc", true),
+            ("a*b*c", "aXbX", false),
+            ("?", "", false),
+            ("web-??", "web-01", true),
+            ("**x", "x", true),
+            ("", "", true),
+            ("a", "ab", false),
+        ] {
             assert_eq!(wildcard(&c(p), &c(s)), hit, "{p} {s}");
         }
     }

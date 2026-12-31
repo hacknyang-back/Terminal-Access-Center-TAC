@@ -284,10 +284,7 @@ pub struct Client {
 impl client::Handler for Client {
     type Error = russh::Error;
 
-    async fn check_server_key(
-        &mut self,
-        server_public_key: &russh::keys::PublicKeyOrCertificate,
-    ) -> Result<bool, Self::Error> {
+    async fn check_server_key(&mut self, server_public_key: &russh::keys::PublicKeyOrCertificate) -> Result<bool, Self::Error> {
         let pk = server_public_key.public_key();
         let fp = pk.fingerprint(HashAlg::Sha256).to_string();
         let alg = pk.algorithm().to_string();
@@ -481,12 +478,7 @@ impl Drop for ShutdownOnDrop {
     }
 }
 
-pub async fn connect(
-    state: &AppState,
-    mut r: Resolved,
-    events: Option<Channel<PaneEvent>>,
-    request_id: String,
-) -> CmdResult<Connected> {
+pub async fn connect(state: &AppState, mut r: Resolved, events: Option<Channel<PaneEvent>>, request_id: String) -> CmdResult<Connected> {
     let config = Arc::new(client::Config {
         inactivity_timeout: None,
         keepalive_interval: Some(Duration::from_secs(15)),
@@ -971,22 +963,13 @@ async fn open_shell(
     let warning = maybe_save_password(state, &resolved, req);
     let failed = |text: String| CmdError::new("CHANNEL_FAILED", with_warning(text, &warning));
 
-    let channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| failed(format!("세션 채널을 열 수 없습니다: {e}")))?;
-    channel
-        .request_pty(true, "xterm-256color", cols.max(2), rows.max(2), 0, 0, &[])
-        .await
-        .map_err(|e| failed(format!("PTY 요청 실패: {e}")))?;
+    let channel = handle.channel_open_session().await.map_err(|e| failed(format!("세션 채널을 열 수 없습니다: {e}")))?;
+    channel.request_pty(true, "xterm-256color", cols.max(2), rows.max(2), 0, 0, &[]).await.map_err(|e| failed(format!("PTY 요청 실패: {e}")))?;
     if resolved.charset == Charset::Utf8 {
         let _ = channel.set_env(false, "LANG", "en_US.UTF-8").await; // most sshd ignore unless AcceptEnv
     }
     let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
-    channel
-        .request_shell(true)
-        .await
-        .map_err(|e| failed(format!("셸 실행 실패: {e}")))?;
+    channel.request_shell(true).await.map_err(|e| failed(format!("셸 실행 실패: {e}")))?;
 
     let charset = resolved.charset;
     let result = OpenResult { host: resolved.host, port: resolved.port, username: resolved.username, encoding: charset.id(), warning };
@@ -1077,7 +1060,7 @@ fn pump_output(
             show(buf, &flow);
         }
         drop(read); // whatever still comes is thrown away
-        // only remove if this pane id still points at *this* connection
+                    // only remove if this pane id still points at *this* connection
         {
             let mut m = panes.map.lock();
             if m.get(&pid).map(|p| Arc::ptr_eq(&p.handle, &handle)).unwrap_or(false) {
@@ -1092,10 +1075,7 @@ fn pump_output(
 pub async fn write_pane(state: &AppState, pane_id: &str, text: &str) -> CmdResult<()> {
     let pane = state.panes.get(pane_id)?;
     let bytes = { pane.charset.lock().typed(text) };
-    pane.write
-        .data(&bytes[..])
-        .await
-        .map_err(|e| CmdError::new("WRITE_FAILED", format!("전송 실패: {e}")))
+    pane.write.data(&bytes[..]).await.map_err(|e| CmdError::new("WRITE_FAILED", format!("전송 실패: {e}")))
 }
 
 pub fn set_charset(state: &AppState, pane_id: &str, charset: Charset) -> CmdResult<()> {
@@ -1112,10 +1092,7 @@ pub fn drawn(state: &AppState, pane_id: &str, attempt: u32, bytes: usize) {
 
 pub async fn resize_pane(state: &AppState, pane_id: &str, cols: u32, rows: u32) -> CmdResult<()> {
     let pane = state.panes.get(pane_id)?;
-    pane.write
-        .window_change(cols.max(2), rows.max(2), 0, 0)
-        .await
-        .map_err(|e| CmdError::new("WRITE_FAILED", format!("{e}")))
+    pane.write.window_change(cols.max(2), rows.max(2), 0, 0).await.map_err(|e| CmdError::new("WRITE_FAILED", format!("{e}")))
 }
 
 pub async fn close_pane(state: &AppState, pane_id: &str) {
@@ -1154,7 +1131,16 @@ mod tests {
         let gone = resolve(&st, &later).unwrap();
         let w = maybe_save_password(&st, &gone, &later).unwrap_or_default();
         assert!(w.contains(NOT_STORED), "the session was deleted before, and its tab is still open: {w:?}");
-        st.store.save_session(&serde_json::from_value(serde_json::json!({ "id": id, "name": "s", "host": "h", "port": 22, "username": "u", "auth": "password", "group": "", "description": "" })).unwrap(), None, None).unwrap();
+        st.store
+            .save_session(
+                &serde_json::from_value(
+                    serde_json::json!({ "id": id, "name": "s", "host": "h", "port": 22, "username": "u", "auth": "password", "group": "", "description": "" }),
+                )
+                .unwrap(),
+                None,
+                None,
+            )
+            .unwrap();
         storing_passwords_fails(&st);
         told("the disk is full");
     }
@@ -1295,7 +1281,8 @@ mod flow_tests {
 
     impl Screen {
         async fn open(st: &Arc<AppState>, server: &TestServer, attempt: u32, encoding: &str) -> Self {
-            let req = serde_json::json!({ "host": "127.0.0.1", "port": server.port, "username": "u", "auth": "password", "password": "p", "encoding": encoding });
+            let req =
+                serde_json::json!({ "host": "127.0.0.1", "port": server.port, "username": "u", "auth": "password", "password": "p", "encoding": encoding });
             let shown = Arc::new(PMutex::new(Vec::new()));
             let messages = Arc::new(AtomicUsize::new(0));
             let (out, count, prompts) = (shown.clone(), messages.clone(), st.prompts.clone());

@@ -35,15 +35,7 @@ async fn roundtrip(large: bool) {
     *server.seen.files.lock() = Some(world.clone());
     let st = crate::e2e::state();
     let request = serde_json::json!({"host":"127.0.0.1","port":server.port,"username":"u","password":"p","auth":"password"});
-    sftp::open(
-        &st,
-        "test".into(),
-        serde_json::from_value(request).unwrap(),
-        None,
-        user(&st, false),
-    )
-    .await
-    .unwrap();
+    sftp::open(&st, "test".into(), serde_json::from_value(request).unwrap(), None, user(&st, false)).await.unwrap();
 
     let root = st.store.data_dir.clone();
     let into = root.join("받은 파일");
@@ -60,77 +52,36 @@ async fn roundtrip(large: bool) {
         {
             let mut file = std::fs::File::create(&src).unwrap();
             for pos in (0..size).step_by(1 << 20) {
-                file.write_all(&bytes(pos + 1, (size - pos).min(1 << 20)))
-                    .unwrap();
+                file.write_all(&bytes(pos + 1, (size - pos).min(1 << 20))).unwrap();
             }
         }
-        for (direction, path, dir) in [
-            ("upload", src.to_str().unwrap(), "/dst"),
-            ("download", &remote, into.to_str().unwrap()),
-        ] {
+        for (direction, path, dir) in [("upload", src.to_str().unwrap(), "/dst"), ("download", &remote, into.to_str().unwrap())] {
             let t = Instant::now();
             let retry = cfg!(windows) && direction == "download" && size == 1048577;
-            let item = TransferItem {
-                src: path.into(),
-                dest_dir: dir.into(),
-                overwrite: retry,
-            };
+            let item = TransferItem { src: path.into(), dest_dir: dir.into(), overwrite: retry };
             #[cfg(windows)]
             if retry {
                 use std::os::windows::fs::OpenOptionsExt;
                 // A real sharing violation during replacement. The next attempt
                 // must still be able to use exactly the same destination.
                 std::fs::write(&dst, b"original").unwrap();
-                let lock = std::fs::OpenOptions::new()
-                    .read(true)
-                    .share_mode(1)
-                    .open(&dst)
-                    .unwrap();
+                let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&dst).unwrap();
                 let events = Events::default();
-                let overwrite = TransferItem {
-                    src: path.into(),
-                    dest_dir: dir.into(),
-                    overwrite: true,
-                };
-                let failed = sftp::transfer(
-                    &st,
-                    "test".into(),
-                    "locked".into(),
-                    direction.into(),
-                    vec![overwrite],
-                    listen(&events),
-                )
-                .await;
+                let overwrite = TransferItem { src: path.into(), dest_dir: dir.into(), overwrite: true };
+                let failed = sftp::transfer(&st, "test".into(), "locked".into(), direction.into(), vec![overwrite], listen(&events)).await;
                 drop(lock);
                 assert!(failed.is_err());
                 let log = events.lock();
                 assert!(!log.iter().any(|e| e["type"] == "fileDone"), "{log:?}");
-                assert!(
-                    log.iter()
-                        .any(|e| e["type"] == "finished" && e["ok"] == false),
-                    "{log:?}"
-                );
+                assert!(log.iter().any(|e| e["type"] == "finished" && e["ok"] == false), "{log:?}");
                 compare(&dst, b"original");
                 assert_eq!(std::fs::read_dir(&into).unwrap().count(), 2);
             }
             let events = Events::default();
-            sftp::transfer(
-                &st,
-                "test".into(),
-                direction.into(),
-                direction.into(),
-                vec![item],
-                listen(&events),
-            )
-            .await
-            .unwrap();
+            sftp::transfer(&st, "test".into(), direction.into(), direction.into(), vec![item], listen(&events)).await.unwrap();
             let log = events.lock();
             assert!(log.iter().any(|v| v["type"] == "fileDone"), "{log:?}");
-            assert!(
-                log.iter()
-                    .any(|v| v["type"] == "finished" && v["ok"] == true),
-                "{log:?}"
-            );
+            assert!(log.iter().any(|v| v["type"] == "finished" && v["ok"] == true), "{log:?}");
             println!("{direction} {size} bytes: {:?}", t.elapsed());
         }
         let w = world.lock();
@@ -161,19 +112,11 @@ async fn roundtrip(large: bool) {
                 .arg(&dst)
                 .output()
                 .unwrap();
-            assert!(
-                hash.status.success(),
-                "{}",
-                String::from_utf8_lossy(&hash.stderr)
-            );
+            assert!(hash.status.success(), "{}", String::from_utf8_lossy(&hash.stderr));
             println!("{name} SHA256 {}", String::from_utf8_lossy(&hash.stdout));
         }
     }
-    assert!(std::fs::read_dir(&into).unwrap().all(|e| !e
-        .unwrap()
-        .file_name()
-        .to_string_lossy()
-        .ends_with(".tacpart")));
+    assert!(std::fs::read_dir(&into).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tacpart")));
     sftp::close(&st, "test").await;
     drop(st);
     std::fs::remove_dir_all(root).unwrap();

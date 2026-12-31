@@ -82,7 +82,17 @@ impl Handler for Client {
         self.seen.env.lock().push((name.into(), value.into()));
         Ok(())
     }
-    async fn pty_request(&mut self, id: ChannelId, _: &str, _: u32, _: u32, _: u32, _: u32, _: &[(russh::Pty, u32)], s: &mut Session) -> Result<(), Self::Error> {
+    async fn pty_request(
+        &mut self,
+        id: ChannelId,
+        _: &str,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: &[(russh::Pty, u32)],
+        s: &mut Session,
+    ) -> Result<(), Self::Error> {
         s.channel_success(id)
     }
     /// No commands here: whether a file has an access control list, nobody can tell. Said at once, or TAC waits for 20 s.

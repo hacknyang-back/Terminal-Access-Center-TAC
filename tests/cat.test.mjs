@@ -143,6 +143,30 @@ test("it says nothing, takes no click, and is on for people who had TAC before",
   await v.unmount();
 });
 
+test("visibility and motion preference changes stop and resume a single timer", async () => {
+  const motion = new window.EventTarget();
+  window.matchMedia = () => motion;
+  const v = await show();
+  try {
+    for (const hidden of [true, false]) {
+      Object.defineProperty(document, "hidden", { value: hidden, configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      assert.equal(timers.size, hidden ? 0 : 1);
+    }
+    for (const reduced of [true, false]) {
+      motion.matches = reduced;
+      motion.dispatchEvent(new Event("change"));
+      assert.equal(timers.size, reduced ? 0 : 1);
+    }
+    await v.unmount();
+    motion.dispatchEvent(new Event("change"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(timers.size, 0);
+  } finally {
+    delete document.hidden;
+  }
+});
+
 test("Windows asks for less movement: it only sits", async () => {
   window.matchMedia = (q) => ({ matches: q === "(prefers-reduced-motion: reduce)" });
   const v = await show();

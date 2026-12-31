@@ -64,7 +64,32 @@ test("sidebar dragging leaves terminal options alone and defers layout to Resize
   }
 });
 
-test("restoring hidden terminals and cycling 30 tabs keeps a bounded number of GPU renderers", () => {
+test("quick switches do not create a GPU context or resize a PTY with its opening dimensions", async () => {
+  const { p } = pane();
+  document.body.append(p.el);
+  let width = 700;
+  Object.defineProperties(p.el, { clientWidth: { get: () => width }, clientHeight: { value: 480 } });
+  try {
+    p.fit.fit = () => p.term.resizeTo(100, 32);
+    await p.connect();
+    assert.equal(calls("ssh_open")[0].cols, 100);
+    assert.equal(!!p.webgl, false);
+    width = 0;
+    p.refit();
+    await tick(180);
+    assert.equal(!!p.webgl, false);
+    assert.equal(calls("ssh_resize").length, 0);
+    width = 720;
+    p.refit();
+    p.dispose();
+    await tick(180);
+    assert.equal(!!p.webgl, false);
+  } finally {
+    p.dispose();
+  }
+});
+
+test("restoring hidden terminals and cycling 30 tabs keeps a bounded number of GPU renderers", async () => {
   const tabs = Array.from({ length: 30 }, () => pane().p);
   let active = -1;
   try {
@@ -82,6 +107,7 @@ test("restoring hidden terminals and cycling 30 tabs keeps a bounded number of G
       active = i;
       old?.refit();
       tabs[i].refit();
+      await tick(160);
       assert.ok(tabs[i].webgl);
       assert.ok(tabs.filter((p) => p.webgl).length <= 5);
     }
@@ -90,6 +116,7 @@ test("restoring hidden terminals and cycling 30 tabs keeps a bounded number of G
     updateSettings({ gpuRenderer: false });
     assert.ok(tabs.every((p) => !p.webgl));
     updateSettings({ gpuRenderer: true });
+    await tick(160);
     assert.equal(tabs.filter((p) => p.webgl).length, 1);
   } finally {
     tabs.forEach((p) => p.dispose());

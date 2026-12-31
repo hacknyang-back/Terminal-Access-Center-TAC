@@ -96,6 +96,7 @@ export class PaneController {
   readonly search = new SearchAddon();
   private webgl: WebglAddon | null = null;
   private rendererFailed = false;
+  private rendererTimer: number | undefined;
   private hooks: PaneHooks;
   private disposed = false;
   private selected = false;
@@ -233,11 +234,11 @@ export class PaneController {
 
   attach(host: HTMLElement) {
     if (this.el.parentElement !== host) host.appendChild(this.el);
-    requestAnimationFrame(() => this.refit());
+    // ResizeObserver fits the new host. connect() also measures before opening the PTY.
   }
 
   focus() {
-    if (!this.disposed) this.term.focus();
+    if (!this.disposed && document.activeElement !== this.term.textarea) this.term.focus();
   }
 
   // A modal can borrow focus without changing the selected pane. A tab/split
@@ -252,9 +253,19 @@ export class PaneController {
     updateSettings({ fontSize: Math.min(40, Math.max(7, getSettings().fontSize + delta)) });
   }
 
+  private visible() {
+    return this.el.isConnected && this.el.clientWidth >= 20 && this.el.clientHeight >= 20;
+  }
+
+  private cancelRenderer() {
+    window.clearTimeout(this.rendererTimer);
+    this.rendererTimer = undefined;
+  }
+
   refit() {
     if (this.disposed) return;
-    if (!this.el.isConnected || this.el.clientWidth < 20 || this.el.clientHeight < 20) {
+    if (!this.visible()) {
+      this.cancelRenderer();
       if (this.webgl && !warmRenderers.has(this)) {
         warmRenderers.add(this);
         if (warmRenderers.size > maxHiddenRenderers) warmRenderers.values().next().value?.releaseRenderer();
@@ -262,7 +273,16 @@ export class PaneController {
       return;
     }
     warmRenderers.delete(this);
-    if (!this.webgl && !this.rendererFailed && getSettings().gpuRenderer) this.enableRenderer();
+    // xterm's DOM renderer is interactive immediately. Avoid building and tearing
+    // down a GPU context for every tab crossed in a burst of switches.
+    if (!this.webgl && !this.rendererFailed && getSettings().gpuRenderer && this.rendererTimer === undefined) {
+      this.rendererTimer = window.setTimeout(() => {
+        this.rendererTimer = undefined;
+        if (this.disposed || !this.visible() || !getSettings().gpuRenderer) return;
+        this.enableRenderer();
+        this.refit(); // GPU cell metrics can differ from the DOM renderer's.
+      }, 120);
+    }
     try {
       this.fit.fit();
     } catch {
@@ -286,6 +306,7 @@ export class PaneController {
   }
 
   private releaseRenderer() {
+    this.cancelRenderer();
     warmRenderers.delete(this);
     const w = this.webgl;
     this.webgl = null;
@@ -420,6 +441,7 @@ export class PaneController {
     this.lastSize = { cols, rows };
     this.hooks.onChange(); // the status bar shows the size
     window.clearTimeout(this.resizeTimer);
+    if (this.status !== "connected") return; // connect compares the final size with the initial PTY
     this.resizeTimer = window.setTimeout(() => {
       if (this.status === "connected") api.sshResize(this.id, cols, rows).catch(() => {});
     }, 60);
@@ -516,7 +538,7 @@ export class PaneController {
       // (but never steal it from another pane the user is already typing in)
       const ae = document.activeElement;
       const free = !ae || ae === document.body || this.el.contains(ae);
-      if (this.selected && free && this.el.offsetParent !== null && !document.querySelector(".modal-back")) this.term.focus();
+      if (this.selected && free && this.el.offsetParent !== null && !document.querySelector(".modal-back")) this.focus();
     } catch (e) {
       if (seq !== this.connectSeq) return;
       const code = errCode(e);
@@ -586,6 +608,7 @@ export class PaneController {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this.cancelRenderer();
     warmRenderers.delete(this);
     this.select(false);
     this.connectSeq++;

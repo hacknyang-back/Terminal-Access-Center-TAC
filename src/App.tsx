@@ -72,6 +72,18 @@ function saveNode(n: LayoutNode): SavedNode | null {
 
 // ---------------------------------------------------------------- app
 
+function revealTab(bar: HTMLElement) {
+  const tab = bar.querySelector<HTMLElement>(".tab.active");
+  if (!tab) return;
+  if (bar.clientWidth) {
+    if (bar.scrollWidth <= bar.clientWidth) return;
+    const area = bar.getBoundingClientRect();
+    const rect = tab.getBoundingClientRect();
+    if (rect.left >= area.left && rect.right <= area.right) return;
+  }
+  tab.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+}
+
 export function App() {
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [settings, setSettings] = useState<Settings>(getSettings());
@@ -112,12 +124,16 @@ export function App() {
   useLayoutEffect(() => {
     const bar = tabBar.current;
     if (!bar || !activeId || dragTab) return;
-    const reveal = () => bar.querySelector(".tab.active")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-    reveal();
-    const observer = new ResizeObserver(reveal);
+    revealTab(bar);
+  }, [activeId, dragTab, lecture]);
+
+  useLayoutEffect(() => {
+    const bar = tabBar.current;
+    if (!bar || dragTab) return;
+    const observer = new ResizeObserver(() => revealTab(bar));
     observer.observe(bar);
     return () => observer.disconnect();
-  }, [activeId, dragTab, lecture]);
+  }, [dragTab, lecture]);
 
   const reload = useCallback(async () => {
     try {
@@ -183,7 +199,7 @@ export function App() {
       requestAnimationFrame(() => {
         if (autoConnect) p.connect();
         else p.idleHint();
-        p.focus();
+        if (activeRef.current === tab.id) p.focus();
       });
       return tab;
     },
@@ -302,7 +318,7 @@ export function App() {
       setTabs((ts) => ts.map((t) => (t.id === tab.id ? { ...tab, root, activePane: p.id } : t)));
       requestAnimationFrame(() => {
         p.connect();
-        p.focus();
+        if (activeRef.current === tab.id && tabsRef.current.some((t) => t.kind === "term" && t.activePane === p.id)) p.focus();
       });
     },
     [newPane],
@@ -324,8 +340,7 @@ export function App() {
     const t = tabsRef.current.find((x) => x.id === id);
     if (t?.kind === "term")
       requestAnimationFrame(() => {
-        paneIds(t.root).forEach((pid) => getPane(pid)?.refit());
-        getPane(t.activePane)?.focus();
+        if (activeRef.current === id) getPane(t.activePane)?.focus();
       });
   }, []);
 
@@ -573,15 +588,13 @@ export function App() {
     const off = onSettings(setSettings);
     let stopped = false;
     (async () => {
-      const [i, s, list] = await Promise.all([api.appInfo(), loadSettings(), reload()]);
+      const [i, s, list, recent] = await Promise.all([api.appInfo(), loadSettings(), reload(), api.settingsGet("recent").catch(() => null)]);
       if (stopped) return;
       setHome(i.home);
       setInfo(i);
       setSettings(s);
       try {
-        const r = await api.settingsGet("recent");
-        if (stopped) return;
-        if (r) setRecent(JSON.parse(r));
+        if (recent) setRecent(JSON.parse(recent));
       } catch {
         /* none yet */
       }

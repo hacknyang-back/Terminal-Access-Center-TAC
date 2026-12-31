@@ -158,6 +158,10 @@ kbd {
   height: 38px;
   background: url("/cat.webp") 0 0 / 304px auto no-repeat;
 }
+.cat-layer > .cat:first-child {
+  /* Moving the sprite should not repaint the toolbar behind it. */
+  will-change: transform;
+}
 .cat-z {
   position: absolute;
   left: 30px;

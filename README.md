@@ -89,11 +89,12 @@ Portable: `src-tauri\target\release\tac.exe`를 폴더에 복사하고 같은 �
 ## 테스트
 ```powershell
 npm test                                     # 화면 쪽 시험 (jsdom, 실제 소스 + 가짜 코어)
+node tests/response.mjs                      # Windows Edge 격리 프로필에서 모의 에코 지연 측정
 cd src-tauri
-cargo test                                   # 단위 테스트
-$env:TAC_E2E=1; cargo test e2e -- --nocapture --test-threads=1   # 실제 SSH 서버 대상 (환경 변수는 src\e2e.rs 참고)
+cargo test --locked                          # 단위 테스트와 격리된 루프백 SSH·SFTP 시험
+$env:TAC_E2E=1; cargo test --locked e2e -- --include-ignored --nocapture --test-threads=1   # 폐기 가능한 OpenSSH 시험 환경 전용 (src\e2e.rs 참고)
 ```
-실제 SSH 서버로 하는 시험은 `main`에 올릴 때마다 GitHub Actions가 일회용 Ubuntu에서 모두 돌립니다(`tests/sshd.sh`, `.github/workflows/linux-tests.yml`).
+기본 실행에서는 전용 환경과 대용량 파일이 필요한 시험을 `ignored`로 표시합니다. 실제 SSH 서버로 하는 시험은 `main`에 올릴 때마다 GitHub Actions가 일회용 Ubuntu에서 모두 돌립니다(`tests/sshd.sh`, `.github/workflows/linux-tests.yml`).
 
 ## 구조
 ```

@@ -94,7 +94,7 @@
 
 | 할 일 | 나와야 하는 결과 |
 |---|---|
-| `$env:TAC_E2E=1; cargo test e2e -- --nocapture --test-threads=1 --skip e2e_05` (VM 대상, 환경 변수는 `src/e2e.rs` 위쪽) | 모두 ok. e2e_05는 `kill` 명령이 필요해 Windows에서는 뺀다. e2e_15는 Linux에서만 돈다. e2e_22와 e2e_28은 해당 환경 변수가 없으면 건너뛰고, e2e_25~30은 Linux에서만 돈다. Linux에서는 GitHub Actions가 모두 돌린다 |
+| `$env:TAC_E2E=1; cargo test --locked e2e -- --include-ignored --nocapture --test-threads=1 --skip e2e_05` (VM 대상, 환경 변수는 `src/e2e.rs` 위쪽) | 모두 ok. e2e_05는 `kill` 명령이 필요해 Windows에서는 뺀다. e2e_15는 Linux에서만 돈다. e2e_22는 TAC_E2E_NOSETSTAT_PORT가 필요하다. e2e_25~30은 Unix 전용이며 e2e_28은 TAC_E2E_NOCOPY_PORT가 필요하다. Linux에서는 GitHub Actions가 모두 돌린다 |
 
 ## 2. 업데이트와 데이터
 

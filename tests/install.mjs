@@ -1,6 +1,6 @@
 // Installs, updates and removes TAC on a Windows that nobody needs afterwards, and looks at what is there each time.
 //
-//   node tests/install.mjs --old before\setup.exe --new new\setup.exe --version 1.7.0 --added tac-2.ico
+//   node tests/install.mjs --old before\setup.exe --new new\setup.exe --version 1.7.1
 //
 // `--added`: the files that this version installs and the old one did not. Nothing else may be new, and nothing missing.
 // The old version saves the sessions, as it did on the PCs of people who used it. The new one has to find all of them
@@ -14,7 +14,7 @@ import { invoke, openWindow, page, sleep, until } from "./window.mjs";
 
 const arg = (name) => process.argv[process.argv.indexOf(name) + 1];
 const [older, newer, version] = [path.resolve(arg("--old")), path.resolve(arg("--new")), arg("--version")];
-const added = arg("--added").split(",");
+const added = process.argv.includes("--added") ? arg("--added").split(",") : [];
 const APP = path.join(process.env.LOCALAPPDATA, "HackNyang TAC");
 const DATA = path.join(process.env.APPDATA, "HackNyang", "TAC");
 const KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\HackNyang TAC";

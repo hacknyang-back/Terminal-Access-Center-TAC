@@ -1,6 +1,6 @@
 [package]
 name = "tac"
-version = "1.7.0"
+version = "1.7.1"
 description = "HackNyang TAC - Terminal Access Center"
 license = "Apache-2.0"
 edition = "2021"

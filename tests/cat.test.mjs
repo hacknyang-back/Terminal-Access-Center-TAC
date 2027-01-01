@@ -277,7 +277,7 @@ test("it draws with timers only, stays inside the toolbar, and the toolbar is as
 test("lecture mode and the setting take it away with its timer; the other settings stay as they were", async () => {
   const saved = { theme: "white", fontSize: 17, sidebarVisible: false, restoreWorkspace: false };
   core.handlers = {
-    app_info: () => ({ version: "1.7.0", portable: false, secretsSupported: true, platform: "windows", home: "C:/x" }),
+    app_info: () => ({ version: "1.7.1", portable: false, secretsSupported: true, platform: "windows", home: "C:/x" }),
     settings_get: ({ key }) => (key === "ui" ? JSON.stringify(saved) : null),
     sessions_list: () => ({ sessions: [], groups: [] }),
     ssh_open: ({ req }) => ({ host: req.host, port: 22, username: "u" }),

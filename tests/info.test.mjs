@@ -17,7 +17,7 @@ beforeEach(() => {
 const read = (p) => readFileSync(new URL("../" + p, import.meta.url), "utf8");
 const settle = (ms = 5) => act(() => tick(ms));
 const byText = (host, sel, text) => [...host.querySelectorAll(sel)].find((e) => e.textContent.includes(text));
-const info = { version: "1.7.0", portable: false, secretsSupported: true, platform: "windows", home: "C:/x" };
+const info = { version: "1.7.1", portable: false, secretsSupported: true, platform: "windows", home: "C:/x" };
 const session = (id) => ({ id, name: id, host: `10.0.0.${id.length}`, port: 22, username: "u", auth: "password", group: "", description: "", hasPassword: false, hasPassphrase: false });
 
 // ---------------------------------------------------------------- what it says is true

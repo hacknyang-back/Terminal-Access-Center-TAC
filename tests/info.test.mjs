@@ -17,7 +17,7 @@ beforeEach(() => {
 const read = (p) => readFileSync(new URL("../" + p, import.meta.url), "utf8");
 const settle = (ms = 5) => act(() => tick(ms));
 const byText = (host, sel, text) => [...host.querySelectorAll(sel)].find((e) => e.textContent.includes(text));
-const info = { version: "1.7.1", portable: false, secretsSupported: true, platform: "windows", home: "C:/x" };
+const info = { version: JSON.parse(read("package.json")).version, portable: false, secretsSupported: true, platform: "windows", home: "C:/x" };
 const session = (id) => ({ id, name: id, host: `10.0.0.${id.length}`, port: 22, username: "u", auth: "password", group: "", description: "", hasPassword: false, hasPassphrase: false });
 
 // ---------------------------------------------------------------- what it says is true
@@ -128,8 +128,8 @@ test("four tabs, each with its own text; the address is text with a copy button,
   const tabs = [...v.host.querySelectorAll('[role="tab"]')].map((t) => t.textContent);
   assert.deepEqual(tabs, ["정보", "단축키", "기능", "믿을 수 있는 이유"]);
   const pane = () => v.host.querySelector(".info-pane").textContent;
-  assert.match(pane(), /1\.7\.0/);
-  assert.match(pane(), /이번에 바뀐 점/);
+  assert.equal(v.host.querySelector(".info-pane > div").textContent.trim(), `HackNyang TAC ${info.version}`);
+  assert.equal(v.host.querySelector(".info-pane h4").textContent, `이번에 바뀐 점 (v${info.version})`);
   assert.ok(pane().includes(help.REPO_URL));
   assert.equal(v.host.querySelectorAll("a").length, 0, "a link would load that page into this window");
   await click(byText(v.host, "button", "복사"));

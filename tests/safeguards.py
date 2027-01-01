@@ -31,7 +31,7 @@ SAFEGUARDS = [
     ("R1", "올리는 동안 원본이 바뀌었는지 확인", SFTP, "if looks(src, j).await? == before && sent.size == before.0 && (sent.size > 0 || j.size == 0 || pass > 0) {", "if true {", RUST),
     ("R1", "저장하는 중인 파일의 앞부분을 전체로 치지 않음(올리기)", SFTP, "if more && only_grew(sent.size, before.0, j.size) {", "if more { return Ok(sent); }\n            if more {", RUST),
     ("R1", "읽는 동안 짧아진 파일을 전체로 치지 않음(올리기)", SFTP, " && sent.size >= before.0 {", " {", RUST),
-    ("R1", "읽는 동안 짧아진 파일을 전체로 치지 않음(내려받기)", SFTP, "last = Some(got).filter(|_| !short);", "last = Some(got);", RUST),
+    ("R1", "읽는 동안 짧아진 파일을 전체로 치지 않음(내려받기)", SFTP, "last = (!short).then_some(got);", "last = Some(got);", RUST),
     ("R1", "목록을 만들 때보다 짧은 앞부분을 전체로 치지 않음(내려받기)", SFTP, "now > l.size) && !only_grew(l.size, 0, j.size)", "now > l.size) && l.size == 0", RUST),
     ("R1", "서버에 다 올라갔는지 크기를 확인", SFTP, "there.filter(|there| *there < sent.size)", "there.filter(|_| false)", RUST),
     ("R1", "크기를 답하지 않으면 이름으로 다시 물음", SFTP, "        if there.is_none() {\n", "        if false {\n", RUST),
@@ -73,7 +73,8 @@ SAFEGUARDS = [
     ("R12", "냥이: 쉬다가 바로 만세를 부르지 않음", ROAM, "this.life(this.back())", "this.life(this.errand())", PAGE),
     ("R12", "냥이: 다른 창이 앞이면 멈춤", "src/CatLayer.tsx", " || !document.hasFocus()", "", PAGE),
     ("R12", "냥이: 자리가 없으면 멈춤", "src/CatLayer.tsx", " || el.hidden", "", PAGE),
-    ("R12", "냥이: 움직임 줄이기 설정이면 앉음", "src/CatLayer.tsx", " || calm()", "", PAGE),
+    ("R12", "냥이: 움직임 줄이기 설정이면 앉음", "src/CatLayer.tsx", " || motion?.matches", "", PAGE),
+    ("R12", "냥이: 숨겨진 창이면 멈춤", "src/CatLayer.tsx", " || document.hidden", "", PAGE),
     ("R12", "냥이: 없어질 때 타이머를 지움", "src/CatLayer.tsx", "      cat.end();\n", "", PAGE),
     ("R12", "냥이: 설정에서 끔", "src/App.tsx", "{settings.cat && <CatLayer", "{<CatLayer", PAGE),
 ]  # fmt: skip

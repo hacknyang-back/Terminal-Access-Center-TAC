@@ -1,6 +1,6 @@
 //! End-to-end tests against a REAL sshd. Not mocks.
 //!
-//! Run:  TAC_E2E=1 cargo test e2e -- --nocapture --test-threads=1
+//! Run:  TAC_E2E=1 cargo test e2e -- --include-ignored --nocapture --test-threads=1
 //! Env:  TAC_E2E_HOST (127.0.0.1) TAC_E2E_PORT (2222) TAC_E2E_USER (tacuser) TAC_E2E_PASS
 //!       TAC_E2E_KEYS  dir with id_plain / id_enc (passphrase "keypass123") / id_rsa, all authorised; for e2e_33 also
 //!       id_putty.ppk and id_putty_enc.ppk (the same passphrase)
@@ -26,6 +26,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
 
+mod loopback;
+
 fn enabled() -> bool {
     std::env::var("TAC_E2E").is_ok()
 }
@@ -33,7 +35,11 @@ fn env(k: &str, d: &str) -> String {
     std::env::var(k).unwrap_or_else(|_| d.to_string())
 }
 fn host() -> String {
-    env("TAC_E2E_HOST", "127.0.0.1")
+    if enabled() {
+        env("TAC_E2E_HOST", "127.0.0.1")
+    } else {
+        "127.0.0.1".into()
+    }
 }
 fn port() -> u16 {
     env("TAC_E2E_PORT", "2222").parse().unwrap()
@@ -78,6 +84,19 @@ fn req_pw(pw: Option<&str>) -> ConnectRequest {
         allow_network_key: false,
     }
 }
+
+// The external suite keeps its real sshd semantics. In the default suite each
+// test owns a separate loopback endpoint, key and in-memory filesystem.
+async fn endpoint() -> (Option<crate::testserver::TestServer>, ConnectRequest) {
+    if enabled() {
+        return (None, req_pw(Some(&pass())));
+    }
+    let server = crate::testserver::start(0).await;
+    *server.seen.files.lock() = Some(crate::chaos::roundtrip::empty_world());
+    let request = loopback::local(server.port);
+    (Some(server), request)
+}
+
 fn req_key(name: &str, passphrase: Option<&str>) -> ConnectRequest {
     ConnectRequest {
         auth: Some("key".into()),
@@ -125,7 +144,8 @@ impl Sink {
                     });
                 }
                 if v["type"] == "question" {
-                    questions.answer(v["requestId"].as_str().unwrap(), "replace".into()); // "go ahead" for every topic
+                    questions.answer(v["requestId"].as_str().unwrap(), "replace".into());
+                    // "go ahead" for every topic
                 }
                 events.lock().push(v);
             }
@@ -156,7 +176,7 @@ impl Sink {
 
 async fn open(st: &Arc<AppState>, id: &str, req: ConnectRequest, cols: u32, rows: u32) -> (Result<ssh::OpenResult, ssh::CmdError>, Sink) {
     let sink = Sink::default();
-    let r = ssh::open_pane(st, id.into(), 0, req, cols, rows, sink.data_channel(st, id), sink.event_channel::<PaneEvent>(st, true)).await;
+    let r = ssh::open_pane(st, id.into(), 0, req, (cols, rows), sink.data_channel(st, id), sink.event_channel::<PaneEvent>(st, true)).await;
     (r, sink)
 }
 
@@ -165,10 +185,9 @@ async fn send(st: &Arc<AppState>, id: &str, s: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_01_password_pty_utf8_resize_exit() {
-    if !enabled() {
-        return;
-    }
+    assert!(enabled(), "set TAC_E2E only with the isolated OpenSSH fixture");
     let st = state();
     let t0 = Instant::now();
     let (r, sink) = open(&st, "p1", req_pw(Some(&pass())), 100, 30).await;
@@ -224,29 +243,29 @@ async fn e2e_01_password_pty_utf8_resize_exit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_02_auth_failures() {
-    if !enabled() {
-        return;
-    }
+    let (_server, request) = endpoint().await;
     let st = state();
-    let (r, _) = open(&st, "a", req_pw(None), 80, 24).await;
+    let (r, _) = open(&st, "a", ConnectRequest { password: None, ..request.clone() }, 80, 24).await;
     assert_eq!(r.err().unwrap().code, "NEED_PASSWORD");
-    let (r, _) = open(&st, "b", req_pw(Some("wrong-password")), 80, 24).await;
+    let (r, _) = open(&st, "b", ConnectRequest { password: Some("wrong-password".into()), ..request.clone() }, 80, 24).await;
     assert_eq!(r.err().unwrap().code, "AUTH_FAILED");
     // a failed password must not be cached for the next attempt
-    let (r, _) = open(&st, "c", req_pw(None), 80, 24).await;
+    let (r, _) = open(&st, "c", ConnectRequest { password: None, ..request.clone() }, 80, 24).await;
     assert_eq!(r.err().unwrap().code, "NEED_PASSWORD");
     // unreachable port
-    let mut bad = req_pw(Some("x"));
-    bad.port = Some(1);
+    let mut bad = request;
+    let unused = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    bad.host = "127.0.0.1".into();
+    bad.port = Some(unused.local_addr().unwrap().port());
+    drop(unused);
     let (r, _) = open(&st, "d", bad, 80, 24).await;
     assert_eq!(r.err().unwrap().code, "CONNECT_FAILED");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_03_key_auth() {
-    if !enabled() {
-        return;
-    }
+    assert!(enabled(), "set TAC_E2E only with the isolated OpenSSH fixture");
     let st = state();
     for k in ["id_plain", "id_rsa"] {
         let (r, sink) = open(&st, k, req_key(k, None), 80, 24).await;
@@ -275,45 +294,42 @@ async fn e2e_03_key_auth() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_04_host_key_new_reject_and_changed_blocked() {
-    if !enabled() {
-        return;
-    }
+    let (_server, request) = endpoint().await;
     let st = state();
     // user says "no" on first contact
     let sink = Sink::default();
-    let r = ssh::open_pane(&st, "h1".into(), 0, req_pw(Some(&pass())), 80, 24, sink.data_channel(&st, "h1"), sink.event_channel::<PaneEvent>(&st, false)).await;
+    let r = ssh::open_pane(&st, "h1".into(), 0, request.clone(), (80, 24), sink.data_channel(&st, "h1"), sink.event_channel::<PaneEvent>(&st, false)).await;
     assert_eq!(r.err().unwrap().code, "HOSTKEY_REJECTED");
-    assert!(st.store.known_host(&host(), port()).unwrap().is_none(), "rejected key must not be stored");
+    assert!(st.store.known_host(&request.host, request.port.unwrap()).unwrap().is_none(), "rejected key must not be stored");
 
     // accept, then pretend the stored key belongs to a different server
-    let (r, _) = open(&st, "h2", req_pw(Some(&pass())), 80, 24).await;
+    let (r, _) = open(&st, "h2", request.clone(), 80, 24).await;
     r.unwrap();
     ssh::close_pane(&st, "h2").await;
-    let real = st.store.known_host(&host(), port()).unwrap().unwrap();
-    st.store.trust_host(&host(), port(), &real.algorithm, "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap();
+    let real = st.store.known_host(&request.host, request.port.unwrap()).unwrap().unwrap();
+    st.store.trust_host(&request.host, request.port.unwrap(), &real.algorithm, "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap();
 
     let sink = Sink::default();
-    let r = ssh::open_pane(&st, "h3".into(), 0, req_pw(Some(&pass())), 80, 24, sink.data_channel(&st, "h3"), sink.event_channel::<PaneEvent>(&st, false)).await;
+    let r = ssh::open_pane(&st, "h3".into(), 0, request.clone(), (80, 24), sink.data_channel(&st, "h3"), sink.event_channel::<PaneEvent>(&st, false)).await;
     assert_eq!(r.err().unwrap().code, "HOSTKEY_REJECTED");
     let ev = sink.events.lock()[0].clone();
     assert_eq!(ev["status"], "changed");
     assert_eq!(ev["fingerprint"], real.fingerprint);
     // still the fake one: nothing was silently replaced
-    assert_ne!(st.store.known_host(&host(), port()).unwrap().unwrap().fingerprint, real.fingerprint);
+    assert_ne!(st.store.known_host(&request.host, request.port.unwrap()).unwrap().unwrap().fingerprint, real.fingerprint);
 
     // known + matching key: no prompt at all
-    st.store.trust_host(&host(), port(), &real.algorithm, &real.fingerprint).unwrap();
+    st.store.trust_host(&request.host, request.port.unwrap(), &real.algorithm, &real.fingerprint).unwrap();
     let sink = Sink::default();
-    let r = ssh::open_pane(&st, "h4".into(), 0, req_pw(Some(&pass())), 80, 24, sink.data_channel(&st, "h4"), sink.event_channel::<PaneEvent>(&st, false)).await;
+    let r = ssh::open_pane(&st, "h4".into(), 0, request.clone(), (80, 24), sink.data_channel(&st, "h4"), sink.event_channel::<PaneEvent>(&st, false)).await;
     r.unwrap();
     assert!(sink.events.lock().iter().all(|e| e["type"] != "hostKey"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_05_twelve_sessions_one_frozen_one_killed() {
-    if !enabled() {
-        return;
-    }
+    assert!(enabled(), "set TAC_E2E only with the isolated OpenSSH fixture");
     let st = state();
     let mut sinks = vec![];
     let t0 = Instant::now();
@@ -382,10 +398,9 @@ async fn e2e_05_twelve_sessions_one_frozen_one_killed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_06_bulk_output() {
-    if !enabled() {
-        return;
-    }
+    assert!(enabled(), "set TAC_E2E only with the isolated OpenSSH fixture");
     let st = state();
     let (r, sink) = open(&st, "bulk", req_pw(Some(&pass())), 200, 50).await;
     r.unwrap();
@@ -393,7 +408,12 @@ async fn e2e_06_bulk_output() {
     send(&st, "bulk", "head -c 30000000 /dev/zero | base64 -w 180; echo BULK_DONE_$((7*6))\r").await;
     assert!(sink.wait_for("BULK_DONE_42", 120).await, "bulk output stalled");
     let n = sink.out.lock().len();
-    println!("[measure] bulk terminal output: {:.1} MB in {:.2} s = {:.1} MB/s (core only, no rendering)", n as f64 / 1e6, t.elapsed().as_secs_f64(), n as f64 / 1e6 / t.elapsed().as_secs_f64());
+    println!(
+        "[measure] bulk terminal output: {:.1} MB in {:.2} s = {:.1} MB/s (core only, no rendering)",
+        n as f64 / 1e6,
+        t.elapsed().as_secs_f64(),
+        n as f64 / 1e6 / t.elapsed().as_secs_f64()
+    );
     assert!(n > 40_000_000);
 }
 
@@ -402,18 +422,33 @@ fn sha256(path: &str) -> String {
     String::from_utf8_lossy(&o.stdout).split_whitespace().next().unwrap_or("").to_string()
 }
 
-async fn xfer(st: &Arc<AppState>, id: &str, tid: &str, dir: &str, src: &str, dest: &str, overwrite: bool) -> (Result<(), ssh::CmdError>, Vec<serde_json::Value>) {
+async fn xfer(
+    st: &Arc<AppState>,
+    id: &str,
+    tid: &str,
+    dir: &str,
+    src: &str,
+    dest: &str,
+    overwrite: bool,
+) -> (Result<(), ssh::CmdError>, Vec<serde_json::Value>) {
     let sink = Sink::default();
-    let r = sftp::transfer(st, id.into(), tid.into(), dir.into(), vec![TransferItem { src: src.into(), dest_dir: dest.into(), overwrite }], sink.event_channel::<TransferEvent>(st, true)).await;
+    let r = sftp::transfer(
+        st,
+        id.into(),
+        tid.into(),
+        dir.into(),
+        vec![TransferItem { src: src.into(), dest_dir: dest.into(), overwrite }],
+        sink.event_channel::<TransferEvent>(st, true),
+    )
+    .await;
     let ev = sink.events.lock().clone();
     (r, ev)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_07_sftp_full() {
-    if !enabled() {
-        return;
-    }
+    assert!(enabled(), "set TAC_E2E only with the isolated OpenSSH fixture");
     let st = state();
     let sink = Sink::default();
     // terminal first (also trusts the host key and caches the password, like the real flow)
@@ -422,7 +457,9 @@ async fn e2e_07_sftp_full() {
     send(&st, "t", "rm -rf ~/tac_e2e; mkdir -p ~/tac_e2e/한글폴더; cd ~/tac_e2e; echo READY_$((1+1))\r").await;
     assert!(term.wait_for("READY_2", 5).await);
 
-    let o = sftp::open(&st, "f".into(), req_pw(None), Some("~/tac_e2e".into()), sink.event_channel::<PaneEvent>(&st, true)).await.expect("sftp open with cached credentials");
+    let o = sftp::open(&st, "f".into(), req_pw(None), Some("~/tac_e2e".into()), sink.event_channel::<PaneEvent>(&st, true))
+        .await
+        .expect("sftp open with cached credentials");
     let base = format!("{}/tac_e2e", o.home);
     assert_eq!(o.start, base, "starts in the terminal's cwd");
     let o2 = sftp::open(&st, "f2".into(), req_pw(None), Some("/definitely/not/here".into()), sink.event_channel::<PaneEvent>(&st, true)).await.unwrap();
@@ -630,27 +667,25 @@ async fn names(st: &Arc<AppState>, id: &str, dir: &str) -> Vec<String> {
 /// A saved session without a user name (imported from Xshell / OpenSSH) must accept the name typed at connect time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_08_saved_session_without_username() {
-    if !enabled() {
-        return;
-    }
+    let (_server, request) = endpoint().await;
     let st = state();
-    let id = save(&st, "");
-    let mut rq = req_pw(Some(&pass()));
+    let id = save(&st, &request, "");
+    let mut rq = request.clone();
     rq.session_id = Some(id);
     rq.username = String::new();
     let (r, _) = open(&st, "p", rq.clone(), 80, 24).await;
     assert_eq!(r.err().unwrap().code, "NEED_USERNAME");
-    rq.username = user();
+    rq.username = request.username.clone();
     let (r, _) = open(&st, "p", rq, 80, 24).await;
-    assert_eq!(r.expect("typed user name is used").username, user());
+    assert_eq!(r.expect("typed user name is used").username, request.username);
 }
 
-fn save(st: &Arc<AppState>, username: &str) -> String {
+fn save(st: &Arc<AppState>, request: &ConnectRequest, username: &str) -> String {
     let s = crate::store::SessionInput {
         id: None,
         name: "saved".into(),
-        host: host(),
-        port: port(),
+        host: request.host.clone(),
+        port: request.port.unwrap(),
         username: username.into(),
         auth: "password".into(),
         key_path: None,
@@ -666,12 +701,10 @@ fn save(st: &Arc<AppState>, username: &str) -> String {
 /// Deleting a saved session must not break reconnect / duplicate / SFTP in tabs that are still open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_09_tab_outlives_its_deleted_session() {
-    if !enabled() {
-        return;
-    }
+    let (_server, request) = endpoint().await;
     let st = state();
-    let id = save(&st, &user());
-    let mut rq = req_pw(Some(&pass()));
+    let id = save(&st, &request, &request.username);
+    let mut rq = request.clone();
     rq.session_id = Some(id.clone());
     let (r, _) = open(&st, "p", rq.clone(), 80, 24).await;
     r.unwrap();
@@ -685,14 +718,13 @@ async fn e2e_09_tab_outlives_its_deleted_session() {
 /// must never replace the connection of a newer one in the same pane.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_10_close_while_connecting() {
-    if !enabled() {
-        return;
-    }
+    let (_server, request) = endpoint().await;
     let st = state();
-    let (slow, live) = slow_link(Duration::from_millis(800), 50_000_000, 50_000_000).await;
+    let (slow, live) = slow_link_to(request.port.unwrap(), Duration::from_millis(800), 50_000_000, 50_000_000).await;
 
     let st2 = st.clone();
-    let first = tokio::spawn(async move { open(&st2, "p", on_port(req_pw(Some(&pass())), slow), 80, 24).await });
+    let pending = on_port(request.clone(), slow);
+    let first = tokio::spawn(async move { open(&st2, "p", pending, 80, 24).await });
     tokio::time::sleep(Duration::from_millis(200)).await;
     ssh::close_pane(&st, "p").await;
     let t = Instant::now();
@@ -703,19 +735,21 @@ async fn e2e_10_close_while_connecting() {
 
     // reconnect (Ctrl+Shift+R) during a slow attempt
     let st2 = st.clone();
-    let first = tokio::spawn(async move { open(&st2, "q", on_port(req_pw(Some(&pass())), slow), 80, 24).await });
+    let pending = on_port(request.clone(), slow);
+    let first = tokio::spawn(async move { open(&st2, "q", pending, 80, 24).await });
     tokio::time::sleep(Duration::from_millis(200)).await;
     ssh::close_pane(&st, "q").await;
-    let (r, sink) = open(&st, "q", req_pw(Some(&pass())), 80, 24).await;
+    let (r, sink) = open(&st, "q", request.clone(), 80, 24).await;
     r.unwrap();
     assert_eq!(first.await.unwrap().0.err().expect("old attempt is dropped").code, "CANCELLED");
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    send(&st, "q", "echo MINE_$((1+1))\r").await;
+    send(&st, "q", if enabled() { "echo MINE_$((1+1))\r" } else { "MINE_2\r" }).await;
     assert!(sink.wait_for("MINE_2", 5).await, "keystrokes went to the wrong connection");
 
     // same for SFTP
     let st2 = st.clone();
-    let first = tokio::spawn(async move { open_sftp(&st2, "f", on_port(req_pw(Some(&pass())), slow)).await });
+    let pending = on_port(request.clone(), slow);
+    let first = tokio::spawn(async move { open_sftp(&st2, "f", pending).await });
     tokio::time::sleep(Duration::from_millis(200)).await;
     sftp::close(&st, "f").await;
     assert_eq!(first.await.unwrap().err().expect("closed SFTP tab must not come alive").code, "CANCELLED");
@@ -728,12 +762,10 @@ async fn e2e_10_close_while_connecting() {
 /// A dropped server must be reported as NOT_CONNECTED so the SFTP tab offers "reconnect".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_11_sftp_connection_lost() {
-    if !enabled() {
-        return;
-    }
+    let (_server, request) = endpoint().await;
     let st = state();
-    let link = droppable_link().await;
-    let o = open_sftp(&st, "f", on_port(req_pw(Some(&pass())), link.0)).await.unwrap();
+    let link = droppable_link(request.port.unwrap()).await;
+    let o = open_sftp(&st, "f", on_port(request.clone(), link.0)).await.unwrap();
     sftp::list(&st, "f", &o.home).await.unwrap();
     let _ = link.1.send(true);
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -744,7 +776,7 @@ async fn e2e_11_sftp_connection_lost() {
 }
 
 /// Link to sshd that is cut when `true` is sent.
-async fn droppable_link() -> (u16, tokio::sync::watch::Sender<bool>) {
+async fn droppable_link(server_port: u16) -> (u16, tokio::sync::watch::Sender<bool>) {
     let (tx, rx) = tokio::sync::watch::channel(false);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let p = l.local_addr().unwrap().port();
@@ -752,7 +784,7 @@ async fn droppable_link() -> (u16, tokio::sync::watch::Sender<bool>) {
         while let Ok((mut c, _)) = l.accept().await {
             let mut rx = rx.clone();
             tokio::spawn(async move {
-                let mut s = tokio::net::TcpStream::connect((host(), port())).await.unwrap();
+                let mut s = tokio::net::TcpStream::connect((host(), server_port)).await.unwrap();
                 tokio::select! {
                     _ = tokio::io::copy_bidirectional(&mut c, &mut s) => {}
                     _ = rx.wait_for(|cut| *cut) => {}
@@ -766,11 +798,9 @@ async fn droppable_link() -> (u16, tokio::sync::watch::Sender<bool>) {
 /// Transfers over a slow link (8 Mbps down, 1.2 Mbps up) must finish, not time out after 10 seconds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_12_transfers_over_slow_link() {
-    if !enabled() {
-        return;
-    }
+    let (_server, request) = endpoint().await;
     let st = state();
-    let o = open_sftp(&st, "fast", req_pw(Some(&pass()))).await.unwrap();
+    let o = open_sftp(&st, "fast", request.clone()).await.unwrap();
     let dir = remote_dir(&st, "fast", &o.home).await;
     let l = local_dir();
     let big = l.join("big.bin");
@@ -782,13 +812,13 @@ async fn e2e_12_transfers_over_slow_link() {
     std::fs::create_dir_all(&back).unwrap();
 
     let down = async {
-        let (p, _) = slow_link(Duration::ZERO, 1_000_000, 1_000_000).await;
-        open_sftp(&st, "d", on_port(req_pw(Some(&pass())), p)).await.unwrap();
+        let (p, _) = slow_link_to(request.port.unwrap(), Duration::ZERO, 1_000_000, 1_000_000).await;
+        open_sftp(&st, "d", on_port(request.clone(), p)).await.unwrap();
         xfer(&st, "d", "d", "download", &format!("{dir}/big.bin"), &back.to_string_lossy(), false).await.0
     };
     let up = async {
-        let (p, _) = slow_link(Duration::ZERO, 150_000, 1_000_000).await;
-        open_sftp(&st, "s", on_port(req_pw(Some(&pass())), p)).await.unwrap();
+        let (p, _) = slow_link_to(request.port.unwrap(), Duration::ZERO, 150_000, 1_000_000).await;
+        open_sftp(&st, "s", on_port(request.clone(), p)).await.unwrap();
         xfer(&st, "s", "s", "upload", &small.to_string_lossy(), &dir, false).await.0
     };
     let (d, u) = tokio::join!(down, up);
@@ -804,18 +834,16 @@ async fn e2e_12_transfers_over_slow_link() {
 /// nor when the destination turns out to be a folder.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_13_no_partial_files_left() {
-    if !enabled() {
-        return;
-    }
+    let (_server, request) = endpoint().await;
     let st = state();
-    let o = open_sftp(&st, "a", req_pw(Some(&pass()))).await.unwrap();
+    let o = open_sftp(&st, "a", request.clone()).await.unwrap();
     let dir = remote_dir(&st, "a", &o.home).await;
     let l = local_dir();
     let big = l.join("big.bin");
     std::fs::write(&big, vec![1u8; 60_000_000]).unwrap();
 
-    let (p, _) = slow_link(Duration::ZERO, 5_000_000, 5_000_000).await;
-    open_sftp(&st, "b", on_port(req_pw(Some(&pass())), p)).await.unwrap();
+    let (p, _) = slow_link_to(request.port.unwrap(), Duration::ZERO, 5_000_000, 5_000_000).await;
+    open_sftp(&st, "b", on_port(request.clone(), p)).await.unwrap();
     let (st2, dir2, big2) = (st.clone(), dir.clone(), big.to_string_lossy().to_string());
     let up = tokio::spawn(async move { xfer(&st2, "b", "t", "upload", &big2, &dir2, false).await });
     tokio::time::sleep(Duration::from_millis(1000)).await;
@@ -826,8 +854,8 @@ async fn e2e_13_no_partial_files_left() {
     let left = names(&st, "a", &dir).await;
 
     // the app quits during an upload
-    let (p, _) = slow_link(Duration::ZERO, 5_000_000, 5_000_000).await;
-    open_sftp(&st, "c", on_port(req_pw(Some(&pass())), p)).await.unwrap();
+    let (p, _) = slow_link_to(request.port.unwrap(), Duration::ZERO, 5_000_000, 5_000_000).await;
+    open_sftp(&st, "c", on_port(request.clone(), p)).await.unwrap();
     let (st2, dir2, big2) = (st.clone(), dir.clone(), big.to_string_lossy().to_string());
     let up = tokio::spawn(async move { xfer(&st2, "c", "t2", "upload", &big2, &dir2, false).await });
     tokio::time::sleep(Duration::from_millis(1000)).await;
@@ -835,7 +863,7 @@ async fn e2e_13_no_partial_files_left() {
     sftp::close_all(&st).await;
     up.await.unwrap().0.unwrap_err();
     assert_eq!(sftp::running_transfers(&st), 0);
-    open_sftp(&st, "a", req_pw(Some(&pass()))).await.unwrap();
+    open_sftp(&st, "a", request.clone()).await.unwrap();
     assert!(names(&st, "a", &dir).await.is_empty(), "quitting left a partial file");
 
     // a file onto a folder of the same name, both directions
@@ -871,10 +899,9 @@ async fn silent_server_times_out() {
 
 /// A password typed because the stored one stopped working must be used by SFTP / duplicate / reconnect afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_14_remembers_only_what_works() {
-    if !enabled() {
-        return;
-    }
+    assert!(enabled(), "set TAC_E2E only with the isolated OpenSSH fixture");
     let st = state();
     let (r, _) = open(&st, "p", req_pw(Some(&pass())), 80, 24).await;
     r.unwrap();
@@ -906,10 +933,9 @@ async fn e2e_14_remembers_only_what_works() {
 /// One unreadable file or folder must not stop the rest of a folder transfer.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_15_one_bad_file_does_not_stop_the_folder() {
-    if !enabled() {
-        return;
-    }
+    assert!(enabled(), "set TAC_E2E only with the isolated OpenSSH fixture");
     let st = state();
     let (r, term) = open(&st, "t", req_pw(Some(&pass())), 200, 24).await;
     r.unwrap();
@@ -946,19 +972,17 @@ async fn e2e_15_one_bad_file_does_not_stop_the_folder() {
 /// still go away, also when the tab or the app is closed right after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_16_cancel_and_quit_on_a_slow_link() {
-    if !enabled() {
-        return;
-    }
+    let (_server, request) = endpoint().await;
     let st = state();
-    let o = open_sftp(&st, "a", req_pw(Some(&pass()))).await.unwrap();
+    let o = open_sftp(&st, "a", request.clone()).await.unwrap();
     let dir = remote_dir(&st, "a", &o.home).await;
     let l = local_dir();
     let big = l.join("big.bin");
     std::fs::write(&big, vec![1u8; 20_000_000]).unwrap();
     let mut running = Vec::new();
     for id in ["cancelled", "closed", "open1", "open2"] {
-        let (p, _) = slow_link(Duration::ZERO, 150_000, 1_000_000).await;
-        open_sftp(&st, id, on_port(req_pw(Some(&pass())), p)).await.unwrap();
+        let (p, _) = slow_link_to(request.port.unwrap(), Duration::ZERO, 150_000, 1_000_000).await;
+        open_sftp(&st, id, on_port(request.clone(), p)).await.unwrap();
         let sub = format!("{dir}/{id}");
         sftp::mkdir(&st, "a", &sub).await.unwrap();
         let (st2, big2) = (st.clone(), big.to_string_lossy().to_string());
@@ -983,7 +1007,7 @@ async fn e2e_16_cancel_and_quit_on_a_slow_link() {
     assert!(took < Duration::from_secs(3), "cancel took {took:?}");
     assert!(t.elapsed() < Duration::from_secs(28), "tabs were closed one after the other");
     assert!(!sftp::cleaning_up(&st));
-    open_sftp(&st, "a", req_pw(Some(&pass()))).await.unwrap();
+    open_sftp(&st, "a", request.clone()).await.unwrap();
     for id in ["cancelled", "closed", "open1", "open2"] {
         assert!(names(&st, "a", &format!("{dir}/{id}")).await.is_empty(), "{id}: partial file left");
     }
@@ -995,17 +1019,15 @@ async fn e2e_16_cancel_and_quit_on_a_slow_link() {
 /// from another tab.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_17_upload_again_from_another_tab_after_cancel() {
-    if !enabled() {
-        return;
-    }
+    let (_server, request) = endpoint().await;
     let st = state();
-    let o = open_sftp(&st, "a", req_pw(Some(&pass()))).await.unwrap();
+    let o = open_sftp(&st, "a", request.clone()).await.unwrap();
     let dir = remote_dir(&st, "a", &o.home).await;
     let l = local_dir();
     let f = l.join("data.bin");
     std::fs::write(&f, vec![1u8; 20_000_000]).unwrap();
-    let (p, _) = slow_link(Duration::ZERO, 150_000, 1_000_000).await;
-    open_sftp(&st, "slow", on_port(req_pw(Some(&pass())), p)).await.unwrap();
+    let (p, _) = slow_link_to(request.port.unwrap(), Duration::ZERO, 150_000, 1_000_000).await;
+    open_sftp(&st, "slow", on_port(request.clone(), p)).await.unwrap();
     let (st2, dir2, f2) = (st.clone(), dir.clone(), f.to_string_lossy().to_string());
     let first = tokio::spawn(async move { xfer(&st2, "slow", "1", "upload", &f2, &dir2, true).await.0 });
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -1028,7 +1050,18 @@ async fn e2e_17_upload_again_from_another_tab_after_cancel() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_18_link_lost_during_login_keeps_the_password() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    if !enabled() {
+    let (server, request) = endpoint().await;
+    if let Some(server) = server {
+        // The in-process server can interrupt the exchange at the precise
+        // point, independently of the negotiated packet sizes.
+        let st = state();
+        open(&st, "p", request.clone(), 80, 24).await.0.unwrap();
+        let cached = ConnectRequest { password: None, ..request };
+        server.seen.drop_login.store(true, Ordering::SeqCst);
+        let code = open(&st, "p", cached.clone(), 80, 24).await.0.err().unwrap().code;
+        assert!(!server.seen.drop_login.load(Ordering::SeqCst));
+        assert!(matches!(code, "AUTH_FAILED" | "CONNECT_FAILED"), "{code}");
+        open(&st, "p", cached, 80, 24).await.0.expect("use the remembered password after a network loss");
         return;
     }
     // cuts the connection once `limit` bytes were sent to the server
@@ -1036,11 +1069,12 @@ async fn e2e_18_link_lost_during_login_keeps_the_password() {
     let p = l.local_addr().unwrap().port();
     let limit = Arc::new(AtomicUsize::new(usize::MAX));
     let lim = limit.clone();
+    let server_port = request.port.unwrap();
     tokio::spawn(async move {
         while let Ok((mut c, _)) = l.accept().await {
             let limit = lim.load(Ordering::SeqCst);
             tokio::spawn(async move {
-                let s = tokio::net::TcpStream::connect((host(), port())).await.unwrap();
+                let s = tokio::net::TcpStream::connect((host(), server_port)).await.unwrap();
                 let (mut sr, mut sw) = s.into_split();
                 let (mut cr, mut cw) = c.split();
                 let up = async {
@@ -1057,11 +1091,11 @@ async fn e2e_18_link_lost_during_login_keeps_the_password() {
         }
     });
     let st = state();
-    open(&st, "p", on_port(req_pw(Some(&pass())), p), 80, 24).await.0.unwrap();
+    open(&st, "p", on_port(request.clone(), p), 80, 24).await.0.unwrap();
     let mut codes = Vec::new();
     for n in (900..1800).step_by(28) {
         limit.store(n, Ordering::SeqCst);
-        codes.push(open(&st, "p", on_port(req_pw(None), p), 80, 24).await.0.map(|_| "ok").unwrap_or_else(|e| e.code));
+        codes.push(open(&st, "p", on_port(ConnectRequest { password: None, ..request.clone() }, p), 80, 24).await.0.map(|_| "ok").unwrap_or_else(|e| e.code));
     }
     println!("[info] {codes:?}");
     assert!(codes.contains(&"AUTH_FAILED"), "the cut never hit the login: {codes:?}");
@@ -1071,10 +1105,9 @@ async fn e2e_18_link_lost_during_login_keeps_the_password() {
 /// Overwriting a remote file keeps its mode, also through a symlink (which stays a symlink), and the content is
 /// never readable for others while it is on its way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_20_overwrite_keeps_mode_and_link() {
-    if !enabled() {
-        return;
-    }
+    assert!(enabled(), "set TAC_E2E only with the isolated OpenSSH fixture");
     let st = state();
     let (r, term) = open(&st, "t", req_pw(Some(&pass())), 200, 24).await;
     r.unwrap();
@@ -1152,13 +1185,11 @@ async fn e2e_20_overwrite_keeps_mode_and_link() {
 /// If the saved host keys cannot be read, a known server must not be presented as a new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_21_unreadable_host_keys_block_the_connection() {
-    if !enabled() {
-        return;
-    }
+    let (_server, request) = endpoint().await;
     let st = state();
-    open(&st, "p", req_pw(Some(&pass())), 80, 24).await.0.unwrap();
+    open(&st, "p", request.clone(), 80, 24).await.0.unwrap();
     st.store.break_known_hosts();
-    let (r, sink) = open(&st, "q", req_pw(Some(&pass())), 80, 24).await;
+    let (r, sink) = open(&st, "q", request.clone(), 80, 24).await;
     assert!(sink.wait_event("hostKey", 1).await.is_none(), "asked as if the server were new");
     assert_eq!(r.err().unwrap().code, "HOSTKEY_REJECTED");
 }
@@ -1166,11 +1197,10 @@ async fn e2e_21_unreadable_host_keys_block_the_connection() {
 /// Some servers refuse every change of mode (`sftp-server -P setstat,fsetstat`). Overwriting must still work there, and
 /// keep mode and group. (Up to 1.2.1 a new file took the place of the old one, and the group lost its rights.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_22_server_without_setstat() {
-    let Ok(p) = std::env::var("TAC_E2E_NOSETSTAT_PORT") else {
-        println!("[skip] TAC_E2E_NOSETSTAT_PORT is not set");
-        return;
-    };
+    assert!(enabled());
+    let p = std::env::var("TAC_E2E_NOSETSTAT_PORT").expect("requires sshd without setstat");
     let p: u16 = p.parse().unwrap();
     let st = state();
     let (r, term) = open(&st, "t", on_port(req_pw(Some(&pass())), p), 200, 24).await;
@@ -1193,10 +1223,9 @@ async fn e2e_22_server_without_setstat() {
 /// Somebody who can write to the folder swaps the temporary file for a link while the upload runs: the file behind the
 /// link must stay as it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_23_swapped_temporary_file() {
-    if !enabled() {
-        return;
-    }
+    assert!(enabled(), "set TAC_E2E only with the isolated OpenSSH fixture");
     let st = state();
     let (r, term) = open(&st, "t", req_pw(Some(&pass())), 200, 24).await;
     r.unwrap();
@@ -1232,10 +1261,9 @@ fn sh(cmd: &str) -> String {
 /// names of the file. Without a list the file is replaced in one step. In both cases the mode counts that it has at the
 /// end, also if somebody changes the mode while the upload runs. e2e_24 needs `setfacl` on the server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_24_overwrite_keeps_access_control_lists() {
-    if !enabled() {
-        return;
-    }
+    assert!(enabled(), "set TAC_E2E only with the isolated OpenSSH fixture");
     let st = state();
     let mut ports = vec![port()];
     match std::env::var("TAC_E2E_NOCOPY_PORT") {
@@ -1293,6 +1321,7 @@ async fn e2e_24_overwrite_keeps_access_control_lists() {
 
 /// The administrator works in a folder of another user, who swaps folders for links to places that only the
 /// administrator may write to. Returns None if the tests cannot play both roles here.
+#[cfg(unix)]
 async fn two_users(st: &Arc<AppState>) -> Option<(String, String)> {
     let Ok(admin) = std::env::var("TAC_E2E_ADMIN") else {
         println!("[skip] TAC_E2E_ADMIN is not set");
@@ -1327,10 +1356,9 @@ fn keep_swapping(folder: String, link_to: String, stop: Arc<std::sync::atomic::A
 /// Item 2: a folder on the way becomes a link while files are uploaded into it.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_25_folder_swapped_for_a_link_during_upload() {
-    if !enabled() {
-        return;
-    }
+    assert!(enabled(), "set TAC_E2E only with the isolated OpenSSH fixture");
     let st = state();
     let Some((theirs, secret)) = two_users(&st).await else { return };
     let l = local_dir();
@@ -1409,10 +1437,9 @@ async fn e2e_25_folder_swapped_for_a_link_during_upload() {
 /// Deleting a folder of another user must not delete what a link leads to, whenever the link was put there.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_26_folder_swapped_for_a_link_during_delete() {
-    if !enabled() {
-        return;
-    }
+    assert!(enabled(), "set TAC_E2E only with the isolated OpenSSH fixture");
     let st = state();
     let Some((theirs, secret)) = two_users(&st).await else { return };
     let who = env("TAC_E2E_OTHER", "nobody");
@@ -1459,10 +1486,9 @@ async fn e2e_26_folder_swapped_for_a_link_during_delete() {
 /// file that others are reading, and many folders.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_27_everyday_work_in_a_folder_of_the_group() {
-    if !enabled() {
-        return;
-    }
+    assert!(enabled(), "set TAC_E2E only with the isolated OpenSSH fixture");
     let st = state();
     let (r, term) = open(&st, "t", req_pw(Some(&pass())), 200, 24).await;
     r.unwrap();
@@ -1526,11 +1552,10 @@ async fn e2e_27_everyday_work_in_a_folder_of_the_group() {
 /// Somebody replaces the file (`sed -i`, an editor) while TAC writes into it: the upload must not vanish without a word.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_28_file_with_a_list_replaced_during_the_final_write() {
-    let Some(p) = std::env::var("TAC_E2E_NOCOPY_PORT").ok().filter(|_| enabled()) else {
-        println!("[skip] TAC_E2E_NOCOPY_PORT is not set");
-        return;
-    };
+    assert!(enabled());
+    let p = std::env::var("TAC_E2E_NOCOPY_PORT").expect("requires sshd without copy-data");
     let p: u16 = p.parse().unwrap();
     let st = state();
     let (r, term) = open(&st, "t", on_port(req_pw(Some(&pass())), p), 200, 24).await;
@@ -1560,10 +1585,9 @@ async fn e2e_28_file_with_a_list_replaced_during_the_final_write() {
 /// a shell would run if TAC put them into a command.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_29_access_control_lists_in_odd_places() {
-    if !enabled() {
-        return;
-    }
+    assert!(enabled(), "set TAC_E2E only with the isolated OpenSSH fixture");
     let st = state();
     let (r, term) = open(&st, "t", req_pw(Some(&pass())), 200, 24).await;
     r.unwrap();
@@ -1599,10 +1623,9 @@ async fn e2e_29_access_control_lists_in_odd_places() {
 /// that takes files but cannot be listed.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_30_folders_of_others() {
-    if !enabled() {
-        return;
-    }
+    assert!(enabled(), "set TAC_E2E only with the isolated OpenSSH fixture");
     let st = state();
     let Some((theirs, secret)) = two_users(&st).await else { return };
     let base = theirs.trim_end_matches("/theirs").to_string();
@@ -1610,7 +1633,9 @@ async fn e2e_30_folders_of_others() {
     let l = local_dir();
     let src = l.join("f").to_string_lossy().to_string();
     std::fs::write(&src, "from admin").unwrap();
-    sh(&format!("mkdir {base}/mine {theirs}/conf; echo old > {theirs}/conf/f; ln -s {theirs}/conf/f {base}/mine/f; echo precious > {secret}/f; chown -R {who} {theirs}"));
+    sh(&format!(
+        "mkdir {base}/mine {theirs}/conf; echo old > {theirs}/conf/f; ln -s {theirs}/conf/f {base}/mine/f; echo precious > {secret}/f; chown -R {who} {theirs}"
+    ));
     xfer(&st, "root", "1", "upload", &src, &format!("{base}/mine"), true).await.0.unwrap();
     assert_eq!(sh(&format!("cat {theirs}/conf/f")), "from admin");
     sh(&format!("rm -r {theirs}/conf; ln -s {secret} {theirs}/conf; chown -h {who} {theirs}/conf"));
@@ -1629,10 +1654,9 @@ async fn e2e_30_folders_of_others() {
 /// A server whose text is EUC-KR: on its disk the names are EUC-KR, and with them everything that TAC does by name,
 /// also the question about access control lists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_31_a_server_with_euc_kr() {
-    if !enabled() {
-        return;
-    }
+    assert!(enabled(), "set TAC_E2E only with the isolated OpenSSH fixture");
     let st = state();
     let korean = |r| ConnectRequest { encoding: Some("euc-kr".into()), ..r };
     let (r, term) = open(&st, "t", korean(req_pw(Some(&pass()))), 200, 24).await;
@@ -1682,9 +1706,7 @@ async fn e2e_31_a_server_with_euc_kr() {
 /// `yes` in front of a screen that stands still: TAC stops reading, and goes on where it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_32_endless_output_waits_for_the_screen() {
-    if !enabled() {
-        return;
-    }
+    let (_server, request) = endpoint().await;
     let st = state();
     let sink = Sink::default();
     let messages = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1697,7 +1719,7 @@ async fn e2e_32_endless_output_waits_for_the_screen() {
         }
         Ok(())
     });
-    ssh::open_pane(&st, "t".into(), 0, req_pw(Some(&pass())), 80, 24, still, sink.event_channel::<PaneEvent>(&st, true)).await.unwrap();
+    ssh::open_pane(&st, "t".into(), 0, request.clone(), (80, 24), still, sink.event_channel::<PaneEvent>(&st, true)).await.unwrap();
     send(&st, "t", "yes 0123456789\r").await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     let n = sink.out.lock().len();
@@ -1706,9 +1728,9 @@ async fn e2e_32_endless_output_waits_for_the_screen() {
     // every message counts a little more than what is in it
     assert!((512 * 1024..2 * 1024 * 1024).contains(&n), "{n}");
     // the other tabs do not notice
-    let (r, other) = open(&st, "o", req_pw(None), 80, 24).await;
+    let (r, other) = open(&st, "o", ConnectRequest { password: None, ..request.clone() }, 80, 24).await;
     r.unwrap();
-    send(&st, "o", "echo OTHER_$((1+1))\r").await;
+    send(&st, "o", if enabled() { "echo OTHER_$((1+1))\r" } else { "OTHER_2\r" }).await;
     assert!(other.wait_for("OTHER_2", 5).await);
     // the screen goes on, and Ctrl+C gets through
     let mut drawn = 0;
@@ -1737,6 +1759,7 @@ async fn e2e_32_endless_output_waits_for_the_screen() {
     typing.await.unwrap();
     let out = sink.out.lock().clone();
     let lines = out.split(|c| *c == b'\n').filter(|l| l.starts_with(b"0123")).collect::<Vec<_>>();
+    assert!(lines.len() > 1);
     assert!(lines[..lines.len() - 1].iter().all(|l| l == b"0123456789\r"), "something is missing in between");
     ssh::close_pane(&st, "t").await;
     ssh::close_pane(&st, "o").await;
@@ -1747,13 +1770,11 @@ fn drawn_now(sink: &Sink) -> usize {
 
 /// Keys in PuTTY's own format, as `puttygen` writes them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_33_keys_of_putty() {
-    if !enabled() {
-        return;
-    }
+    assert!(enabled(), "set TAC_E2E only with the isolated OpenSSH fixture");
     if !std::path::Path::new(&format!("{}/id_putty.ppk", keys())).exists() {
-        println!("[skip] there is no id_putty.ppk");
-        return;
+        panic!("requires id_putty.ppk");
     }
     let st = state();
     let (r, _) = open(&st, "1", req_key("id_putty.ppk", None), 80, 24).await;
@@ -1771,10 +1792,9 @@ async fn e2e_33_keys_of_putty() {
 
 /// A real server and a whole transfer: names that become the same on this PC, and a link to the top of the server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TAC_E2E and the isolated OpenSSH fixture"]
 async fn e2e_34_same_names_and_a_link_to_the_top() {
-    if !enabled() {
-        return;
-    }
+    assert!(enabled(), "set TAC_E2E only with the isolated OpenSSH fixture");
     let st = state();
     let home = open_sftp(&st, "s", req_pw(Some(&pass()))).await.unwrap().home;
     let d = remote_dir(&st, "s", &home).await;
@@ -1798,7 +1818,11 @@ async fn e2e_34_same_names_and_a_link_to_the_top() {
     // a folder that cannot be made, and a file of the same name after it: both are named
     for p in ["mix/a:b", "mix/a?b"] {
         let p = local.join(p);
-        if p.ends_with("a:b") { std::fs::create_dir_all(&p).unwrap() } else { std::fs::write(&p, "x").unwrap() }
+        if p.ends_with("a:b") {
+            std::fs::create_dir_all(&p).unwrap()
+        } else {
+            std::fs::write(&p, "x").unwrap()
+        }
     }
     std::fs::write(local.join("mix/a\"b"), "x").unwrap();
     xfer(&st, "s", "4", "upload", &path("mix"), &d, false).await.0.unwrap();

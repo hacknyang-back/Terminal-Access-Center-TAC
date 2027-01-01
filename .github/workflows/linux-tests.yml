@@ -66,6 +66,6 @@ jobs:
           sudo TAC_THROWAWAY=1 ../tests/sshd.sh /tmp/tackeys
           exe=$(cargo test --locked --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -n 1)
           sudo env TAC_E2E=1 TAC_E2E_ADMIN=root TAC_E2E_NOSETSTAT_PORT=2223 TAC_E2E_NOCOPY_PORT=2224 LANG=C.UTF-8 \
-            "$exe" e2e --nocapture --test-threads=1 2>&1 | tee /tmp/e2e.log
+            "$exe" e2e --include-ignored --nocapture --test-threads=1 2>&1 | tee /tmp/e2e.log
           # a test that skips itself is not a test that passed
           ! grep -F '[skip]' /tmp/e2e.log

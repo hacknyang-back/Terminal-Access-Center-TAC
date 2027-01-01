@@ -143,6 +143,30 @@ test("it says nothing, takes no click, and is on for people who had TAC before",
   await v.unmount();
 });
 
+test("visibility and motion preference changes stop and resume a single timer", async () => {
+  const motion = new window.EventTarget();
+  window.matchMedia = () => motion;
+  const v = await show();
+  try {
+    for (const hidden of [true, false]) {
+      Object.defineProperty(document, "hidden", { value: hidden, configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      assert.equal(timers.size, hidden ? 0 : 1);
+    }
+    for (const reduced of [true, false]) {
+      motion.matches = reduced;
+      motion.dispatchEvent(new Event("change"));
+      assert.equal(timers.size, reduced ? 0 : 1);
+    }
+    await v.unmount();
+    motion.dispatchEvent(new Event("change"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(timers.size, 0);
+  } finally {
+    delete document.hidden;
+  }
+});
+
 test("Windows asks for less movement: it only sits", async () => {
   window.matchMedia = (q) => ({ matches: q === "(prefers-reduced-motion: reduce)" });
   const v = await show();
@@ -253,7 +277,7 @@ test("it draws with timers only, stays inside the toolbar, and the toolbar is as
 test("lecture mode and the setting take it away with its timer; the other settings stay as they were", async () => {
   const saved = { theme: "white", fontSize: 17, sidebarVisible: false, restoreWorkspace: false };
   core.handlers = {
-    app_info: () => ({ version: "1.7.0", portable: false, secretsSupported: true, platform: "windows", home: "C:/x" }),
+    app_info: () => ({ version: "1.7.1", portable: false, secretsSupported: true, platform: "windows", home: "C:/x" }),
     settings_get: ({ key }) => (key === "ui" ? JSON.stringify(saved) : null),
     sessions_list: () => ({ sessions: [], groups: [] }),
     ssh_open: ({ req }) => ({ host: req.host, port: 22, username: "u" }),
@@ -270,7 +294,8 @@ test("lecture mode and the setting take it away with its timer; the other settin
   const lecture = () => act(async () => document.body.dispatchEvent(new window.KeyboardEvent("keydown", { code: "KeyM", key: "M", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true })));
   await lecture();
   await wait(60);
-  assert.deepEqual([cat(v), timers.size], [null, 0], "lecture mode");
+  // On failure, printing a jsdom element can exhaust the heap walking the React tree.
+  assert.deepEqual([cat(v) === null, timers.size], [true, 0], "lecture mode");
   await lecture();
   await wait(60);
   assert.deepEqual([!!cat(v), timers.size], [true, 1], "back again");
@@ -278,7 +303,7 @@ test("lecture mode and the setting take it away with its timer; the other settin
   const check = [...v.host.querySelectorAll(".modal label")].find((l) => l.textContent.includes("도구 줄에서 돌아다니는 액세스 보기")).querySelector("input");
   assert.equal(check.checked, true);
   await click(check);
-  assert.deepEqual([cat(v), timers.size, getSettings().cat], [null, 0, false], "the setting");
+  assert.deepEqual([cat(v) === null, timers.size, getSettings().cat], [true, 0, false], "the setting");
   await v.unmount();
   updateSettings({ ...defaults });
 });

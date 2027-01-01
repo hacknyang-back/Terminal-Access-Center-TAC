@@ -181,7 +181,11 @@ fn watch() {
         std::thread::sleep(Duration::from_secs(5));
         let (more, alive) = (bytes.load(Ordering::SeqCst) - moved, TICKS.load(Ordering::SeqCst) > ticks);
         println!("IT HANGS: {what} for {:.0} s; {moved} bytes so far, {more} in the last 5 s; the runtime is alive: {alive}", since.elapsed().as_secs_f64());
-        let server = if cfg!(windows) { ("wsl", vec!["-d", "score", "-u", "root", "--exec", "ps", "axfo", "pid,stat,etimes,wchan,args"]) } else { ("ps", vec!["axfo", "pid,stat,etimes,wchan,args"]) };
+        let server = if cfg!(windows) {
+            ("wsl", vec!["-d", "score", "-u", "root", "--exec", "ps", "axfo", "pid,stat,etimes,wchan,args"])
+        } else {
+            ("ps", vec!["axfo", "pid,stat,etimes,wchan,args"])
+        };
         for (cmd, args) in [server, ("netstat", vec!["-an"])] {
             let out = std::process::Command::new(cmd).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
             out.lines().filter(|l| ["sshd", "sftp", "2222"].iter().any(|w| l.contains(w))).take(60).for_each(|l| println!("  {l}"));
@@ -209,7 +213,8 @@ async fn run(st: &Arc<AppState>, plan: &Plan, s: &Step, phase: u32, said: &Said)
         "server" => format!("{}/{}/{part}", plan.roots.server, s.id),
         _ => format!("{}{sep}{}{sep}{part}", plan.roots.local, s.id),
     };
-    let (from, to, slash) = if s.direction == "upload" { (at("local", "src"), at("server", "dst"), sep) } else { (at("server", "src"), at("local", "dst"), '/') };
+    let (from, to, slash) =
+        if s.direction == "upload" { (at("local", "src"), at("server", "dst"), sep) } else { (at("server", "src"), at("local", "dst"), '/') };
     let items = s.tops.iter().map(|t| TransferItem { src: format!("{from}{slash}{t}"), dest_dir: to.clone(), overwrite: s.overwrite || !first });
     let open = |base: &str, p: &String| locked(&format!("{base}{sep}{}", p.replace('/', std::path::MAIN_SEPARATOR_STR)));
     let _locks: Vec<_> = s.lock.iter().map(|p| open(&from, p)).chain(s.lock_target.iter().map(|p| open(&to, p))).collect();
@@ -269,8 +274,9 @@ async fn run(st: &Arc<AppState>, plan: &Plan, s: &Step, phase: u32, said: &Said)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a TAC_SCORE transfer plan and isolated server"]
 async fn score_drive() {
-    let Ok(plan) = std::env::var("TAC_SCORE") else { return };
+    let plan = std::env::var("TAC_SCORE").expect("run through tests/score/run.py");
     let plan: Plan = serde_json::from_slice(&std::fs::read(plan).unwrap()).unwrap();
     let file = std::fs::OpenOptions::new().create(true).append(true).open(env("TAC_SCORE_SAID", "said.jsonl")).unwrap();
     let said = Said(Arc::new(parking_lot::Mutex::new(file)));

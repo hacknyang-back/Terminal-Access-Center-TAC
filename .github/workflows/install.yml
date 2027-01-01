@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 env:
-  BEFORE: v1.6.0
+  BEFORE: v1.7.0
   OLDER: v1.4.0 # the last one with the old picture
 
 jobs:
@@ -66,7 +66,7 @@ jobs:
         run: ./tests/score/wsl.ps1
 
       - name: Install, update, remove
-        run: node tests/install.mjs --old before/setup.exe --new new/setup.exe --version $env:VERSION --added tac-2.ico
+        run: node tests/install.mjs --old before/setup.exe --new new/setup.exe --version $env:VERSION
 
       - name: The same from an older version
         run: node tests/install.mjs --old older/setup.exe --new new/setup.exe --version $env:VERSION --added "LICENSE.txt,NOTICE.txt,THIRD-PARTY.txt,tac-2.ico"

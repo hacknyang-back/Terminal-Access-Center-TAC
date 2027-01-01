@@ -2,8 +2,6 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import { BOX_STYLE, CELL, RoamingCat, type Places } from "./roamingCat";
 import { catHasToSit, onTransfers } from "./transfers";
 
-const calm = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
-
 /** Lies over the toolbar and lets every click through. `tabId`: the tab in front */
 export function CatLayer({ tabId }: { tabId: string | null }) {
   const layer = useRef<HTMLDivElement>(null);
@@ -19,7 +17,8 @@ export function CatLayer({ tabId }: { tabId: string | null }) {
     const input = quick.querySelector("input")!;
     const gap = bar.querySelector<HTMLElement>(".tb-gap")!;
     const cat = new RoamingCat(el);
-    const still = () => sitRef.current || el.hidden || calm() || !document.hasFocus();
+    const motion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    const still = () => sitRef.current || el.hidden || document.hidden || motion?.matches || !document.hasFocus();
     const measure = (): Places => {
       const free = gap.offsetLeft;
       const typing = input.value !== "" || document.activeElement === input;
@@ -43,12 +42,16 @@ export function CatLayer({ tabId }: { tabId: string | null }) {
     for (const e of ["focus", "blur", "input"]) input.addEventListener(e, fit);
     window.addEventListener("focus", onWindow);
     window.addEventListener("blur", onWindow);
+    document.addEventListener("visibilitychange", onWindow);
+    motion?.addEventListener?.("change", onWindow);
     return () => {
       cat.end();
       watch.disconnect();
       for (const e of ["focus", "blur", "input"]) input.removeEventListener(e, fit);
       window.removeEventListener("focus", onWindow);
       window.removeEventListener("blur", onWindow);
+      document.removeEventListener("visibilitychange", onWindow);
+      motion?.removeEventListener?.("change", onWindow);
     };
   }, []);
 

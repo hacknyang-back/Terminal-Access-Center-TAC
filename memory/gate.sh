@@ -23,6 +23,7 @@ about() { sed -n 's/^제품: *//p' CLAUDE.md 2>/dev/null | tr -d '\r' | head -n 
 
 # 지난 제품들의 기록(비공개)이 이 컴퓨터에 있으면 그 폴더. 없으면 실패하고, 부른 쪽은 그대로 이어 간다.
 hkc() {
+  [ "${TAC_GATE_LOCAL_ONLY:-0}" != 1 ] || return 1   # TAC만 발행할 때는 공용 기록을 읽거나 쓰지 않는다
   for d in "$HKC_DIR" ../hkc ../Knowledge-Center-HKC "$HOME/hkc"; do
     [ -n "$d" ] && [ -f "$d/hkcore/kmap.py" ] && (cd "$d" && pwd) && return
   done

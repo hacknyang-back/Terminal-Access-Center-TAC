@@ -25,6 +25,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
 
+pub(crate) mod roundtrip;
+
 // ---------------------------------------------------------------- a story
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -62,29 +64,62 @@ struct Planted {
 #[serde(tag = "what", rename_all = "camelCase")]
 enum Trouble {
     /// the connection is gone; `after`: the server still did what it was asked, but the answer is lost
-    Cut { at: usize, after: bool },
+    Cut {
+        at: usize,
+        after: bool,
+    },
     /// the answer takes its time
-    Slow { at: usize, ms: u64 },
-    Refuse { at: usize },
+    Slow {
+        at: usize,
+        ms: u64,
+    },
+    Refuse {
+        at: usize,
+    },
     /// the how manyeth READ brings less than asked for
-    Short { at: usize },
+    Short {
+        at: usize,
+    },
     /// ... or nothing, as if the file ended here
-    Ends { at: usize, status: bool },
+    Ends {
+        at: usize,
+        status: bool,
+    },
     /// ... or more than asked for
-    Long { at: usize },
+    Long {
+        at: usize,
+    },
     /// the server says "written" but loses everything behind this byte of every file
-    Loses { from: usize },
+    Loses {
+        from: usize,
+    },
     /// the disk is full after so many bytes; `late`: that is only said when the file is synced or closed
-    Full { after: usize, late: bool },
+    Full {
+        after: usize,
+        late: bool,
+    },
     /// the user presses "cancel", or closes the tab
-    Cancel { at: usize },
-    Close { at: usize },
+    Cancel {
+        at: usize,
+    },
+    Close {
+        at: usize,
+    },
     /// TAC is gone from one moment to the other
-    Kill { at: usize },
+    Kill {
+        at: usize,
+    },
     /// somebody writes to source file `file` while it is on its way
-    Change { at: usize, file: usize, how: How },
+    Change {
+        at: usize,
+        file: usize,
+        how: How,
+    },
     /// somebody else makes a file with the name of target `file`
-    Appears { at: usize, file: usize },
+    Appears {
+        at: usize,
+        file: usize,
+    },
     /// the same transfer runs in a second tab at the same time
     Twice,
 }
@@ -121,7 +156,8 @@ fn story(seed: u64) -> Story {
     let upload = d.chance(50);
     // The last one is more than TAC has on the way at once: only then a file can change while the rest is still unread.
     let size = |d: &mut Dice| d.one(&[0, 1, 700, 32_512, 32_513, 100_000, 261_120, 262_144, 300_000, 700_000, 3_000_000]);
-    let files: Vec<_> = (0..1 + d.below(3)).map(|_| Planted { size: size(&mut d), old: if d.chance(60) { Some(d.one(&[0, 5, 40_000, 400_000])) } else { None } }).collect();
+    let files: Vec<_> =
+        (0..1 + d.below(3)).map(|_| Planted { size: size(&mut d), old: if d.chance(60) { Some(d.one(&[0, 5, 40_000, 400_000])) } else { None } }).collect();
     let data: usize = files.iter().map(|f| f.size).sum();
     let requests = if upload { 8 + files.len() * 14 + data / 32_512 } else { 6 + files.len() * 6 + data / 261_120 * 2 };
     let reads = files.len() + data / 261_120 + 1;
@@ -147,7 +183,18 @@ fn story(seed: u64) -> Story {
     }
     let posix = d.chance(75);
     let syncs = d.chance(70);
-    Story { upload, overwrite: d.chance(75), posix, links: d.chance(70), syncs, copies: syncs && d.chance(60), into: d.chance(25), evil: d.chance(30), files, troubles }
+    Story {
+        upload,
+        overwrite: d.chance(75),
+        posix,
+        links: d.chance(70),
+        syncs,
+        copies: syncs && d.chance(60),
+        into: d.chance(25),
+        evil: d.chance(30),
+        files,
+        troubles,
+    }
 }
 
 // ---------------------------------------------------------------- the server
@@ -307,7 +354,9 @@ impl Fs {
                             w.hands.running.iter().for_each(|id| sftp::cancel(&st, id));
                         }
                     }
-                    Trouble::Close { .. } => close = w.hands.state.upgrade().map(|st| w.hands.running.iter().map(|id| (st.clone(), id.clone())).collect()).unwrap_or_default(),
+                    Trouble::Close { .. } => {
+                        close = w.hands.state.upgrade().map(|st| w.hands.running.iter().map(|id| (st.clone(), id.clone())).collect()).unwrap_or_default()
+                    }
                     Trouble::Kill { .. } => {
                         w.hands.tasks.iter().for_each(|t| t.abort());
                         cut = true;
@@ -437,7 +486,8 @@ impl russh_sftp::server::Handler for Fs {
     async fn init(&mut self, _: u32, _: HashMap<String, String>) -> Result<Version, StatusCode> {
         let s = self.world.lock().story.clone();
         let mut v = Version::new();
-        for (known, name) in [(s.posix, "posix-rename@openssh.com"), (s.links, "hardlink@openssh.com"), (s.syncs, "fsync@openssh.com"), (s.copies, "copy-data")] {
+        for (known, name) in [(s.posix, "posix-rename@openssh.com"), (s.links, "hardlink@openssh.com"), (s.syncs, "fsync@openssh.com"), (s.copies, "copy-data")]
+        {
             if known {
                 v.extensions.insert(name.into(), "1".into());
             }
@@ -571,6 +621,20 @@ impl russh_sftp::server::Handler for Fs {
         let r = self.world.lock().names.remove(&text(&path)).map(|_| ok(id)).ok_or(StatusCode::NoSuchFile);
         self.done(w, r).await
     }
+    async fn rmdir(&mut self, id: u32, path: SftpString) -> Result<Status, StatusCode> {
+        let w = self.gate(false).await?;
+        let path = text(&path);
+        let r = self.find(&path).and_then(|i| {
+            let mut world = self.world.lock();
+            let prefix = format!("{path}/");
+            if !world.inodes[i].dir || world.names.keys().any(|name| name.starts_with(&prefix)) {
+                return Err(StatusCode::Failure);
+            }
+            world.names.remove(&path);
+            Ok(ok(id))
+        });
+        self.done(w, r).await
+    }
     async fn mkdir(&mut self, id: u32, path: SftpString, _: FileAttributes) -> Result<Status, StatusCode> {
         let w = self.gate(false).await?;
         let path = text(&path);
@@ -594,7 +658,13 @@ impl russh_sftp::server::Handler for Fs {
         };
         let w = self.gate(false).await?;
         let r = match &request[..] {
-            "fsync@openssh.com" => if self.cut_short() { Err(StatusCode::Failure) } else { Ok(()) },
+            "fsync@openssh.com" => {
+                if self.cut_short() {
+                    Err(StatusCode::Failure)
+                } else {
+                    Ok(())
+                }
+            }
             "copy-data" => {
                 let (from, end) = string(0);
                 let number = |at: usize| u64::from_be_bytes(data[at..at + 8].try_into().unwrap()) as usize;
@@ -618,7 +688,9 @@ impl russh_sftp::server::Handler for Fs {
             "hardlink@openssh.com" => {
                 let l: HardlinkExtension = russh_sftp::de::from_bytes(&mut data.clone().into()).unwrap();
                 let (old, new) = (text(&l.oldpath), text(&l.newpath));
-                self.find(&old).map(|i| drop(self.world.lock().names.insert(new, i)))
+                self.find(&old).map(|i| {
+                    self.world.lock().names.insert(new, i);
+                })
             }
             _ => Err(StatusCode::OpUnsupported),
         };
@@ -674,15 +746,29 @@ async fn tell(s: &Story) -> (Vec<String>, BTreeSet<String>) {
     }
     let (from, to) = (root.join("src"), root.join("dst"));
     let mut w = World {
-        story: s.clone(), names: HashMap::new(), inodes: vec![], clock: 1000, requests: 0, reads: 0, written: 0, calm: false,
-        hands: Hands { local: root.clone(), ..Default::default() }, versions: vec![], foreign: BTreeMap::new(), happened: BTreeSet::new(),
+        story: s.clone(),
+        names: HashMap::new(),
+        inodes: vec![],
+        clock: 1000,
+        requests: 0,
+        reads: 0,
+        written: 0,
+        calm: false,
+        hands: Hands { local: root.clone(), ..Default::default() },
+        versions: vec![],
+        foreign: BTreeMap::new(),
+        happened: BTreeSet::new(),
     };
     for d in ["/", "/home", "/src", "/src/d", "/dst"] {
         w.put(d, true, vec![]);
     }
     let olds: Vec<Option<Vec<u8>>> = s.files.iter().enumerate().map(|(i, f)| f.old.map(|n| bytes(500 + i, n))).collect();
     if olds.iter().any(|o| o.is_some()) {
-        if s.upload { w.put("/dst/d", true, vec![]) } else { std::fs::create_dir(to.join("d")).unwrap() }
+        if s.upload {
+            w.put("/dst/d", true, vec![])
+        } else {
+            std::fs::create_dir(to.join("d")).unwrap()
+        }
     }
     for (i, f) in s.files.iter().enumerate() {
         let (data, name) = (bytes(100 + i, f.size), file_name(i));
@@ -693,7 +779,11 @@ async fn tell(s: &Story) -> (Vec<String>, BTreeSet<String>) {
             w.put(&format!("/src/d/{name}"), false, data);
         }
         if let Some(old) = &olds[i] {
-            if s.upload { w.put(&format!("/dst/d/{name}"), false, old.clone()) } else { std::fs::write(to.join("d").join(&name), old).unwrap() }
+            if s.upload {
+                w.put(&format!("/dst/d/{name}"), false, old.clone())
+            } else {
+                std::fs::write(to.join("d").join(&name), old).unwrap()
+            }
         }
     }
     let world: Shared = Arc::new(Mutex::new(w));
@@ -719,7 +809,9 @@ async fn tell(s: &Story) -> (Vec<String>, BTreeSet<String>) {
         said.push(events.clone());
         let (st, item, ch) = (st.clone(), item(s.overwrite), listen(&events));
         world.lock().hands.running.push(id.clone());
-        runs.push(tokio::spawn(async move { sftp::transfer(&st, id.clone(), id, direction.into(), item, ch).await.map_err(|e| format!("{}: {}", e.code, e.message)) }));
+        runs.push(tokio::spawn(async move {
+            sftp::transfer(&st, id.clone(), id, direction.into(), item, ch).await.map_err(|e| format!("{}: {}", e.code, e.message))
+        }));
     }
     world.lock().hands.tasks = runs.iter().map(|r| r.abort_handle()).collect();
     let mut wrong = Vec::new();
@@ -748,7 +840,11 @@ async fn tell(s: &Story) -> (Vec<String>, BTreeSet<String>) {
     // what is there now?
     let look = |i: usize| {
         let name = file_name(i);
-        if s.upload { world.lock().data(&format!("/dst/d/{name}")) } else { std::fs::read(to.join("d").join(name)).ok() }
+        if s.upload {
+            world.lock().data(&format!("/dst/d/{name}"))
+        } else {
+            std::fs::read(to.join("d").join(name)).ok()
+        }
     };
     let there = || -> Vec<(String, Vec<u8>)> {
         if s.upload {
@@ -777,18 +873,18 @@ async fn tell(s: &Story) -> (Vec<String>, BTreeSet<String>) {
         // server could copy it.
         let before = foreign.get(&i).or(olds[i].as_ref());
         let could_copy = s.copies && !["Full", "Refuse", "Loses"].iter().any(|t| world.lock().happened.contains(*t));
-        let spare = s.upload
-            && before.is_some_and(|b| !could_copy || parts.iter().any(|(_, d)| d == b))
-            && parts.iter().any(|(_, d)| versions[i].contains(d));
+        let spare = s.upload && before.is_some_and(|b| !could_copy || parts.iter().any(|(_, d)| d == b)) && parts.iter().any(|(_, d)| versions[i].contains(d));
         if !whole && !old && !theirs && !spare {
             wrong.push(format!("R2: file {i} is neither old nor new: {}", what(&now, &olds[i])));
         }
         // Two tabs, one file: after the first one was done, the second one wrote into it, broke it, and says so.
-        let by_the_other = twice && spare && said.iter().any(|e| {
-            let e = e.lock();
-            let says = |e: &serde_json::Value, words: &str| e.to_string().contains(words) && e.to_string().contains(&file_name(i));
-            e.iter().any(|e| says(e, "온전하지 않을 수 있습니다")) && !e.iter().any(|e| e["type"] == "fileDone" && e["file"] == dest(i))
-        });
+        let by_the_other = twice
+            && spare
+            && said.iter().any(|e| {
+                let e = e.lock();
+                let says = |e: &serde_json::Value, words: &str| e.to_string().contains(words) && e.to_string().contains(&file_name(i));
+                e.iter().any(|e| says(e, "온전하지 않을 수 있습니다")) && !e.iter().any(|e| e["type"] == "fileDone" && e["file"] == dest(i))
+            });
         if done && !whole && !theirs && !by_the_other {
             wrong.push(format!("R1: file {i} is done, but {}; it said {all}", what(&now, &olds[i])));
         }
@@ -801,7 +897,10 @@ async fn tell(s: &Story) -> (Vec<String>, BTreeSet<String>) {
         }
         // R1: a transfer that says "done" leaves nothing out without a word
         for (e, r) in said.iter().zip(&ended) {
-            let spoken = e.lock().iter().any(|e| ["failed", "skipped", "fileDone"].iter().any(|t| e["type"] == *t) && e["file"].as_str().is_some_and(|f| f.ends_with(&file_name(i))));
+            let spoken = e
+                .lock()
+                .iter()
+                .any(|e| ["failed", "skipped", "fileDone"].iter().any(|t| e["type"] == *t) && e["file"].as_str().is_some_and(|f| f.ends_with(&file_name(i))));
             if matches!(r, Some(Ok(()))) && !spoken {
                 wrong.push(format!("R1: the transfer is done, and nobody says that file {i} is missing"));
             }
@@ -851,7 +950,11 @@ async fn tell(s: &Story) -> (Vec<String>, BTreeSet<String>) {
     match tab(&st, "again", &l, s.into).await {
         Err(e) => wrong.push(format!("R3: it cannot connect any more: {e}")),
         Ok(()) => {
-            let r = tokio::time::timeout(Duration::from_secs(60), sftp::transfer(&st, "again".into(), "again".into(), direction.into(), item(true), listen(&events))).await;
+            let r = tokio::time::timeout(
+                Duration::from_secs(60),
+                sftp::transfer(&st, "again".into(), "again".into(), direction.into(), item(true), listen(&events)),
+            )
+            .await;
             if !s.evil || s.upload {
                 match r {
                     Ok(Ok(())) => {}
@@ -939,7 +1042,12 @@ async fn shorten(mut s: Story, until: Instant) -> Story {
                 tries.push(t);
             }
         }
-        for plain in [Story { evil: false, ..s.clone() }, Story { into: false, ..s.clone() }, Story { overwrite: true, ..s.clone() }, Story { posix: true, links: true, syncs: true, copies: true, ..s.clone() }] {
+        for plain in [
+            Story { evil: false, ..s.clone() },
+            Story { into: false, ..s.clone() },
+            Story { overwrite: true, ..s.clone() },
+            Story { posix: true, links: true, syncs: true, copies: true, ..s.clone() },
+        ] {
             if plain != s {
                 tries.push(plain);
             }
@@ -968,8 +1076,18 @@ async fn shorten(mut s: Story, until: Instant) -> Story {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_next_connection_deletes_what_the_last_one_left() {
     let mut w = World {
-        story: Story::default(), names: HashMap::new(), inodes: vec![], clock: 1000, requests: 0, reads: 0, written: 0, calm: true,
-        hands: Hands::default(), versions: vec![], foreign: BTreeMap::new(), happened: BTreeSet::new(),
+        story: Story::default(),
+        names: HashMap::new(),
+        inodes: vec![],
+        clock: 1000,
+        requests: 0,
+        reads: 0,
+        written: 0,
+        calm: true,
+        hands: Hands::default(),
+        versions: vec![],
+        foreign: BTreeMap::new(),
+        happened: BTreeSet::new(),
     };
     for d in ["/", "/home", "/dst"] {
         w.put(d, true, vec![]);
@@ -1027,32 +1145,34 @@ async fn chaos_new_stories() {
     let (seen, broken) = (Arc::new(Mutex::new(BTreeMap::<String, usize>::new())), Arc::new(Mutex::new(Vec::new())));
     let short = number("TAC_CHAOS_STORIES", 250);
     let slow = Arc::new(Mutex::new(Vec::new()));
-    let workers: Vec<_> = (0..8).map(|_| {
-        let (next, seen, broken, slow) = (next.clone(), seen.clone(), broken.clone(), slow.clone());
-        tokio::spawn(async move {
-            loop {
-                let seed = next.fetch_add(1, Ordering::SeqCst);
-                if until.map_or(seed >= first + short, |u| Instant::now() > u) || broken.lock().len() >= 40 {
-                    return;
-                }
-                let s = story(seed);
-                let t = Instant::now();
-                let (wrong, happened) = tell(&s).await;
-                slow.lock().push((t.elapsed().as_millis(), seed, format!("{happened:?}")));
-                {
-                    let mut seen = seen.lock();
-                    *seen.entry("stories".into()).or_default() += 1;
-                    if happened.len() > 1 {
-                        *seen.entry("two troubles or more".into()).or_default() += 1;
+    let workers: Vec<_> = (0..8)
+        .map(|_| {
+            let (next, seen, broken, slow) = (next.clone(), seen.clone(), broken.clone(), slow.clone());
+            tokio::spawn(async move {
+                loop {
+                    let seed = next.fetch_add(1, Ordering::SeqCst);
+                    if until.map_or(seed >= first + short, |u| Instant::now() > u) || broken.lock().len() >= 40 {
+                        return;
                     }
-                    happened.into_iter().for_each(|h| *seen.entry(h).or_default() += 1);
+                    let s = story(seed);
+                    let t = Instant::now();
+                    let (wrong, happened) = tell(&s).await;
+                    slow.lock().push((t.elapsed().as_millis(), seed, format!("{happened:?}")));
+                    {
+                        let mut seen = seen.lock();
+                        *seen.entry("stories".into()).or_default() += 1;
+                        if happened.len() > 1 {
+                            *seen.entry("two troubles or more".into()).or_default() += 1;
+                        }
+                        happened.into_iter().for_each(|h| *seen.entry(h).or_default() += 1);
+                    }
+                    if !wrong.is_empty() {
+                        broken.lock().push((seed, s, wrong));
+                    }
                 }
-                if !wrong.is_empty() {
-                    broken.lock().push((seed, s, wrong));
-                }
-            }
+            })
         })
-    }).collect();
+        .collect();
     let memory = tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(300)).await;
@@ -1081,7 +1201,8 @@ async fn chaos_new_stories() {
     broken.iter().for_each(|(seed, _, wrong)| println!("[broken] seed {seed}: {wrong:?}"));
     let until = Instant::now() + Duration::from_secs(600);
     for (seed, s, wrong) in &broken {
-        let kind = (s.upload, wrong[0].split("file").next().unwrap().to_string(), wrong[0].split(':').next_back().unwrap().replace(|c: char| c.is_ascii_digit(), ""));
+        let kind =
+            (s.upload, wrong[0].split("file").next().unwrap().to_string(), wrong[0].split(':').next_back().unwrap().replace(|c: char| c.is_ascii_digit(), ""));
         if kinds.len() < 12 && kinds.insert(kind) {
             let short = shorten(s.clone(), until.min(Instant::now() + Duration::from_secs(120))).await;
             let text = serde_json::to_string_pretty(&short).unwrap();

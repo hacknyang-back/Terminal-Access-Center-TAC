@@ -265,7 +265,7 @@ async fn ssh_open(
     on_data: Channel<InvokeResponseBody>,
     on_event: Channel<PaneEvent>,
 ) -> CmdResult<ssh::OpenResult> {
-    ssh::open_pane(&state, pane_id, attempt, req, cols, rows, on_data, on_event).await
+    ssh::open_pane(&state, pane_id, attempt, req, (cols, rows), on_data, on_event).await
 }
 
 #[tauri::command]
@@ -372,9 +372,7 @@ fn sftp_cancel(state: State<'_, AppState>, transfer_id: String) {
 
 #[tauri::command]
 async fn local_list(path: String) -> CmdResult<Vec<sftp::Entry>> {
-    tauri::async_runtime::spawn_blocking(move || sftp::local_list(&path))
-        .await
-        .map_err(|e| CmdError::new("ERROR", e.to_string()))?
+    tauri::async_runtime::spawn_blocking(move || sftp::local_list(&path)).await.map_err(|e| CmdError::new("ERROR", e.to_string()))?
 }
 
 #[tauri::command]
@@ -398,9 +396,7 @@ fn local_rename(from: String, to: String) -> CmdResult<()> {
 
 #[tauri::command]
 async fn local_remove(paths: Vec<String>) -> CmdResult<()> {
-    tauri::async_runtime::spawn_blocking(move || sftp::local_remove(paths))
-        .await
-        .map_err(|e| CmdError::new("ERROR", e.to_string()))?
+    tauri::async_runtime::spawn_blocking(move || sftp::local_remove(paths)).await.map_err(|e| CmdError::new("ERROR", e.to_string()))?
 }
 
 // ---------------------------------------------------------------- import
@@ -435,8 +431,7 @@ fn scan(kind: &str, path: &str) -> CmdResult<import::ImportPreview> {
             Ok(import::scan_xshell(&p))
         }
         "openssh" => {
-            let bytes = std::fs::read(&p)
-                .map_err(|e| CmdError::new("NOT_FOUND", format!("config 파일을 읽을 수 없습니다: {e}")))?;
+            let bytes = std::fs::read(&p).map_err(|e| CmdError::new("NOT_FOUND", format!("config 파일을 읽을 수 없습니다: {e}")))?;
             Ok(import::parse_ssh_config(&import::decode_text(&bytes), path))
         }
         "putty" => import::scan_putty().ok_or_else(|| CmdError::new("NOT_FOUND", "이 PC의 이 사용자에게 저장된 PuTTY 세션이 없습니다")),
@@ -477,9 +472,7 @@ fn apply_import(store: &Store, items: Vec<ImportApplyItem>, skip_duplicates: boo
     let existing = store.list_sessions()?;
     let mut res = ImportResult { added: 0, skipped: 0, failed: vec![] };
     for it in items {
-        let dup = existing.iter().any(|s| {
-            s.host.eq_ignore_ascii_case(&it.host) && s.port == it.port && s.username == it.username
-        });
+        let dup = existing.iter().any(|s| s.host.eq_ignore_ascii_case(&it.host) && s.port == it.port && s.username == it.username);
         if dup && skip_duplicates {
             res.skipped += 1;
             continue;
@@ -537,12 +530,9 @@ fn quit_after_cleanup(window: tauri::WebviewWindow) {
 /// Pages the window may go to: TAC's own (tauri://localhost, on Windows http://tauri.localhost) and, while developing,
 /// the one from `npm run dev`.
 fn is_tac(url: &tauri::Url) -> bool {
-    match (url.scheme(), url.host_str(), url.port()) {
-        ("tauri", Some("localhost"), None) => true,
-        ("http" | "https", Some("tauri.localhost"), None) => true,
-        ("http", Some("localhost"), Some(1420)) => cfg!(debug_assertions),
-        _ => false,
-    }
+    let origin = (url.scheme(), url.host_str(), url.port());
+    matches!(origin, ("tauri", Some("localhost"), None) | ("http" | "https", Some("tauri.localhost"), None))
+        || (cfg!(debug_assertions) && origin == ("http", Some("localhost"), Some(1420)))
 }
 
 /// There is no window yet, and a program that does not start without a word helps nobody.
@@ -718,7 +708,14 @@ mod tests {
         for u in ["tauri://localhost/", "http://tauri.localhost/index.html", "https://tauri.localhost/"] {
             assert!(ok(u), "{u}");
         }
-        for u in ["file:///C:/Users/x/page.html", "https://example.com/", "http://tauri.localhost.evil.com/", "http://tauri.localhost:8080/", "data:text/html,x", "about:blank"] {
+        for u in [
+            "file:///C:/Users/x/page.html",
+            "https://example.com/",
+            "http://tauri.localhost.evil.com/",
+            "http://tauri.localhost:8080/",
+            "data:text/html,x",
+            "about:blank",
+        ] {
             assert!(!ok(u), "{u}");
         }
     }

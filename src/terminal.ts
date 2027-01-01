@@ -73,6 +73,11 @@ export function composed(s: string): string {
   return out + run.normalize("NFC");
 }
 
+// Keep immediate tab switches cheap without allocating a GPU context for
+// every restored session. Visible split panes never count against this limit.
+const warmRenderers = new Set<PaneController>();
+const maxHiddenRenderers = 4;
+
 export class PaneController {
   readonly id: string;
   target: Target;
@@ -81,7 +86,6 @@ export class PaneController {
   cwd: string | null = null;
   /** how the server writes its text, as the core uses it for this connection */
   encoding: Encoding = "";
-  remoteTitle = "";
   /** restored from the last workspace and still waiting for its first connect */
   pendingRestore = false;
   /** name the user gave this pane (split panes can be renamed like tabs) */
@@ -91,8 +95,12 @@ export class PaneController {
   private fit = new FitAddon();
   readonly search = new SearchAddon();
   private webgl: WebglAddon | null = null;
+  private rendererFailed = false;
+  private rendererTimer: number | undefined;
   private hooks: PaneHooks;
   private disposed = false;
+  private selected = false;
+  private pasteEpoch = 0;
   private resizeTimer: number | undefined;
   private ro: ResizeObserver;
   private unsubSettings: () => void;
@@ -133,13 +141,12 @@ export class PaneController {
     this.el = document.createElement("div");
     this.el.className = "xterm-host";
     this.term.open(this.el);
-    this.applyRenderer(s);
 
     // OSC 7: current directory reported by the remote shell (file://host/path)
     this.term.parser.registerOscHandler(7, (data) => {
       try {
         const u = new URL(data);
-        if (u.protocol === "file:") this.cwd = decodeURIComponent(u.pathname);
+        if (u.protocol === "file:") this.setCwd(decodeURIComponent(u.pathname));
       } catch {
         /* ignore malformed */
       }
@@ -147,10 +154,8 @@ export class PaneController {
     });
     // Fallback: default Ubuntu/Debian PS1 sets the title to "user@host: /path"
     this.term.onTitleChange((t) => {
-      this.remoteTitle = t;
       const m = t.match(/^[^@\s]+@[^:\s]+:\s?(~.*|\/.*)$/);
-      if (m) this.cwd = m[1];
-      this.hooks.onChange();
+      if (m) this.setCwd(m[1]);
     });
 
     this.term.onData((d) => this.onInput(d));
@@ -201,11 +206,21 @@ export class PaneController {
 
     this.ro = new ResizeObserver(() => this.refit());
     this.ro.observe(this.el);
-    this.unsubSettings = onSettings((ns) => this.applySettings(ns));
+    let previous = s;
+    this.unsubSettings = onSettings((next) => {
+      this.applySettings(next, previous);
+      previous = next;
+    });
   }
 
   get label() {
     return this.customLabel ?? this.target.label;
+  }
+
+  private setCwd(path: string) {
+    if (this.disposed || this.cwd === path) return;
+    this.cwd = path;
+    this.hooks.onChange();
   }
 
   /** same menu as a right-click inside the terminal */
@@ -219,11 +234,18 @@ export class PaneController {
 
   attach(host: HTMLElement) {
     if (this.el.parentElement !== host) host.appendChild(this.el);
-    requestAnimationFrame(() => this.refit());
+    // ResizeObserver fits the new host. connect() also measures before opening the PTY.
   }
 
   focus() {
-    this.term.focus();
+    if (!this.disposed && document.activeElement !== this.term.textarea) this.term.focus();
+  }
+
+  // A modal can borrow focus without changing the selected pane. A tab/split
+  // change invalidates a pending paste even when the user immediately returns.
+  select(selected: boolean) {
+    if (!selected) this.pasteEpoch++;
+    this.selected = selected;
   }
 
   zoom(delta: number) {
@@ -231,8 +253,36 @@ export class PaneController {
     updateSettings({ fontSize: Math.min(40, Math.max(7, getSettings().fontSize + delta)) });
   }
 
+  private visible() {
+    return this.el.isConnected && this.el.clientWidth >= 20 && this.el.clientHeight >= 20;
+  }
+
+  private cancelRenderer() {
+    window.clearTimeout(this.rendererTimer);
+    this.rendererTimer = undefined;
+  }
+
   refit() {
-    if (this.disposed || !this.el.isConnected || this.el.clientWidth < 20 || this.el.clientHeight < 20) return;
+    if (this.disposed) return;
+    if (!this.visible()) {
+      this.cancelRenderer();
+      if (this.webgl && !warmRenderers.has(this)) {
+        warmRenderers.add(this);
+        if (warmRenderers.size > maxHiddenRenderers) warmRenderers.values().next().value?.releaseRenderer();
+      }
+      return;
+    }
+    warmRenderers.delete(this);
+    // xterm's DOM renderer is interactive immediately. Avoid building and tearing
+    // down a GPU context for every tab crossed in a burst of switches.
+    if (!this.webgl && !this.rendererFailed && getSettings().gpuRenderer && this.rendererTimer === undefined) {
+      this.rendererTimer = window.setTimeout(() => {
+        this.rendererTimer = undefined;
+        if (this.disposed || !this.visible() || !getSettings().gpuRenderer) return;
+        this.enableRenderer();
+        this.refit(); // GPU cell metrics can differ from the DOM renderer's.
+      }, 120);
+    }
     try {
       this.fit.fit();
     } catch {
@@ -240,40 +290,55 @@ export class PaneController {
     }
   }
 
-  private applyRenderer(s: Settings) {
-    if (s.gpuRenderer && !this.webgl) {
-      try {
-        const w = new WebglAddon();
-        w.onContextLoss(() => {
-          // too many GPU contexts or driver reset: fall back to the DOM renderer for this pane
-          w.dispose();
-          this.webgl = null;
-        });
-        this.term.loadAddon(w);
-        this.webgl = w;
-      } catch {
-        this.webgl = null;
-      }
-    } else if (!s.gpuRenderer && this.webgl) {
-      this.webgl.dispose();
-      this.webgl = null;
+  private enableRenderer() {
+    try {
+      const w = new WebglAddon();
+      w.onContextLoss(() => {
+        if (this.webgl !== w || this.disposed) return;
+        this.rendererFailed = true;
+        this.releaseRenderer();
+      });
+      this.term.loadAddon(w);
+      this.webgl = w;
+    } catch {
+      this.rendererFailed = true;
     }
   }
 
-  private applySettings(s: Settings) {
+  private releaseRenderer() {
+    this.cancelRenderer();
+    warmRenderers.delete(this);
+    const w = this.webgl;
+    this.webgl = null;
+    w?.dispose();
+  }
+
+  private applySettings(s: Settings, previous: Settings) {
     const o = this.term.options;
-    o.theme = terminalThemes[s.theme];
-    o.minimumContrastRatio = s.theme === "white" ? 4.5 : 1;
-    o.fontFamily = s.fontFamily;
-    o.fontSize = s.fontSize;
-    o.lineHeight = s.lineHeight;
-    o.cursorBlink = s.cursorBlink;
-    o.scrollback = s.scrollback;
-    this.applyRenderer(s);
-    this.refit();
+    if (s.theme !== previous.theme) {
+      o.theme = terminalThemes[s.theme];
+      o.minimumContrastRatio = s.theme === "white" ? 4.5 : 1;
+    }
+    if (s.cursorBlink !== previous.cursorBlink) o.cursorBlink = s.cursorBlink;
+    if (s.scrollback !== previous.scrollback) o.scrollback = s.scrollback;
+    if (s.gpuRenderer !== previous.gpuRenderer) {
+      this.rendererFailed = false;
+      if (!s.gpuRenderer) this.releaseRenderer();
+    }
+    // The observer handles container changes (including sidebar drags). Only
+    // cell metrics, scrollbar visibility or a new renderer need an explicit fit.
+    const fontChanged = s.fontFamily !== previous.fontFamily || s.fontSize !== previous.fontSize || s.lineHeight !== previous.lineHeight;
+    if (fontChanged) {
+      o.fontFamily = s.fontFamily;
+      o.fontSize = s.fontSize;
+      o.lineHeight = s.lineHeight;
+    }
+    const scrollbarChanged = (s.scrollback === 0) !== (previous.scrollback === 0);
+    if (fontChanged || s.gpuRenderer !== previous.gpuRenderer || scrollbarChanged) this.refit();
   }
 
   private keyHandler(e: KeyboardEvent): boolean {
+    if (!this.selected || this.disposed) return false;
     if (e.type !== "keydown") return true;
     // Ctrl+C is ALWAYS the remote interrupt. Copy is Ctrl+Shift+C / Ctrl+Insert.
     if (e.ctrlKey && e.shiftKey && e.code === "KeyC") {
@@ -300,17 +365,20 @@ export class PaneController {
   }
 
   async pasteFromClipboard() {
+    if (this.disposed || !this.selected) return;
+    const epoch = this.pasteEpoch;
     let text = "";
     try {
       text = (await readText()) ?? "";
     } catch {
       return;
     }
-    await this.paste(text);
+    if (epoch === this.pasteEpoch) await this.paste(text);
   }
 
   async paste(copied: string) {
-    if (!copied) return;
+    if (!copied || this.disposed || !this.selected) return;
+    const epoch = this.pasteEpoch;
     // control characters other than TAB / CR / LF are suspicious; so is text that reads differently from what it is
     const visible = copied.replace(/\r/g, "");
     const dangerous = plain(visible, true) !== visible;
@@ -321,6 +389,7 @@ export class PaneController {
       let text = clean;
       let missing: string[] = [];
       if (encoding === "euc-kr") [text, missing] = await api.pastePreview(composed(text), encoding);
+      if (epoch !== this.pasteEpoch) return;
       let end = text.length;
       while (end > 0 && (text[end - 1] === "\n" || text[end - 1] === "\r")) end--;
       const line = text.slice(0, end);
@@ -331,6 +400,7 @@ export class PaneController {
       if (!text) return;
       if (dangerous || missing.length > 0 || (multiline && ask)) {
         const ok = await ui.confirmPaste(text, dangerous, missing);
+        if (epoch !== this.pasteEpoch) return;
         if (!ok) return this.term.focus();
       }
       // connected meanwhile to a server that writes in another way: it would get something else than what was shown
@@ -355,6 +425,9 @@ export class PaneController {
   }
 
   private onInput(d: string) {
+    // xterm can deliver an IME commit asynchronously after a focus change.
+    // Keep terminal protocol replies (cursor reports, focus out, etc.) working.
+    if (this.disposed || (!this.selected && !d.startsWith("\x1b"))) return;
     if (this.status === "connected") {
       this.input.push(this.encoding === "euc-kr" ? composed(d) : d);
     } else if (this.status === "disconnected" && (d === "\r" || d === "\n")) {
@@ -363,10 +436,12 @@ export class PaneController {
   }
 
   private sendResize(cols: number, rows: number) {
+    if (this.disposed) return;
     if (cols === this.lastSize.cols && rows === this.lastSize.rows) return;
     this.lastSize = { cols, rows };
     this.hooks.onChange(); // the status bar shows the size
     window.clearTimeout(this.resizeTimer);
+    if (this.status !== "connected") return; // connect compares the final size with the initial PTY
     this.resizeTimer = window.setTimeout(() => {
       if (this.status === "connected") api.sshResize(this.id, cols, rows).catch(() => {});
     }, 60);
@@ -387,6 +462,7 @@ export class PaneController {
     if (this.disposed || this.status === "connecting") return;
     this.pendingRestore = false;
     const seq = ++this.connectSeq;
+    if (this.status === "connected") this.pasteEpoch++;
     this.input.clear();
     this.input = new InputQueue((d) => api.sshWrite(this.id, d)); // a write stuck in the old connection must not hold up this one
     this.setStatus("connecting", "연결 중");
@@ -424,14 +500,16 @@ export class PaneController {
     let closed = false; // the shell can end before the "opened" answer arrives (nologin, forced command)
     const onEvent = new Channel<PaneEvent>();
     onEvent.onmessage = async (ev) => {
+      if (seq !== this.connectSeq) return;
       if (ev.type === "hostKey") {
         const ok = await ui.askHostKey(ev);
         await api.hostkeyAnswer(ev.requestId, ok);
       } else if (ev.type === "banner") {
         this.term.write(ev.message.replace(/\r?\n/g, "\r\n"));
       } else if (ev.type === "closed") {
-        if (seq !== this.connectSeq) return;
         closed = true;
+        this.pasteEpoch++;
+        this.input.clear();
         this.line(`${ev.reason}. Enter 키를 누르면 다시 연결합니다.`, "\x1b[33m");
         this.setStatus("disconnected", ev.reason);
       }
@@ -459,8 +537,8 @@ export class PaneController {
       // dialogs (host key / password) took the focus: give it back so the user can type right away
       // (but never steal it from another pane the user is already typing in)
       const ae = document.activeElement;
-      const free = !ae || !ae.classList.contains("xterm-helper-textarea") || this.el.contains(ae);
-      if (free && this.el.offsetParent !== null && !document.querySelector(".modal-back")) this.term.focus();
+      const free = !ae || ae === document.body || this.el.contains(ae);
+      if (this.selected && free && this.el.offsetParent !== null && !document.querySelector(".modal-back")) this.focus();
     } catch (e) {
       if (seq !== this.connectSeq) return;
       const code = errCode(e);
@@ -507,31 +585,41 @@ export class PaneController {
 
   /** Restored tab that needs a password: wait for the user instead of popping dialogs at startup. */
   idleHint() {
+    if (this.disposed) return;
     const t = this.target;
     this.term.write(`${DIM}${t.username ? t.username + "@" : ""}${t.host}:${t.port} — Enter 키를 누르면 연결합니다.${RST}\r\n`);
     this.pendingRestore = true;
     this.setStatus("disconnected", "연결 안 됨");
   }
 
-  async disconnect() {
-    this.connectSeq++;
+  async disconnect(reconnect = false) {
+    const seq = ++this.connectSeq;
+    this.pasteEpoch++;
+    window.clearTimeout(this.resizeTimer);
     this.input.clear();
+    this.setStatus("idle");
     await api.sshClose(this.id).catch(() => {});
-    if (!this.disposed) {
-      this.line("연결을 종료했습니다. Enter 키를 누르면 다시 연결합니다.");
-      this.setStatus("disconnected", "연결 종료");
-    }
+    if (seq !== this.connectSeq) return;
+    this.line("연결을 종료했습니다. Enter 키를 누르면 다시 연결합니다.");
+    this.setStatus("disconnected", "연결 종료");
+    if (reconnect) await this.connect();
   }
 
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this.cancelRenderer();
+    warmRenderers.delete(this);
+    this.select(false);
     this.connectSeq++;
     this.input.clear();
+    window.clearTimeout(this.resizeTimer);
     api.sshClose(this.id).catch(() => {});
     this.ro.disconnect();
     this.unsubSettings();
-    this.webgl?.dispose();
+    // WebGL 0.19 pauses its cursor timer on blur. Disposing while focused otherwise
+    // keeps the textarea, controller and the entire scrollback alive via that timer.
+    this.term.blur();
     this.term.dispose();
     this.el.remove();
   }

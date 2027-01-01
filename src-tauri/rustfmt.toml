@@ -1,0 +1,3 @@
+# Keep the existing compact struct literals and long test cases readable.
+max_width = 160
+use_small_heuristics = "Max"

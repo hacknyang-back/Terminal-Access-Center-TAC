@@ -10,6 +10,7 @@
 
 #[derive(Debug, thiserror::Error)]
 pub enum SecretError {
+    #[cfg(not(windows))]
     #[error("이 플랫폼에서는 인증정보 저장을 지원하지 않습니다 (Windows DPAPI 전용)")]
     Unsupported,
     #[error("저장된 인증정보를 복호화할 수 없습니다. 다른 PC나 다른 Windows 계정에서 저장된 값일 수 있습니다. 다시 입력해 주세요.")]
@@ -26,9 +27,7 @@ pub fn is_supported() -> bool {
 mod imp {
     use super::SecretError;
     use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
-    use windows_sys::Win32::Security::Cryptography::{
-        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
-    };
+    use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
 
     const ENTROPY: &[u8] = b"HackNyang-TAC-v1";
 
@@ -40,17 +39,7 @@ mod imp {
         let input = blob(plain);
         let entropy = blob(ENTROPY);
         let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
-        let ok = unsafe {
-            CryptProtectData(
-                &input,
-                std::ptr::null(),
-                &entropy,
-                std::ptr::null(),
-                std::ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out,
-            )
-        };
+        let ok = unsafe { CryptProtectData(&input, std::ptr::null(), &entropy, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out) };
         if ok == 0 || out.pbData.is_null() {
             return Err(SecretError::EncryptFailed);
         }
@@ -63,17 +52,7 @@ mod imp {
         let input = blob(enc);
         let entropy = blob(ENTROPY);
         let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
-        let ok = unsafe {
-            CryptUnprotectData(
-                &input,
-                std::ptr::null_mut(),
-                &entropy,
-                std::ptr::null(),
-                std::ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out,
-            )
-        };
+        let ok = unsafe { CryptUnprotectData(&input, std::ptr::null_mut(), &entropy, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out) };
         if ok == 0 || out.pbData.is_null() {
             return Err(SecretError::DecryptFailed);
         }

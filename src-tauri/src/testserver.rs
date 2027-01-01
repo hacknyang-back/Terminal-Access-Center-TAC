@@ -23,6 +23,8 @@ pub struct Seen {
     pub open: AtomicUsize,
     /// variables that the client set
     pub env: Mutex<Vec<(String, String)>>,
+    /// Close the transport during the next password exchange, before sending a reply.
+    pub drop_login: AtomicBool,
     /// refuses SFTP
     pub no_sftp: AtomicBool,
     /// the files that it has (default: none, it only says where the user starts)
@@ -71,6 +73,9 @@ struct Client {
 impl Handler for Client {
     type Error = russh::Error;
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        if self.seen.drop_login.swap(false, Ordering::SeqCst) {
+            return Err(russh::Error::Disconnect);
+        }
         Ok(if (user, password) == ("u", "p") { Auth::Accept } else { Auth::reject() })
     }
     async fn channel_open_session(&mut self, channel: Channel<Msg>, reply: ChannelOpenHandle, _: &mut Session) -> Result<(), Self::Error> {
@@ -82,7 +87,17 @@ impl Handler for Client {
         self.seen.env.lock().push((name.into(), value.into()));
         Ok(())
     }
-    async fn pty_request(&mut self, id: ChannelId, _: &str, _: u32, _: u32, _: u32, _: u32, _: &[(russh::Pty, u32)], s: &mut Session) -> Result<(), Self::Error> {
+    async fn pty_request(
+        &mut self,
+        id: ChannelId,
+        _: &str,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: &[(russh::Pty, u32)],
+        s: &mut Session,
+    ) -> Result<(), Self::Error> {
         s.channel_success(id)
     }
     /// No commands here: whether a file has an access control list, nobody can tell. Said at once, or TAC waits for 20 s.
@@ -147,9 +162,13 @@ async fn shell(ch: Channel<Msg>, seen: Arc<Seen>) {
                 b'\r' => {
                     let _ = write.data(&b"\r\n"[..]).await;
                     match &std::mem::take(&mut line)[..] {
-                        word @ (b"flood" | b"drip") => {
+                        word @ (b"flood" | b"drip" | b"yes 0123456789") => {
                             let text = b"\x1b[33m0123456789 abcdefghijklmnopqrstuvwxyz\x1b[0m\r\n".repeat(600);
-                            let part = if word == b"drip" { vec![b'.'] } else { text };
+                            let part = match word {
+                                b"drip" => vec![b'.'],
+                                b"yes 0123456789" => b"0123456789\r\n".repeat(2000),
+                                _ => text,
+                            };
                             let stop = Arc::new(AtomicBool::new(false));
                             let (stopped, write, seen) = (stop.clone(), write.clone(), seen.clone());
                             let task = tokio::spawn(async move {

@@ -57,7 +57,7 @@ def main(a):
             said = os.path.join(work, "said.jsonl")
             env |= {"TAC_SCORE": os.path.join(work, "key.steps.json"), "TAC_SCORE_SAID": said, "TAC_SCORE_TOUCH_SERVER": json.dumps([*server, f"{here}/answers.py", "touch", "--key", skey, "--step"]),
                     "TAC_SCORE_TOUCH_LOCAL": json.dumps([sys.executable, f"{HERE}/answers.py", "touch", "--key", key, "--step"])}  # fmt: skip
-            drive = [exe, "score_drive", "--nocapture", "--test-threads=1"]
+            drive = [exe, "score_drive", "--ignored", "--nocapture", "--test-threads=1"]
             steps = json.load(open(env["TAC_SCORE"], encoding="ascii"))["steps"]
             for s in steps:
                 if s.get("kill"):

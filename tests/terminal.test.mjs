@@ -16,9 +16,124 @@ function pane(target = {}) {
   const log = { changes: 0, connected: 0 };
   const hooks = { onShortcut: () => false, onContextMenu() {}, onFocus() {}, onRename() {}, onChange: () => log.changes++, onConnected: () => log.connected++ };
   const p = new PaneController(`p${++n}`, { host: "h", port: 22, username: "u", auth: "password", label: "u@h", ...target }, hooks);
+  p.select(true);
   return { p, log };
 }
 const calls = (cmd) => core.calls.filter((c) => c[0] === cmd).map((c) => c[1]);
+
+test("closing a focused pane stops cursor blinking and pending resize before disposal", async () => {
+  const { p } = pane();
+  await p.connect();
+  p.term.resizeTo(100, 36);
+  let paused = false;
+  p.term.dispose = () => { paused = p.term.blurred; };
+  p.dispose();
+  await tick(100);
+  assert.deepEqual([!!paused, calls("ssh_resize").length], [true, 0]);
+});
+
+test("only a changed working directory needs a status bar update", () => {
+  const { p, log } = pane();
+  for (let i = 0; i < 40; i++) p.term.on.title("build " + i);
+  assert.equal(log.changes, 0);
+  p.term.on.title("user@host: /tmp");
+  p.term.on[7]("file://host/tmp");
+  p.term.on[7]("file://host/" + encodeURIComponent("작업"));
+  assert.deepEqual([p.cwd, log.changes], ["/작업", 2]);
+  p.dispose();
+});
+
+test("sidebar dragging leaves terminal options alone and defers layout to ResizeObserver", () => {
+  const old = getSettings();
+  const { p } = pane();
+  let fits = 0, options = 0;
+  p.refit = () => fits++;
+  p.term.options = new Proxy(p.term.options, {
+    set(o, name, value) { options++; return Reflect.set(o, name, value); },
+  });
+  try {
+    for (let i = 0; i < 100; i++) updateSettings({ sidebarWidth: 240 + i });
+    assert.deepEqual([fits, options], [0, 0]);
+    updateSettings({ fontSize: old.fontSize + 1 });
+    assert.deepEqual([fits, p.term.options.fontSize], [1, old.fontSize + 1]);
+    updateSettings({ scrollback: 3000 });
+    assert.equal(p.term.options.scrollback, 3000);
+  } finally {
+    p.dispose();
+    updateSettings(old);
+  }
+});
+
+test("quick switches do not create a GPU context or resize a PTY with its opening dimensions", async () => {
+  const { p } = pane();
+  document.body.append(p.el);
+  let width = 700;
+  Object.defineProperties(p.el, { clientWidth: { get: () => width }, clientHeight: { value: 480 } });
+  try {
+    p.fit.fit = () => p.term.resizeTo(100, 32);
+    await p.connect();
+    assert.equal(calls("ssh_open")[0].cols, 100);
+    assert.equal(!!p.webgl, false);
+    width = 0;
+    p.refit();
+    await tick(180);
+    assert.equal(!!p.webgl, false);
+    assert.equal(calls("ssh_resize").length, 0);
+    width = 720;
+    p.refit();
+    p.dispose();
+    await tick(180);
+    assert.equal(!!p.webgl, false);
+  } finally {
+    p.dispose();
+  }
+});
+
+test("restoring hidden terminals and cycling 30 tabs keeps a bounded number of GPU renderers", async () => {
+  const tabs = Array.from({ length: 30 }, () => pane().p);
+  let active = -1;
+  try {
+    for (const [i, p] of tabs.entries()) {
+      document.body.append(p.el);
+      Object.defineProperties(p.el, {
+        clientWidth: { get: () => i === active ? 720 : 0 },
+        clientHeight: { get: () => i === active ? 480 : 0 },
+      });
+      p.refit();
+    }
+    assert.equal(tabs.filter((p) => p.webgl).length, 0);
+    for (const i of [...tabs.keys(), 0]) {
+      const old = tabs[active];
+      active = i;
+      old?.refit();
+      tabs[i].refit();
+      await tick(160);
+      assert.ok(tabs[i].webgl);
+      assert.ok(tabs.filter((p) => p.webgl).length <= 5);
+    }
+    assert.ok(tabs.at(-1).webgl, "switching back immediately keeps the previous renderer warm");
+    assert.equal(calls("ssh_close").length, 0);
+    updateSettings({ gpuRenderer: false });
+    assert.ok(tabs.every((p) => !p.webgl));
+    updateSettings({ gpuRenderer: true });
+    await tick(160);
+    assert.equal(tabs.filter((p) => p.webgl).length, 1);
+  } finally {
+    tabs.forEach((p) => p.dispose());
+  }
+});
+
+test("a closed pane accepts no more input, directory or connection events", async () => {
+  const { p, log } = pane();
+  await p.connect();
+  const { onEvent } = calls("ssh_open")[0];
+  p.dispose();
+  const before = [p.term.written, log.changes];
+  await onEvent.onmessage({ type: "banner", message: "late" });
+  p.term.on.data("late");
+  p.term.on.title("u@h: /old");
+  assert.deepEqual([p.term.written, log.changes, calls("ssh_write").length], [...before, 0]);
+});
 
 test("keystrokes reach the core in the order they were typed, one call at a time", async () => {
   const { p } = pane();
@@ -190,6 +305,37 @@ test("the status bar is refreshed when the terminal size changes", () => {
 });
 
 // ---------------------------------------------------------------- paste
+
+test("an old connection cannot paste into a new one or overwrite its state", async () => {
+  const { p } = pane();
+  await p.connect();
+  const closing = deferred(), reading = deferred();
+  core.handlers.ssh_close = () => closing.promise;
+  core.handlers.readText = () => reading.promise;
+  const paste = p.pasteFromClipboard();
+  const close = p.disconnect();
+  await p.connect();
+  closing.resolve();
+  await close;
+  reading.resolve("old");
+  await paste;
+  assert.deepEqual([p.term.pasted, p.status], [undefined, "connected"]);
+  p.dispose();
+});
+
+test("selection copy and right click use only the mock clipboard", async () => {
+  const { p } = pane();
+  let text;
+  core.handlers.writeText = (s) => { text = s; };
+  core.handlers.readText = () => text;
+  p.term.hasSelection = () => true;
+  p.term.getSelection = () => "한글!🐱";
+  p.term.on.selection();
+  p.el.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true }));
+  await tick();
+  assert.equal(p.term.pasted, "한글!🐱");
+  p.dispose();
+});
 
 /** Pastes `text`; `answer` is the user's answer if TAC asks. Returns what reached the terminal and whether TAC asked. */
 async function paste(text, answer = false, target = {}) {

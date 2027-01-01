@@ -294,7 +294,8 @@ test("lecture mode and the setting take it away with its timer; the other settin
   const lecture = () => act(async () => document.body.dispatchEvent(new window.KeyboardEvent("keydown", { code: "KeyM", key: "M", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true })));
   await lecture();
   await wait(60);
-  assert.deepEqual([cat(v), timers.size], [null, 0], "lecture mode");
+  // On failure, printing a jsdom element can exhaust the heap walking the React tree.
+  assert.deepEqual([cat(v) === null, timers.size], [true, 0], "lecture mode");
   await lecture();
   await wait(60);
   assert.deepEqual([!!cat(v), timers.size], [true, 1], "back again");
@@ -302,7 +303,7 @@ test("lecture mode and the setting take it away with its timer; the other settin
   const check = [...v.host.querySelectorAll(".modal label")].find((l) => l.textContent.includes("도구 줄에서 돌아다니는 액세스 보기")).querySelector("input");
   assert.equal(check.checked, true);
   await click(check);
-  assert.deepEqual([cat(v), timers.size, getSettings().cat], [null, 0, false], "the setting");
+  assert.deepEqual([cat(v) === null, timers.size, getSettings().cat], [true, 0, false], "the setting");
   await v.unmount();
   updateSettings({ ...defaults });
 });

@@ -13,8 +13,8 @@
 Xshell·Xftp 없이 TAC 하나로 매일 하는 서버 작업을 하는 것이 목표입니다.
 기능 수가 아니라 매일 쓰는 기능의 완성도를 기준으로 만듭니다. 설치 파일은 약 5.6MB입니다.
 
-> **현재 버전: v1.7.0**
-> 도구 줄에서 마스코트 **액세스**가 돌아다닙니다. 누르는 것과 적는 것을 막지 않고, 다른 창을 쓰는 동안에는 멈추며, 설정에서 끌 수 있습니다. 옛 버전에서 설치 파일로 업데이트한 PC의 **작업 표시줄에 옛 아이콘이 남던 것**도 고쳤습니다. 접속, 전송, 비밀번호 저장은 바뀌지 않았습니다. 바뀐 내용: [`CHANGELOG.md`](CHANGELOG.md)
+> **현재 버전 v1.7.1**
+> SSH 탭을 연달아 복제할 때와 작업 공간을 복원할 때의 메모리 사용량을 줄였습니다. 탭을 바꾼 뒤 이전 창으로 늦게 붙여넣는 문제도 고쳤습니다. [변경 이력](CHANGELOG.md) · [성능 측정과 시험 범위](docs/TEST_MATRIX.md)
 > 서버가 필요한 시험은 Linux에서 자동으로 하고, Windows에서 사람이 확인할 것은 [`docs/TO_VERIFY.md`](docs/TO_VERIFY.md)에 적어 둡니다.
 
 ## 화면
@@ -56,12 +56,12 @@ Xshell·Xftp 없이 TAC 하나로 매일 하는 서버 작업을 하는 것이 �
 - **하지 않는 것**: 회원가입, 클라우드 계정, 텔레메트리, 로컬 리스닝 포트
 
 ## 내려받기
-Windows 11 x64용 설치 파일과 단일 실행 파일은 [Releases](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/releases)에 올립니다.
+Windows 11 x64용 [v1.7.1 설치 파일과 단일 실행 파일](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/releases/tag/v1.7.1)은 같은 페이지의 SHA-256으로 확인할 수 있습니다.
 버전 태그(`v*`)를 push하면 GitHub Actions가 Windows에서 빌드해 Releases에 붙입니다. `main`에 push할 때마다 만든 빌드는 Actions 탭의 Artifacts에서 받을 수 있습니다.
 
 | 파일 | 용도 |
 |---|---|
-| `HackNyang TAC_<버전>_x64-setup.exe` | 설치 파일. 시작 메뉴와 제거 항목이 생깁니다 |
+| `HackNyang.TAC_1.7.1_x64-setup.exe` | 설치 파일. 시작 메뉴와 제거 항목이 생깁니다 |
 | `tac.exe` | 설치 없이 바로 실행하는 단일 파일 |
 
 WebView2 Runtime이 필요합니다(Windows 11은 기본 포함). 코드 서명이 없어서 처음 실행할 때 Windows SmartScreen이나 백신 경고가 뜰 수 있습니다.

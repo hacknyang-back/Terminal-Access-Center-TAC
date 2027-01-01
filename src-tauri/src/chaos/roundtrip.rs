@@ -123,7 +123,40 @@ async fn roundtrip(large: bool) {
     assert!(std::fs::read_dir(&into).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tacpart")));
     sftp::close(&st, "test").await;
     drop(st);
-    std::fs::remove_dir_all(root).unwrap();
+    remove_fixture(&root).await;
+}
+
+// A Windows sharing violation can outlive the hash reader. Retry only teardown,
+// never a transfer, a content check or the deliberately locked replacement.
+async fn remove_fixture(root: &Path) {
+    let mut retries = 0;
+    loop {
+        match std::fs::remove_dir_all(root) {
+            Ok(()) => return,
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) && retries < 20 => {
+                retries += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("cannot remove SFTP test directory {}: {e}", root.display()),
+        }
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn cleanup_after_a_sharing_violation() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = std::env::temp_dir().join(format!("tac-cleanup-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("locked.bin");
+    let lock = std::fs::OpenOptions::new().create_new(true).write(true).share_mode(0).open(&file).unwrap();
+    assert_eq!(std::fs::remove_file(&file).unwrap_err().raw_os_error(), Some(32));
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        drop(lock);
+    };
+    tokio::join!(remove_fixture(&dir), release);
+    assert!(!dir.exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

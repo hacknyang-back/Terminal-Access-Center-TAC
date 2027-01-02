@@ -1,3 +1,42 @@
+# HackNyang TAC · Access · 액세스
+
+**여러 SSH 탭과 SFTP 전송을 한 작업 공간에서 관리합니다.**
+
+[다운로드 v1.7.1](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/releases/tag/v1.7.1)　·　Windows 11 x64　·　[English](README.en.md)
+
+**빠른 시작**　설치 프로그램과 단일 tac.exe 중 하나를 선택하세요.
+
+실습 서버에 연결한 뒤 탭을 복제하고 포커스와 파일 전송 대상이 맞는지 확인하세요.
+
+<p align="center"><img src="docs/screenshots/linux-tabs.png" width="620" alt="HackNyang TAC · Access · 액세스 — 여러 SSH 탭과 SFTP 전송을 한 작업 공간에서 관리합니다."></p>
+
+<details>
+<summary><strong>설치 파일과 SHA-256</strong></summary>
+
+#### [v1.7.1](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/releases/tag/v1.7.1) · 2027-01-01 UTC
+
+- [HackNyang.TAC_1.7.1_x64-setup.exe](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/releases/download/v1.7.1/HackNyang.TAC_1.7.1_x64-setup.exe)  
+  SHA-256 `60a449ceafce28e7b629ed792212f70b993a38534d7904afb33e3886753ae74d`
+- [tac.exe](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/releases/download/v1.7.1/tac.exe)  
+  SHA-256 `880e7fc59e8f8705024a11c80cc802b9aafc73698d5d7c796c4366dd2e45ea35`
+
+실행 전 받은 파일의 SHA-256을 위 값과 대조하세요.
+
+</details>
+
+<details>
+<summary><strong>검증 결과와 한계 · 개발 기록</strong></summary>
+
+루프백에서 30개 탭까지 복제한 세 번의 중앙값은 1,262→1,000ms였습니다. 대량 출력 중 입력 지연은 일관되게 줄지 않았습니다.
+
+[설치·사용](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/blob/1ed689d47ebeeb4905b38feda2b18ad2d7eb7723/README.md) · [검증](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/blob/1ed689d47ebeeb4905b38feda2b18ad2d7eb7723/docs/TEST_MATRIX.md) · [개발 기록](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/blob/1ed689d47ebeeb4905b38feda2b18ad2d7eb7723/CHANGELOG.md) · [계획·남은 검증](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/blob/1ed689d47ebeeb4905b38feda2b18ad2d7eb7723/docs/ROADMAP.md)
+
+</details>
+
+---
+
+> **상세 사용법과 개발 기록**
+
 <p align="center">
   <img src="assets/mascot.png" width="140" alt="HackNyang TAC">
 </p>

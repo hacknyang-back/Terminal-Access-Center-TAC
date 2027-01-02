@@ -3,6 +3,45 @@
 </p>
 
 <h1 align="center">HackNyang TAC</h1>
+
+[English](README.en.md)　/　**HackNyang**　/　정식판
+
+## TAC · Access · Windows 11 x64
+
+**여러 SSH 탭과 SFTP 전송을 한 작업 공간에서 관리합니다.**
+
+실습 서버에 연결한 뒤 탭을 복제하고 포커스와 파일 전송 대상이 맞는지 확인하세요.
+
+[설치·사용](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/blob/1ed689d47ebeeb4905b38feda2b18ad2d7eb7723/README.md) · [검증](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/blob/1ed689d47ebeeb4905b38feda2b18ad2d7eb7723/docs/TEST_MATRIX.md) · [개발 기록](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/blob/1ed689d47ebeeb4905b38feda2b18ad2d7eb7723/CHANGELOG.md) · [계획·남은 검증](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/blob/1ed689d47ebeeb4905b38feda2b18ad2d7eb7723/docs/ROADMAP.md)
+
+<details>
+<summary>화면 보기 · TAC · Access · v1.7.1</summary>
+
+![TAC · Access — 여러 SSH 탭과 SFTP 전송을 한 작업 공간에서 관리합니다.](docs/screenshots/linux-tabs.png)
+
+</details>
+
+### 설치와 다운로드
+
+설치 프로그램과 단일 tac.exe 중 하나를 선택하세요.
+
+#### [v1.7.1](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/releases/tag/v1.7.1) · 2027-01-01 UTC
+
+- [HackNyang.TAC_1.7.1_x64-setup.exe](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/releases/download/v1.7.1/HackNyang.TAC_1.7.1_x64-setup.exe)  
+  SHA-256 `60a449ceafce28e7b629ed792212f70b993a38534d7904afb33e3886753ae74d`
+- [tac.exe](https://github.com/hacknyang-back/Terminal-Access-Center-TAC/releases/download/v1.7.1/tac.exe)  
+  SHA-256 `880e7fc59e8f8705024a11c80cc802b9aafc73698d5d7c796c4366dd2e45ea35`
+
+실행 전 파일별 SHA-256을 위 GitHub 릴리스 값과 대조하세요.
+
+### 확인한 범위와 한계
+
+루프백에서 30개 탭까지 복제한 세 번의 중앙값은 1,262→1,000ms였습니다. 대량 출력 중 입력 지연은 일관되게 줄지 않았습니다.
+
+위 근거는 링크한 발행판 기준입니다. 아래에는 기본 브랜치의 상세 사용법과 이전 판의 기록이 포함될 수 있습니다.
+
+---
+
 <p align="center"><b>Terminal Access Center</b> — Windows용 가벼운 SSH/SFTP 데스크톱 클라이언트</p>
 <p align="center">Tauri 2 · Rust (russh) · React · xterm.js · SQLite · Windows DPAPI</p>
 
